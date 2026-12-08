@@ -341,3 +341,29 @@ fn the_bond_of_a_connected_device_stays() {
     assert_eq!(tlv.get(bond_tag(5)), Some(bond(5, 1)));
     assert_eq!(tlv.get(ccc_tag(0)), Some(ccc(1, 9, 5)));
 }
+
+/// Another adapter's bonds replace the TLV after le_init (its address read
+/// during HCI init): le_device_db holds that file's bonds, and a new bond
+/// goes to it, not to the file before
+#[test]
+fn a_replaced_store_brings_its_own_bonds() {
+    let _one = ONE_RUN.lock().unwrap_or_else(|e| e.into_inner());
+    let (first, second) = (MemoryTlv::default(), MemoryTlv::default());
+    first.clone().store(bond_tag(0), &bond(0, 1));
+    second.clone().store(bond_tag(5), &bond(5, 1));
+    let run = Run::start(&first);
+    let before = run.on_stack(|s| s.le_device_db_info(0).map(|e| e.addr));
+    assert_eq!(before, Some(identity(0)));
+    let replacement = second.clone();
+    let (at0, at5, added) = run.on_stack(move |s| {
+        s.le_replace_store(Box::new(replacement));
+        let at0 = s.le_device_db_info(0).map(|e| e.addr);
+        let at5 = s.le_device_db_info(5).map(|e| e.addr);
+        (at0, at5, add_new(s, 1))
+    });
+    assert_eq!((at0, at5), (None, Some(identity(5))));
+    assert_eq!(added, LeBondAdded::Added);
+    run.end();
+    let bonds = |t: &MemoryTlv| (0..64).filter(|&i| t.clone().get(bond_tag(i)).is_some()).count();
+    assert_eq!((bonds(&first), bonds(&second)), (1, 2));
+}

@@ -103,7 +103,10 @@ fn the_started_agent_is_accepted_and_its_channels_are_handles() {
     assert_eq!(info.session_id, own_session());
 
     let capture = host
-        .open_capture(&Source::TestTone, &CaptureOptions { preferred_rate: Some(48_000), fill_silence: false })
+        .open_capture(
+            &Source::TestTone,
+            &CaptureOptions { preferred_rate: Some(48_000), fill_silence: false, raw: false },
+        )
         .unwrap();
     let counted = Arc::new(Mutex::new(Counted::default()));
     let running = capture.start(Box::new(CountSink(counted.clone()))).unwrap();

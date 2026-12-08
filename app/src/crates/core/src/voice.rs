@@ -19,7 +19,9 @@
 //! [`HeadsetMic::Auto`] opens the voice link only while an application
 //! records from the microphone output's capture side (the cable's "CABLE
 //! Output"; [`session_host::activity::mic_capture_active`], polled once a second) and
-//! goes back to A2DP once nobody has recorded for [`AUTO_IDLE`].
+//! goes back to A2DP once nobody has recorded for [`AUTO_IDLE`]. The LE
+//! Audio session ([`crate::le_stream`]) uses the same [`AutoWatch`] to add
+//! and remove its microphone.
 //!
 //! Where the microphone goes is decided here for both kinds of device:
 //! [`resolve_mic_output`] (a render endpoint by id or name, a WAV file, the
@@ -165,7 +167,7 @@ impl Drop for Watcher {
 /// every [`AUTO_POLL`] on the session tick. Recording seen once turns it
 /// on, not recording for [`AUTO_IDLE`] off again.
 #[derive(Debug, Default)]
-struct AutoWatch {
+pub(crate) struct AutoWatch {
     /// The microphone output, resolved at the first poll (a device
     /// enumeration, not on every poll); None inside: no output device
     target: Option<Option<MicTarget>>,
@@ -237,7 +239,7 @@ impl AutoWatch {
 
     /// Polls when due (or reads the watcher); returns whether someone
     /// records now
-    fn poll(&mut self, mic_output: Option<&str>, now: Instant, wake: Option<&Waker>) -> bool {
+    pub(crate) fn poll(&mut self, mic_output: Option<&str>, now: Instant, wake: Option<&Waker>) -> bool {
         let target = self.target.get_or_insert_with(|| resolve_mic_output(mic_output)).clone();
         let before = self.recording;
         let after = match &target {
@@ -381,12 +383,14 @@ pub fn mic_conflict(target: &MicTarget, source: &SourceRequest) -> Option<&'stat
 /// converts); None for an application that does not run (silence goes up)
 fn uplink_source(source: &SourceRequest) -> Option<(Source, bool)> {
     Some(match source {
-        SourceRequest::TestTone => (Source::TestTone, false),
+        SourceRequest::TestTone => (crate::measure::tone_source(), false),
         SourceRequest::SystemLoopback => (Source::SystemLoopback, true),
         SourceRequest::VirtualDevice { id, .. } | SourceRequest::OutputDevice { id, .. } if !id.is_empty() => {
             (Source::RenderDevice { id: id.clone() }, true)
         }
         SourceRequest::VirtualDevice { .. } | SourceRequest::OutputDevice { .. } => (Source::SystemLoopback, true),
+        SourceRequest::InputDevice { id, .. } if !id.is_empty() => (Source::CaptureDevice { id: id.clone() }, true),
+        SourceRequest::InputDevice { .. } => return None,
         SourceRequest::Application { exe } => {
             (Source::Application { process_id: session_host::activity::find_process(exe)? }, true)
         }
@@ -705,13 +709,36 @@ impl VoiceLink {
         self.app_checked = Instant::now();
         let (sink, mut consumer) = UplinkSink::new(rate, UPLINK_CAPACITY_MS);
         consumer.set_tap(self.tap.clone());
+        // The playback EQ on what the headphones play during the call, as
+        // A2DP's and LE Audio's encode threads have it (the device's, or the
+        // call codec's own)
+        let mut eq = pipeline::eq::EqProcessor::new(crate::media_eq::handle(), rate, 1);
+        let mut buf = vec![0f32; (rate as usize / 50).max(1)];
+        consumer.set_process(Box::new(move |samples: &mut [i16]| {
+            if !eq.active() {
+                return;
+            }
+            for chunk in samples.chunks_mut(buf.len()) {
+                let b = &mut buf[..chunk.len()];
+                for (f, &s) in b.iter_mut().zip(chunk.iter()) {
+                    *f = f32::from(s) / 32768.0;
+                }
+                eq.process(b);
+                for (s, &f) in chunk.iter_mut().zip(b.iter()) {
+                    *s = (f * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
+                }
+            }
+        }));
+        // The Measurements spectrum shows what goes to the voice codec
+        let mut keeper = pipeline::measure::Keeper::new(pipeline::measure::Side::Input);
+        consumer.set_watch(Box::new(move |rate, samples| keeper.keep_mono(rate, samples)));
         match uplink_source(source) {
             Some((src, fill_silence)) => {
                 let pid = match &src {
                     Source::Application { process_id } => Some(*process_id),
                     _ => None,
                 };
-                let options = CaptureOptions { preferred_rate: Some(rate), fill_silence };
+                let options = CaptureOptions { preferred_rate: Some(rate), fill_silence, raw: false };
                 match Capture::open(&src, &options).and_then(|c| {
                     let f = c.format();
                     c.start(Box::new(sink)).map(|r| (r, f))
@@ -834,6 +861,7 @@ impl VoiceLink {
             link: "hfp".into(),
             rate: codec.rate(),
             mic_device_id: self.target.device_id().to_string(),
+            frame_us: 0,
         })
     }
 

@@ -13,6 +13,8 @@
  *   Opus              libopus (Android's A2DP Opus, vendor 0x000000E0 / 0x0001)
  *   Opus 05           libopus (PipeWire's A2DP Opus, vendor 0x000005F1 / 0x1005;
  *                     one stream: a plain Opus packet)
+ *   SSC               the decoder that comes with the SSC encoder (Samsung
+ *                     Scalable / Seamless Codec, vendor 0x00000075 / 0x0103)
  *   LDAC, LHDC V5     no open-source decoder: frame headers are validated only
  *   aptX Adaptive     no decoder here either: its own RTP header (sample
  *                     count timestamp, latency mode SSRC) and the codec
@@ -47,6 +49,7 @@ extern "C" {
 #include "oi_codec_sbc.h"
 #include "oi_status.h"
 #include "openaptx.h"
+#include "ssc_decoder.h"
 }
 #include "aacdecoder_lib.h"
 #include "opus.h"
@@ -68,7 +71,9 @@ static uint32_t be32(const uint8_t *p) {
 /* Codec configuration (AVDTP Media Codec capability)                       */
 /* ------------------------------------------------------------------------ */
 
-enum class Codec { Unknown, SBC, AAC, Aptx, AptxHD, AptxLL, LDAC, LHDCV5, FastStream, Opus, Opus05, AptxAdaptive };
+enum class Codec {
+    Unknown, SBC, AAC, Aptx, AptxHD, AptxLL, LDAC, LHDCV5, FastStream, Opus, Opus05, AptxAdaptive, SSC
+};
 
 static const char *codec_name(Codec c) {
     switch (c) {
@@ -82,6 +87,7 @@ static const char *codec_name(Codec c) {
     case Codec::FastStream: return "FastStream";
     case Codec::Opus:   return "Opus";
     case Codec::Opus05: return "Opus 05";
+    case Codec::SSC:    return "SSC";
     case Codec::AptxAdaptive: return "aptX Adaptive";
     default:            return "unknown";
     }
@@ -99,6 +105,7 @@ static const char *codec_file_tag(Codec c) {
     case Codec::FastStream: return "faststream";
     case Codec::Opus:   return "opus";
     case Codec::Opus05: return "opus05";
+    case Codec::SSC:    return "ssc";
     case Codec::AptxAdaptive: return "aptxad";
     default:            return "unknown";
     }
@@ -123,6 +130,8 @@ struct CodecConfig {
     int lhdc_bits = 0;
     /* Opus: samples per frame at 48 kHz (480 / 960) */
     uint32_t opus_frame_samples = 0;
+    /* SSC: 16 or 24 */
+    int ssc_bits = 0;
     /* aptX Adaptive: an R2 sink (capability extension), so frame type 3
      * (HQ) or 4 (LL) instead of R1's 1 */
     bool aptxad_r2 = false;
@@ -278,6 +287,22 @@ static CodecConfig parse_media_codec(const uint8_t *p, size_t n) {
                 dur == 0 ? "10 ms" : dur == 1 ? "20 ms" : "?");
             if (c.sample_rate == 0 || ch < 0 || dur < 0)
                 c.desc += " (INVALID: not exactly one option per field)";
+            return c;
+        }
+        if (vendor == 0x75 && vcodec == 0x0103 && vlen >= 1) {
+            /* Samsung Scalable / Seamless Codec: one byte of flags. A
+             * configuration has one mode (0x20 44.1 kHz or 0x10 48 kHz,
+             * 16-bit; 0x04 "HiFi" 48 kHz 24-bit; 0x02 "UHQ" 96 kHz
+             * 24-bit) and optionally 0x08 (no 128 kbps limit). Stereo. */
+            c.codec = Codec::SSC;
+            c.channels = 2;
+            uint8_t mode = v[0] & (uint8_t)~0x08;
+            c.sample_rate = mode == 0x20 ? 44100 : mode == 0x10 || mode == 0x04 ? 48000 : mode == 0x02 ? 96000 : 0;
+            c.ssc_bits = mode == 0x20 || mode == 0x10 ? 16 : mode == 0x04 || mode == 0x02 ? 24 : 0;
+            c.desc = strf("SSC %u Hz, %d-bit, stereo, %s", c.sample_rate, c.ssc_bits,
+                (v[0] & 0x08) ? "unlimited bit rate" : "limited bit rate");
+            if (c.sample_rate == 0)
+                c.desc += " (INVALID: not exactly one mode)";
             return c;
         }
         if (vendor == 0x5F1 && vcodec == 0x1005 && vlen >= 18) {
@@ -451,6 +476,10 @@ public:
             if (!opus_) issue(strf("Opus: opus_decoder_create failed (%d)", err));
             break;
         }
+        case Codec::SSC:
+            if (cfg_.sample_rate) ssc_ = ssc_decoder_create((int)cfg_.sample_rate);
+            if (!ssc_) issue("SSC: ssc_decoder_create failed");
+            break;
         default:
             break;
         }
@@ -460,6 +489,7 @@ public:
         if (aac_) aacDecoder_Close(aac_);
         if (aptx_) aptx_finish(aptx_);
         if (opus_) opus_decoder_destroy(opus_);
+        if (ssc_) ssc_decoder_destroy(ssc_);
     }
 
     void on_packet(double t, const uint8_t *p, size_t n) {
@@ -491,6 +521,7 @@ public:
         case Codec::LHDCV5: check_lhdcv5(pl, pn); break;
         case Codec::Opus:
         case Codec::Opus05: decode_opus(pl, pn); break;
+        case Codec::SSC:    decode_ssc(pl, pn); break;
         default: break;
         }
     }
@@ -555,6 +586,13 @@ public:
                        (unsigned long long)ldac_min_fpp_, (unsigned long long)ldac_max_fpp_,
                        (unsigned long long)lhdc_seq_gaps_);
             }
+            if (cfg_.codec == Codec::SSC && frames_ > 0) {
+                printf("  SSC frames    : %llu-%llu bytes incl. 4-byte header, %llu-%llu frames per packet, "
+                       "%d-%d kbps\n",
+                       (unsigned long long)ldac_min_frame_, (unsigned long long)ldac_max_frame_,
+                       (unsigned long long)ldac_min_fpp_, (unsigned long long)ldac_max_fpp_,
+                       ssc_min_bitrate_ / 1000, ssc_max_bitrate_ / 1000);
+            }
             if (!wav_.path().empty() && samples_ > 0)
                 printf("  WAV           : %s\n", wav_.path().c_str());
         }
@@ -590,6 +628,7 @@ private:
         if (!have_seq_) {
             have_seq_ = true;
             first_ts_ = ts;
+            if (cfg_.codec == Codec::SSC && ts != 1) issue("RTP: SSC timestamp does not start at 1");
             rtp_pt_ = p[1] & 0x7F;
         } else {
             if (seq != (uint16_t)(last_seq_ + 1)) { seq_gaps_++; issue("RTP: sequence number gap"); }
@@ -597,7 +636,10 @@ private:
             /* samples_ already includes the previous packet (skipped while a
              * decoder is still producing no audio, e.g. AAC before sync) */
             uint64_t prev_samples = samples_ - samples_at_last_ts_;
-            if (prev_samples > 0 && (uint32_t)(ts - last_ts_) != (uint32_t)prev_samples)
+            if (cfg_.codec == Codec::SSC) {
+                /* SSC counts packets, from 1, as a Galaxy phone does */
+                if ((uint32_t)(ts - last_ts_) != 1) issue("RTP: SSC timestamp is not a packet counter");
+            } else if (prev_samples > 0 && (uint32_t)(ts - last_ts_) != (uint32_t)prev_samples)
                 issue("RTP: timestamp step differs from the samples in the previous packet");
             if ((p[1] & 0x7F) != rtp_pt_) issue("RTP: payload type changed");
         }
@@ -807,6 +849,44 @@ private:
         wav_.write(pcm.data(), (size_t)got * cfg_.channels * sizeof(opus_int16), 48000, (uint16_t)cfg_.channels, 16);
     }
 
+    /* SSC: no media payload header. One or two frames back to back, each
+     * with a 4-byte header that names its bit rate; the frame size follows
+     * from that and the codec mode (there is no length field). A Galaxy
+     * phone sends one frame per packet, two at the lower 96 kHz bit rates. */
+    void decode_ssc(const uint8_t *p, size_t n) {
+        if (!ssc_) return;
+        size_t off = 0;
+        uint64_t got = 0;
+        while (off < n) {
+            int total = ssc_frame_bytes(p + off, (int)(n - off), (int)cfg_.sample_rate);
+            ssc_frame_info fi = {};
+            if (total <= 0 || ssc_parse_frame_info(p + off, (int)(n - off), &fi) != 0) {
+                issue("SSC: invalid frame header");
+                break;
+            }
+            if (off + (size_t)total > n) { issue("SSC: frame runs past the end of the packet"); break; }
+            int16_t pcm[2 * SSC_FRAME_SAMPLES];
+            if (ssc_decode(ssc_, p + off, total, pcm) != SSC_FRAME_SAMPLES) {
+                issue("SSC: decode error");
+                break;
+            }
+            got++;
+            frames_++;
+            samples_ += SSC_FRAME_SAMPLES;
+            if (ldac_min_frame_ == 0 || (uint64_t)total < ldac_min_frame_) ldac_min_frame_ = (uint64_t)total;
+            if ((uint64_t)total > ldac_max_frame_) ldac_max_frame_ = (uint64_t)total;
+            if (ssc_min_bitrate_ == 0 || fi.bitrate < ssc_min_bitrate_) ssc_min_bitrate_ = fi.bitrate;
+            if (fi.bitrate > ssc_max_bitrate_) ssc_max_bitrate_ = fi.bitrate;
+            wav_.write(pcm, sizeof(pcm), cfg_.sample_rate, 2, 16);
+            off += (size_t)total;
+        }
+        if (got > 2) issue("SSC: more than two frames in a packet");
+        if (got) {
+            if (ldac_min_fpp_ == 0 || got < ldac_min_fpp_) ldac_min_fpp_ = got;
+            if (got > ldac_max_fpp_) ldac_max_fpp_ = got;
+        }
+    }
+
     /* LHDC V5 (BlueCaster / Android a2dp_vendor_lhdcv5_encoder.cc): 2-byte media
      * payload header [frames << 2 | latency] [sequence], then frames each
      * starting with a 2-byte LE header whose low 10 bits are the encoded
@@ -917,6 +997,8 @@ private:
     bool aac_synced_ = false;
     struct aptx_context *aptx_ = nullptr;
     OpusDecoder *opus_ = nullptr;
+    ssc_decoder *ssc_ = nullptr;
+    int ssc_min_bitrate_ = 0, ssc_max_bitrate_ = 0;
 
     uint64_t ldac_frame_bytes_ = 0, ldac_min_frame_ = 0, ldac_max_frame_ = 0;
     uint64_t ldac_min_fpp_ = 0, ldac_max_fpp_ = 0;

@@ -322,7 +322,8 @@ fn counters(s: &LinkStats, capture: CaptureReading) -> Counters {
     Counters {
         packets: s.packets_sent.load(r),
         bytes: s.bytes_sent.load(r),
-        drops: s.queue_drops.load(r),
+        // The controller's flushes too: lost on the link all the same
+        drops: s.queue_drops.load(r) + s.controller_flushes.load(r),
         send_errors: s.send_errors.load(r),
         capture_frames: s.capture_frames.load(r),
         capture_dropped: s.capture_dropped_frames.load(r),

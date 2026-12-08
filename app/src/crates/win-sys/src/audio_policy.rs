@@ -627,12 +627,14 @@ fn format_rate(store: &IPropertyStore) -> Option<u32> {
     rate.filter(|&r| r > 0)
 }
 
-/// A render endpoint's recording side: its friendly name and the sample rate
-/// Windows runs it at
+/// A render endpoint's recording side: its friendly name, the sample rate
+/// Windows runs it at and whether it is Windows' default input
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CaptureSide {
     pub name: Option<String>,
     pub rate: Option<u32>,
+    /// Windows' default input (Console role)
+    pub is_default: bool,
 }
 
 /// The recording side of each render endpoint in `render_ids`: the capture
@@ -646,6 +648,7 @@ pub fn paired_capture_sides(render_ids: &[String]) -> windows::core::Result<Vec<
     let devices = unsafe { enumerator.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)? };
     // SAFETY: plain call on a live collection.
     let count = unsafe { devices.GetCount()? };
+    let default = default_capture_endpoint(EndpointRole::Console).ok().flatten();
     let mut captures = Vec::new();
     for i in 0..count {
         // SAFETY: `i` is within the collection's count.
@@ -655,6 +658,7 @@ pub fn paired_capture_sides(render_ids: &[String]) -> windows::core::Result<Vec<
         let side = CaptureSide {
             name: store.as_ref().and_then(|s| string_property(s, &PKEY_Device_FriendlyName)),
             rate: store.as_ref().and_then(format_rate),
+            is_default: default.is_some() && endpoint_id(&device).ok() == default,
         };
         captures.push((pairing(&device), side));
     }

@@ -1,7 +1,7 @@
 # cargo-deny: licences and advisories of the Rust dependencies.
 # The C libraries built by the -sys crates (BTstack, libldac, libopenaptx
-# 0.2.0, fdk-aac, the LHDC V5 encoder, libopus) are not cargo dependencies; their
-# terms are in THIRD_PARTY_LICENSES.md.
+# 0.2.0, fdk-aac, the LHDC V5 encoder, libopus, the SSC encoder) are not cargo
+# dependencies; their terms are in THIRD_PARTY_LICENSES.md.
 
 [graph]
 targets = ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"]
@@ -24,6 +24,8 @@ allow = [
     "CC0-1.0",
     "CDLA-Permissive-2.0",
     "Unlicense",
+    # enum-iterator (the GPUI component library)
+    "0BSD",
 ]
 confidence-threshold = 0.9
 

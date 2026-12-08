@@ -15,31 +15,30 @@ along with their license information and compliance obligations.
 ## Summary
 
 The C libraries are git submodules under `extern/`, at the commits pinned in this
-repository. The Rust crates are pinned in `Cargo.lock`, the JavaScript packages in
-`app/src/ui/pnpm-lock.yaml`.
+repository. The Rust crates are pinned in `Cargo.lock`.
 
 | Component | Pinned version | License (SPDX) | Copyright | Usage | In |
 |-----------|----------------|----------------|-----------|-------|----|
 | libldac (AOSP) | `android-15.0.0_r36-4-geeee1a3` (commit `eeee1a3`) | Apache-2.0 | Sony Corporation | LDAC audio encoding | `bluecaster-core.exe` |
 | libopenaptx | 0.2.0 (tag `0.2.0`, commit `2459ed4`) | LGPL-2.1-or-later | Aurelien Jacobs, Pali Rohár | aptX / aptX HD / aptX LL audio encoding (decoding in `bluecaster_decode`, §14) | `bluecaster-core.exe` |
 | fdk-aac | `v3.0.0` (commit `a68a51a`) | FDK-AAC | Fraunhofer-Gesellschaft | AAC-LC audio encoding (decoding in `bluecaster_decode`, §14) | `bluecaster-core.exe` |
-| BTstack | `v1.8.3` (commit `51e11ce36`) | LicenseRef-BTstack (BSD-3-Clause-style **with a non-commercial clause**) | BlueKitchen GmbH; Matthias Ringwald | User-mode Bluetooth stack | `bluecaster-core.exe` |
-| Bluedroid SBC encoder, ported to Rust | ported from BTstack `51e11ce36` (`3rd-party/bluedroid/encoder/`) | Apache-2.0 | Broadcom Corporation | SBC audio encoding (`app/src/crates/codec/src/sbc/`) | `bluecaster-core.exe` |
-| Bluedroid SBC encoder and decoder (C, bundled in BTstack) | as in BTstack `51e11ce36` (`3rd-party/bluedroid/`) | Apache-2.0 | Broadcom Corporation; The Android Open Source Project; Open Interface North America, Inc. | mSBC voice codec of the headset microphone, §5 | `bluecaster-core.exe` |
-| rijndael (bundled in BTstack) | as in BTstack `51e11ce36` (`3rd-party/rijndael/`) | Public domain | Philip J. Erdelsky | AES (used by BTstack) | `bluecaster-core.exe` |
-| tinydir (bundled in BTstack) | as in BTstack `51e11ce36` (`3rd-party/tinydir/`) | BSD-2-Clause | tinydir authors | Directory listing in BTstack's Broadcom chipset driver | `bluecaster-core.exe` |
-| liblc3 (lc3-google, bundled in BTstack) | as in BTstack `51e11ce36` (`3rd-party/lc3-google/`) | Apache-2.0 | Google LLC | LC3 encoding for the experimental LE Audio support (decoding in `bluecaster_decode`, §14), §17 | `bluecaster-core.exe` |
-| micro-ecc (bundled in BTstack) | as in BTstack `51e11ce36` (`3rd-party/micro-ecc/`) | BSD-2-Clause | Kenneth MacKay | P-256 for LE Secure Connections (experimental LE Audio), §18 | `bluecaster-core.exe` |
+| BTstack | `v1.8.3-39-g9edb5d82e` (master, commit `9edb5d82e`) | LicenseRef-BTstack (BSD-3-Clause-style **with a non-commercial clause**) | BlueKitchen GmbH; Matthias Ringwald | User-mode Bluetooth stack | `bluecaster-core.exe` |
+| Bluedroid SBC encoder, ported to Rust | ported from BTstack `9edb5d82e` (`3rd-party/bluedroid/encoder/`) | Apache-2.0 | Broadcom Corporation | SBC audio encoding (`app/src/crates/codec/src/sbc/`) | `bluecaster-core.exe` |
+| Bluedroid SBC encoder and decoder (C, bundled in BTstack) | as in BTstack `9edb5d82e` (`3rd-party/bluedroid/`) | Apache-2.0 | Broadcom Corporation; The Android Open Source Project; Open Interface North America, Inc. | mSBC voice codec of the headset microphone, §5 | `bluecaster-core.exe` |
+| rijndael (bundled in BTstack) | as in BTstack `9edb5d82e` (`3rd-party/rijndael/`) | Public domain | Philip J. Erdelsky | AES (used by BTstack) | `bluecaster-core.exe` |
+| tinydir (bundled in BTstack) | as in BTstack `9edb5d82e` (`3rd-party/tinydir/`) | BSD-2-Clause | tinydir authors | Directory listing in BTstack's Broadcom chipset driver | `bluecaster-core.exe` |
+| liblc3 (lc3-google, bundled in BTstack) | as in BTstack `9edb5d82e` (`3rd-party/lc3-google/`) | Apache-2.0 | Google LLC | LC3 encoding for the experimental LE Audio support (decoding in `bluecaster_decode`, §14), §17 | `bluecaster-core.exe` |
+| micro-ecc (bundled in BTstack) | as in BTstack `9edb5d82e` (`3rd-party/micro-ecc/`) | BSD-2-Clause | Kenneth MacKay | P-256 for LE Secure Connections (experimental LE Audio), §18 | `bluecaster-core.exe` |
 | LHDC-V5-Encoder (C port of the AOSP LHDC V5 encoder) | commit `3f9d198` | Apache-2.0; `src/lhdcv5_fft.c` BSD-3-Clause | The Android Open Source Project; Mark Borgerding (KISS FFT) | LHDC V5 audio encoding, §8 | `bluecaster-core.exe` |
 | libopus | 1.6.1 (tag `v1.6.1`, commit `22244de`) | BSD-3-Clause | Xiph.Org, Skype Limited, Octasic, Jean-Marc Valin, Timothy B. Terriberry, CSIRO, Gregory Maxwell, Mark Borgerding, Erik de Castro Lopo, Mozilla, Amazon | Opus audio encoding (decoding in `bluecaster_decode`, §14), §16 | `bluecaster-core.exe` |
+| SSC encoder (samsung-ssc-encoder) | commit `94f1896` | BSD-3-Clause | William Ho; Xiph.Org, Skype Limited, Octasic, Jean-Marc Valin, Timothy B. Terriberry, CSIRO, Gregory Maxwell, Mark Borgerding, Erik de Castro Lopo (parts from libopus 1.1) | SSC (Samsung Scalable / Seamless Codec) audio encoding, developer mode only (decoding in `bluecaster_decode`, §14), §24 | `bluecaster-core.exe` |
 | aptx-adaptive (AKS-Logic/aptx-adaptive-linux, vendored) | upstream commit `25099004b2d3` (2026-10-22), crate 0.1.0 | MIT | Prateek Mittal (AKS-Logic) | aptX Adaptive encoding (experimental), §19 | `bluecaster-core.exe` |
 | HFreebuds (protocol description, packet cutting and test vectors) | commit `dab1f7e` | MIT | N2K02 | Huawei earbuds' sound quality mode (`app/src/crates/core/src/vendor/huawei.rs`), §20 | `bluecaster-core.exe` |
 | LHDC-Switch (protocol use, packet cutting and test vector) | commit `b33a758` | MIT | LHDC Switch contributors | OPPO earbuds' Hi-Res mode (`app/src/crates/core/src/vendor/oppo.rs`), §21 | `bluecaster-core.exe` |
-| Rust crates (Tauri 2.12, tokio, serde, windows, nusb, wasapi, tray-icon, ...) | `Cargo.lock` | Apache-2.0, MIT and other permissive licenses; MPL-2.0 for a few (§9) | their authors | Everything written in Rust that is not BlueCaster's own | all three programs |
-| SolidJS (`solid-js`) | 1.9.17 | MIT | Ryan Carniato | UI library of the window | `bluecaster.exe` |
-| `@tauri-apps/api` | 2.12.4 | Apache-2.0 OR MIT | Tauri Apps Contributors | JavaScript side of Tauri | `bluecaster.exe` |
-| Fluent UI System Icons | as copied into `app/src/ui/src/components/icons.ts` | MIT | Microsoft Corporation | Icons of the window | `bluecaster.exe` |
-| Microsoft Edge WebView2 Runtime | the one installed on the PC | Microsoft Software License Terms | Microsoft Corporation | Renders the window (not part of BlueCaster, §11) | — |
+| SpanDSP G.722 encoder, ported to Rust | `g722_encode.c` 1.14 (2006) | Public domain | Steve Underwood; CMU (Chengxiang Lu, Alex Hauptmann) | G.722 encoding for ASHA hearing aids (proof of concept, `app/src/crates/codec/src/g722.rs`), §23 | `bluecaster-core.exe` |
+| Rust crates (GPUI, tokio, serde, windows, nusb, wasapi, tray-icon, ...) | `Cargo.lock` | Apache-2.0, MIT and other permissive licenses; MPL-2.0 for one (§9) | their authors | Everything written in Rust that is not BlueCaster's own | all three programs |
+| Fluent UI System Icons | as copied into `app/src/ui/src/ui/icons.rs` | MIT | Microsoft Corporation | Icons of the window | `bluecaster.exe` |
+| Lucide icons (bundled in the `gpui-kit-assets` crate) | Lucide 1.43.0, as in `gpui-kit-assets` 0.11.0 | ISC; the icons derived from Feather also MIT | Lucide Icons and Contributors; Cole Bemis (Feather) | Icons of the window's standard controls (§10) | `bluecaster.exe` |
 | Windows SDK / Windows APIs | (build machine) | Microsoft EULA | Microsoft Corporation | System APIs (WASAPI, WinUSB, SetupAPI, ...) | all three programs |
 
 `bluecaster-driver.exe` contains only Rust code (BlueCaster's own and the crates of §9).
@@ -54,7 +53,7 @@ The installer (`BlueCaster-<version>-win64-setup.exe`) installs, and the portabl
 
 | File | Contents |
 |------|----------|
-| `bluecaster.exe` | The window (Tauri; SolidJS, `@tauri-apps/api` and the icons in its embedded page) |
+| `bluecaster.exe` | The window (GPUI, with the Fluent UI System Icons and the Lucide icons it draws) |
 | `bluecaster-core.exe` | The resident core (BTstack and all codec libraries statically linked) |
 | `bluecaster-driver.exe` | The elevated WinUSB assignment helper |
 | `licenses/README.txt` | What is in the `licenses` folder, and where to get the complete corresponding source: the BlueCaster commit and the exact commits of every submodule |
@@ -72,18 +71,17 @@ The installer (`BlueCaster-<version>-win64-setup.exe`) installs, and the portabl
 | `licenses/third-party/libopenaptx-LGPL-2.1.txt` | GNU LGPL 2.1 text for libopenaptx (`extern/libopenaptx/COPYING`) |
 | `licenses/third-party/lhdcv5-enc-LICENSE.txt` | LHDC V5 encoder license (Apache-2.0 text, `extern/lhdcv5-enc/LICENSE`); its KISS FFT notice is in §8 of this document |
 | `licenses/third-party/opus-COPYING.txt` | libopus license (BSD-3-Clause, `extern/opus/COPYING`) |
+| `licenses/third-party/ssc-enc-LICENSE.txt` | SSC encoder license (BSD-3-Clause, with the notice of its parts from libopus 1.1; `extern/ssc-enc/LICENSE`) |
 | `licenses/third-party/aptx-adaptive-LICENSE.txt` | aptX Adaptive encoder MIT license (`app/src/crates/aptx-adaptive/LICENSE`) |
 | `licenses/third-party/fluentui-system-icons.txt` | Fluent UI System Icons MIT license (`app/src/ui/LICENSES/fluentui-system-icons.txt`) |
-| `licenses/third-party/solid-js-LICENSE.txt` | SolidJS MIT license (from the `solid-js` package) |
-| `licenses/third-party/tauri-apps-api-LICENSE-MIT.txt` | `@tauri-apps/api` MIT license (from the package; it is also available under Apache-2.0, `licenses/third-party/Apache-2.0.txt`) |
+| `licenses/third-party/lucide-LICENSE.txt` | Lucide ISC license, with the MIT license of the icons derived from Feather (`LICENSE-LUCIDE` of the `gpui-kit-assets` crate) |
 | `licenses/third-party/rust-crates.txt` | The license texts of all Rust crates in the programs, each followed by the crates it covers (generated by `cargo-about` from `Cargo.lock`) |
 
 The tinydir (§7) and KISS FFT (§8) notices have no file of their own; their
 license texts are reproduced in this document.
 
-The installer itself is made by Tauri's NSIS bundler (NSIS, zlib/libpng-style
-license) and embeds Microsoft's WebView2 bootstrapper, which it runs when the
-WebView2 Runtime is missing (§11). Its uninstaller removes the files above.
+The installer itself is built with Inno Setup (`installer/BlueCaster.iss`,
+Inno Setup License, permissive). Its uninstaller removes the files above.
 
 Not distributed:
 
@@ -101,8 +99,6 @@ Not distributed:
 - **Microsoft Visual C++ runtime** — the programs link the MSVC runtime
   statically (§11), so no runtime DLL is shipped and the Visual C++
   Redistributable is not needed.
-- **WebView2 Runtime** — installed by Windows or by the bootstrapper, not copied
-  into BlueCaster's folder.
 
 ---
 
@@ -237,7 +233,7 @@ the NOTICE, or from the patent owners) is the user's responsibility.
 ## 4. BTstack (Bluetooth Stack)
 
 - **Source**: <https://github.com/bluekitchen/btstack>
-- **Version**: `v1.8.3` (commit `51e11ce36`)
+- **Version**: `v1.8.3-39-g9edb5d82e` (master, commit `9edb5d82e`)
 - **Path in project**: `extern/btstack/` (git submodule), built unmodified by
   `app/src/crates/btstack-sys/build.rs`: `src/` (without the audio, LC3, HID,
   SLIP and UART transport files), the classic profiles A2DP / AVDTP / AVRCP / SDP
@@ -292,7 +288,7 @@ a commercial BTstack license from BlueKitchen GmbH.
 ## 5. Bluedroid SBC Encoder (ported to Rust)
 
 - **Source**: `extern/btstack/3rd-party/bluedroid/encoder/` (originally from AOSP
-  Bluedroid), as contained in BTstack commit `51e11ce36`
+  Bluedroid), as contained in BTstack commit `9edb5d82e`
 - **Path in project**: `app/src/crates/codec/src/sbc/` — the fixed-point encoder
   translated from C to Rust. Each ported file carries the Broadcom copyright and
   the Apache-2.0 notice and states that it was ported
@@ -336,7 +332,7 @@ No obligations.
 ## 7. tinydir (bundled in BTstack)
 
 - **Source**: `extern/btstack/3rd-party/tinydir/tinydir.h` (header-only), as
-  contained in BTstack commit `51e11ce36`
+  contained in BTstack commit `9edb5d82e`
 - **License**: BSD 2-Clause (the header's license comment)
 - **Copyright**: Copyright (c) 2013-2021, tinydir authors (Cong Xu, Lautis Sun,
   Baudouin Feildel, Andargor)
@@ -472,7 +468,7 @@ interoperability feature.
 
 - **Where**: all three programs. The crates and their exact versions are in
   `Cargo.lock`; BlueCaster's own crates (`app/src/crates/*`, `app/src/core`,
-  `app/src/ui/src-tauri`, `app/src/driver`) are `Apache-2.0 OR MIT` (§13),
+  `app/src/ui`, `app/src/driver`) are `Apache-2.0 OR MIT` (§13),
   except the vendored `app/src/crates/aptx-adaptive` (§19) and
   `app/src/crates/nusb` (below)
 - **License texts**: `licenses/third-party/rust-crates.txt`, generated for each release by
@@ -484,14 +480,15 @@ interoperability feature.
 - **Accepted licenses** (`about.toml`, the same list as `deny.toml`; the build
   fails on any other): Apache-2.0, Apache-2.0 WITH LLVM-exception, MIT,
   BSD-2-Clause, BSD-3-Clause, ISC, Zlib, Unicode-3.0, MPL-2.0, BSL-1.0, CC0-1.0,
-  CDLA-Permissive-2.0, Unlicense
+  CDLA-Permissive-2.0, Unlicense, 0BSD
 
-Most crates are Apache-2.0 and / or MIT: among them Tauri 2.12 and its plugins
-(single instance, updater, opener), tao, wry and webview2-com (the window),
+Most crates are Apache-2.0 and / or MIT: among them GPUI (`gpui-pre`, Zed
+Industries) and GPUI Kit (`gpui-kit`, `gpui-base`, `gpui-component`,
+`gpui-kit-assets`; Longbridge), both Apache-2.0, for the window; tao,
 tray-icon and muda (the tray), tokio, serde and serde_json, tracing, the
 `windows` crates (Microsoft's Win32 bindings), `nusb` (USB), `wasapi` (audio
-capture), rtrb (lock-free rings), ureq and rustls (the update check), semver,
-ts-rs. `nusb` 0.2.8 (Apache-2.0 OR MIT, Kevin Mehall) is built from a vendored copy,
+capture), rtrb (lock-free rings), ureq and rustls (the update check), reqwest
+and minisign-verify (in-app updates), semver, ts-rs. `nusb` 0.2.8 (Apache-2.0 OR MIT, Kevin Mehall) is built from a vendored copy,
 `app/src/crates/nusb`, with one added accessor (the WinUSB interface handle, for the
 isochronous SCO pipes); `app/src/crates/nusb/SOURCE.txt` says what was changed, and its
 license files are unchanged. Crates under other licenses:
@@ -500,10 +497,13 @@ license files are unchanged. Crates under other licenses:
 |---------|----------------------------------|------|
 | Unicode-3.0 | `unicode-ident`, the ICU4X crates (`icu_*`, `zerovec`, ...) used by `idna` | Unicode data files license; notice in `rust-crates.txt` |
 | ISC | `ring` (also Apache-2.0 parts), `untrusted`, `rustls-webpki` | Permissive |
-| BSD-3-Clause | `brotli` (with MIT), `alloc-no-stdlib`, `alloc-stdlib`, `subtle`, `nnnoiseless` (RNNoise in Rust, with its model, for the microphone's noise suppression) | Permissive |
-| Zlib | `foldhash` | Permissive |
+| BSD-3-Clause | `subtle`, `nnnoiseless` (RNNoise in Rust, with its model, for the microphone's noise suppression), `tiny-skia` and the image crates GPUI uses (`exr`, `ravif`, ...) | Permissive |
+| BSD-2-Clause | `arrayref`, `rav1e`, `v_frame`, `av1-grain` (image crates GPUI uses) | Permissive |
+| Zlib | `foldhash`, `slotmap` | Permissive |
+| 0BSD | `enum-iterator` (via the GPUI component library) | Permissive |
+| CC0-1.0 | `notify` (via GPUI) | Public domain dedication |
 | CDLA-Permissive-2.0 | `webpki-roots` (Mozilla's list of root certificates, as data) | Permissive data license; the notice is in `rust-crates.txt` |
-| MPL-2.0 | `cssparser`, `cssparser-macros`, `selectors`, `dtoa-short` (Tauri's HTML handling), `option-ext` (via `dirs`) | File-level copyleft, see below |
+| MPL-2.0 | `option-ext` (via `dirs`) | File-level copyleft, see below |
 
 The table changes with `Cargo.lock`; `rust-crates.txt` of a release is the
 authoritative list for that release.
@@ -521,33 +521,30 @@ authoritative list for that release.
 
 ---
 
-## 10. The Window's Page: SolidJS, @tauri-apps/api, Fluent UI System Icons
+## 10. The Window's Icons: Fluent UI System Icons, Lucide
 
-The window's page (`app/src/ui/src`, TypeScript, built by Vite into
-`bluecaster.exe`) bundles two npm packages and one icon set. The other packages in
-`app/src/ui/package.json` (TypeScript, Vite, Vitest, the Tauri CLI, testing
-libraries) are build and test tools and are not part of the programs.
+The window (`app/src/ui`, Rust on GPUI) draws two icon sets. Their licenses
+are separate from the license of the crate that carries them, so they ship as
+files of their own.
 
 | Component | Version | License | Copyright | Shipped as |
 |-----------|---------|---------|-----------|------------|
-| [SolidJS](https://github.com/solidjs/solid) (`solid-js`) | 1.9.17 | MIT | Copyright (c) 2016-2025 Ryan Carniato | `licenses/third-party/solid-js-LICENSE.txt` |
-| [`@tauri-apps/api`](https://github.com/tauri-apps/tauri) | 2.12.4 | Apache-2.0 OR MIT (BlueCaster uses it under MIT) | Copyright (c) 2017 - Present Tauri Apps Contributors | `licenses/third-party/tauri-apps-api-LICENSE-MIT.txt` |
-| [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) | the icons copied into `src/components/icons.ts` | MIT | Copyright (c) 2020 Microsoft Corporation | `licenses/third-party/fluentui-system-icons.txt`; also named in **Settings > About BlueCaster** |
+| [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) | the icons copied into `app/src/ui/src/ui/icons.rs` (`@fluentui/svg-icons` 1.1.344) | MIT | Copyright (c) 2020 Microsoft Corporation | `licenses/third-party/fluentui-system-icons.txt`; also named in **Settings > About BlueCaster** |
+| [Lucide](https://github.com/lucide-icons/lucide) | 1.43.0, the default component icons that `gpui-kit-assets` 0.11.0 embeds | ISC; the icons derived from [Feather](https://github.com/feathericons/feather) also MIT | Copyright (c) 2026 Lucide Icons and Contributors; Copyright (c) 2013-present Cole Bemis | `licenses/third-party/lucide-LICENSE.txt` |
 
 ### Obligations
 
-- Include the MIT license and copyright notice with the binaries (shipped as
-  listed above)
+- Include the license texts and copyright notices with the binaries (shipped
+  as listed above)
 
 The application icon is BlueCaster's own (the v1 icon).
 
 ---
 
-## 11. Microsoft Components: Windows APIs and WebView2
+## 11. Microsoft Components: Windows APIs
 
 - **Provider**: Microsoft Corporation
-- **License**: Microsoft Software License Terms (Windows SDK); the WebView2
-  Runtime under its own Microsoft terms
+- **License**: Microsoft Software License Terms (Windows SDK)
 
 The programs call Windows APIs through Microsoft's `windows` crates (§9) and
 the MSVC toolchain's import libraries:
@@ -565,19 +562,12 @@ the MSVC toolchain's import libraries:
 | SendInput | Headphone buttons as media keys |
 | Named pipes, security (DACL), ShellExecuteEx | IPC with the window; elevation of the driver helper |
 | Winsock | H4 over TCP to the emulator (development), the peer receiver test |
-| WebView2 | Rendering the window (Tauri) |
-
-The **Microsoft Edge WebView2 Runtime** renders the window. It is part of
-Windows 11 and of most Windows 10 installations; BlueCaster does not ship it. The
-installer embeds Microsoft's WebView2 bootstrapper
-(`MicrosoftEdgeWebview2Setup.exe`, redistributable under Microsoft's WebView2
-distribution terms) and runs it only when the runtime is missing.
+| Direct3D 11, DXGI, DirectComposition, DirectWrite | Drawing the window and its text (GPUI) |
 
 All three programs link the Visual C++ runtime statically (`+crt-static` in
 `.cargo/config.toml`; the C libraries are compiled with `/MT`), so they do not
-need `VCRUNTIME140.dll` or the Visual C++ Redistributable. `bluecaster-core.exe` and
-`bluecaster-driver.exe` also contain the Universal CRT; `bluecaster.exe` uses Tauri's
-static VC runtime with the Universal CRT that is part of Windows 10 and later.
+need `VCRUNTIME140.dll` or the Visual C++ Redistributable. They also contain the
+Universal CRT.
 
 ### Obligations
 
@@ -636,11 +626,12 @@ same pinned versions as above:
 
 | Library | Pinned version | License (SPDX) | Parts used | License verified in the pinned source |
 |---------|----------------|----------------|------------|---------------------------------------|
-| Bluedroid SBC decoder | as in BTstack `51e11ce36` | Apache-2.0 | `3rd-party/bluedroid/decoder` (CMake target `sbc_decoder`) | Every `decoder/srce/*.c` and `decoder/include/*.h` carries the Apache-2.0 header |
+| Bluedroid SBC decoder | as in BTstack `9edb5d82e` | Apache-2.0 | `3rd-party/bluedroid/decoder` (CMake target `sbc_decoder`) | Every `decoder/srce/*.c` and `decoder/include/*.h` carries the Apache-2.0 header |
 | fdk-aac | commit `a68a51a` | FDK-AAC | AAC decoder (`libAACdec`, `libMpegTPDec` and shared modules) | `NOTICE` covers "encoding and decoding"; every `libAACdec` / `libMpegTPDec` source carries the same license header |
 | libopenaptx | 0.2.0 (commit `2459ed4`) | LGPL-2.1-or-later | `aptx_decode_sync()` | `COPYING` is LGPL 2.1; `openaptx.c` / `openaptx.h` headers state LGPL 2.1 or later |
-| liblc3 (lc3-google) | as in BTstack `51e11ce36` | Apache-2.0 | LC3 decoder for `--le-audio` (CMake target `lc3`, the whole library) | `LICENSE` is Apache-2.0; every `src/*.c` / `include/*.h` carries the Apache-2.0 header (Google LLC) |
+| liblc3 (lc3-google) | as in BTstack `9edb5d82e` | Apache-2.0 | LC3 decoder for `--le-audio` (CMake target `lc3`, the whole library) | `LICENSE` is Apache-2.0; every `src/*.c` / `include/*.h` carries the Apache-2.0 header (Google LLC) |
 | libopus | 1.6.1 (commit `22244de`) | BSD-3-Clause | Opus decoder (its own CMake build, `add_subdirectory(extern/opus)`, target `opus`) | `COPYING` is BSD-3-Clause; the `celt/`, `silk/` and `src/` sources carry the same BSD license header |
+| SSC decoder (in samsung-ssc-encoder) | commit `94f1896` | BSD-3-Clause | The decoder copy in `tests/decoder` (CMake target `ssc_decoder`) | `LICENSE` is BSD-3-Clause and names `tests/decoder` among the parts adapted from libopus 1.1; `tests/decoder/COPYING.opus` has that notice |
 
 It does **not** link BTstack (HCI / L2CAP / AVDTP parsing is its own code),
 so the BTstack non-commercial clause (§4) does not apply to it. The Bluedroid
@@ -655,8 +646,9 @@ If you redistribute an `bluecaster_decode.exe` binary, the obligations of §3
 (fdk-aac: license text, source code offer, no patent license; AAC decoding
 may also need a patent license), §2 (libopenaptx: LGPL-2.1 text, prominent
 notice, relinking via the source at the same commit) and §5 (Apache-2.0
-text, notices), §17 (liblc3: Apache-2.0 text, Copyright 2022 Google LLC) and
-§16 (libopus: the BSD-3-Clause notice) apply, in the same way as for `bluecaster-core.exe`.
+text, notices), §17 (liblc3: Apache-2.0 text, Copyright 2022 Google LLC),
+§16 (libopus: the BSD-3-Clause notice) and §24 (SSC decoder: the BSD-3-Clause
+notices) apply, in the same way as for `bluecaster-core.exe`.
 
 ---
 
@@ -811,7 +803,7 @@ no terms of its own.
 
 - **Source**: `extern/btstack/3rd-party/lc3-google/` (Google's liblc3, as
   vendored by BTstack)
-- **Version**: as contained in BTstack commit `51e11ce36`
+- **Version**: as contained in BTstack commit `9edb5d82e`
 - **License**: Apache License 2.0 (`LICENSE`, and the header of every source file)
 - **Copyright**: Copyright 2022 Google LLC
 - **SPDX**: `Apache-2.0`
@@ -839,7 +831,7 @@ Bluetooth product is covered by Bluetooth qualification (§12).
 ## 18. micro-ecc (bundled in BTstack)
 
 - **Source**: `extern/btstack/3rd-party/micro-ecc/` (`uECC.c`)
-- **Version**: as contained in BTstack commit `51e11ce36`
+- **Version**: as contained in BTstack commit `9edb5d82e`
 - **License**: BSD 2-Clause (`LICENSE.txt`)
 - **Copyright**: Copyright (c) 2014, Kenneth MacKay
 - **SPDX**: `BSD-2-Clause`
@@ -1000,6 +992,154 @@ where the original has one, and `src/bt_hci_iso.c` states what was changed
 
 ---
 
+## 23. SpanDSP G.722 encoder (ported to Rust)
+
+- **Source**: `g722_encode.c` of SpanDSP (revision 1.14, 2006), ported to Rust in
+  `app/src/crates/codec/src/g722.rs`. `tools/emu/g722.py` is a decoder written
+  after the same code, for the emulator checks only.
+- **License**: Public domain. The file's header says: "I place my own
+  contributions to this code in the public domain for the benefit of all
+  mankind". It is based on a G.722 codec of Carnegie Mellon University
+  (Computer Science, Speech Group; Chengxiang Lu and Alex Hauptmann, 1993).
+- **Authors**: Steve Underwood; Chengxiang Lu and Alex Hauptmann
+- **Usage**: G.722 at 64 kbit/s for ASHA hearing aids (proof of concept,
+  command line only)
+
+No obligations. The authors are named here and in the source file.
+
+---
+
+## 24. SSC encoder (Samsung Scalable Codec encoder)
+
+- **Source**: <https://github.com/WillyBilly06/samsung-ssc-encoder>
+- **Version**: commit `94f1896`
+- **Path in project**: `extern/ssc-enc/` (git submodule)
+- **License**: BSD-3-Clause (`LICENSE`, shipped as `licenses/third-party/ssc-enc-LICENSE.txt`)
+- **Copyright**: Copyright (c) 2026, William Ho; the parts adapted from the
+  CELT layer of libopus 1.1 (range coder, energy quantisation, bit
+  allocation, PVQ band coding, pitch analysis, encoder analysis, and the
+  decoder copy in `tests/decoder`): Copyright 2001-2011 Xiph.Org, Skype
+  Limited, Octasic, Jean-Marc Valin, Timothy B. Terriberry, CSIRO, Gregory
+  Maxwell, Mark Borgerding, Erik de Castro Lopo
+- **SPDX**: `BSD-3-Clause`
+- **Usage**: SSC (Samsung Scalable Codec / Samsung Seamless Codec) audio
+  encoding, offered in developer mode only. The crate `ssc-sys` compiles the
+  9 C sources in `src/` unmodified and links them statically into
+  `bluecaster-core.exe`. `bluecaster_decode` links the decoder copy in
+  `tests/decoder` (§14).
+
+### License Text
+
+```
+BSD 3-Clause License
+
+Copyright (c) 2026, William Ho
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+   contributors may be used to endorse or promote products derived from
+   this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+-------------------------------------------------------------------------------
+
+Parts of this software (the range coder, energy quantisation, bit allocation,
+PVQ band coding, pitch analysis and encoder analysis functions, and the
+decoder copy in tests/decoder) are adapted from the CELT layer of libopus 1.1,
+which is distributed under the following license:
+
+Copyright 2001-2011 Xiph.Org, Skype Limited, Octasic,
+                    Jean-Marc Valin, Timothy B. Terriberry,
+                    CSIRO, Gregory Maxwell, Mark Borgerding,
+                    Erik de Castro Lopo
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+
+- Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+
+- Redistributions in binary form must reproduce the above copyright
+notice, this list of conditions and the following disclaimer in the
+documentation and/or other materials provided with the distribution.
+
+- Neither the name of Internet Society, IETF or IETF Trust, nor the
+names of specific contributors, may be used to endorse or promote
+products derived from this software without specific prior written
+permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+``AS IS'' AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER
+OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+Opus is subject to the royalty-free patent licenses which are
+specified at:
+
+Xiph.Org Foundation:
+https://datatracker.ietf.org/ipr/1524/
+
+Microsoft Corporation:
+https://datatracker.ietf.org/ipr/1914/
+
+Broadcom Corporation:
+https://datatracker.ietf.org/ipr/1526/
+```
+
+### Obligations
+
+- Reproduce both copyright notices, the conditions and the disclaimers with
+  binary distributions (shipped as `licenses/third-party/ssc-enc-LICENSE.txt`,
+  and above)
+- Do not use the names of the copyright holder, of the Internet Society,
+  IETF or IETF Trust, or of the contributors to endorse or promote BlueCaster
+
+### Origin, Patents and Trademarks
+
+The encoder is an independent implementation for interoperability. Its
+README states that it contains no Samsung code: it is built from the
+BSD-licensed CELT encoder of libopus 1.1, with the codec's rules and tables
+(band layout, allocation vectors, frame header, bit rates) worked out by
+studying the output of Samsung's encoder.
+
+The royalty-free patent licenses that `LICENSE` cites (IETF IPR declarations
+1524, 1914 and 1526) were granted for Opus. SSC is a bitstream of its own,
+so whether they extend to it is not established, and BSD-3-Clause grants no
+patent license. Samsung, Galaxy and Galaxy Buds are trademarks of Samsung
+Electronics Co., Ltd. BlueCaster is not affiliated with or endorsed by
+Samsung, and its SSC support has not been certified by Samsung. SSC support
+is an interoperability feature.
+
+---
+
 ## License Compatibility Matrix
 
 | Component | License | Compatible with Apache-2.0 / MIT? | Notes |
@@ -1008,6 +1148,7 @@ where the original has one, and `src/bt_hci_iso.c` states what was changed
 | libldac | Apache-2.0 | Yes | Permissive; NOTICE must accompany binaries |
 | LHDC-V5-Encoder | Apache-2.0 AND BSD-3-Clause | Yes | Permissive; KISS FFT notice reproduced in §8 |
 | libopus | BSD-3-Clause | Yes | Permissive; notice shipped as `licenses/third-party/opus-COPYING.txt` (§16) |
+| SSC encoder | BSD-3-Clause | Yes | Permissive; notices shipped as `licenses/third-party/ssc-enc-LICENSE.txt` (§24) |
 | aptx-adaptive | MIT | Yes | Permissive; notice shipped as `licenses/third-party/aptx-adaptive-LICENSE.txt` (§19) |
 | Bluedroid SBC encoder (Rust port) | Apache-2.0 | Yes | Permissive |
 | Bluedroid SBC encoder and decoder (C, mSBC voice) | Apache-2.0 | Yes | Permissive |
@@ -1019,9 +1160,9 @@ where the original has one, and `src/bt_hci_iso.c` states what was changed
 | liblc3 | Apache-2.0 | Yes | Permissive (§17) |
 | Zephyr sources in `tools/nrf5340-hci` | Apache-2.0 | Yes | Source only, not in the release; those files stay Apache-2.0 (§22) |
 | micro-ecc | BSD-2-Clause | Yes | Permissive; notice shipped as `licenses/third-party/micro-ecc-LICENSE.txt` (§18) |
-| Rust crates | Apache-2.0, MIT, BSD, ISC, Zlib, Unicode-3.0, CDLA-Permissive-2.0, MPL-2.0 | Yes | Texts in `licenses/third-party/rust-crates.txt`; MPL-2.0 files stay under MPL (§9) |
-| SolidJS, @tauri-apps/api, Fluent UI System Icons | MIT (Apache-2.0 OR MIT) | Yes | Permissive |
-| Windows SDK, WebView2 | Proprietary | Yes (system components) | Platform dependency |
+| Rust crates | Apache-2.0, MIT, BSD, ISC, Zlib, 0BSD, CC0-1.0, Unicode-3.0, CDLA-Permissive-2.0, MPL-2.0 | Yes | Texts in `licenses/third-party/rust-crates.txt`; MPL-2.0 files stay under MPL (§9) |
+| Fluent UI System Icons, Lucide | MIT; ISC (Lucide, partly also MIT) | Yes | Permissive (§10) |
+| Windows SDK | Proprietary | Yes (system components) | Platform dependency |
 
 ### LGPL Compliance Notes
 

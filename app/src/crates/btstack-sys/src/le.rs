@@ -73,13 +73,13 @@ pub struct CigParams {
 /// (BLUECASTER_BROADCASTS in shim.c); a broadcast's slot is its BIG handle
 pub const BROADCAST_SLOTS: u8 = 4;
 
-/// LE Create BIG (le_audio_big_params_t; packing sequential)
+/// LE Create BIG (le_audio_big_params_t)
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BigParams {
     /// Also the broadcast slot (0..[`BROADCAST_SLOTS`]) whose advertising
     /// set the BIG goes on
     pub big_handle: u8,
-    /// 1..=2 (MAX_NR_BIS)
+    /// 1..=4 (MAX_NR_BIS)
     pub num_bis: u8,
     pub sdu_interval_us: u32,
     pub max_sdu: u16,
@@ -87,6 +87,8 @@ pub struct BigParams {
     pub rtn: u8,
     /// PHY bit field (2 = LE 2M)
     pub phy: u8,
+    /// 0 sequential (the BIS one after the other), 1 interleaved
+    pub packing: u8,
     pub framing: u8,
     /// Broadcast_Code (encrypted BIG)
     pub code: Option<[u8; 16]>,
@@ -100,9 +102,14 @@ thread_local! {
     static ATT_DB_LENT: Cell<bool> = const { Cell::new(false) };
 }
 
+/// The longest SDU of [`Stack::cbm_send`] (shim.c BLUECASTER_CBM_SDU_MAX)
+pub const CBM_SDU_MAX: usize = 512;
+
 pub(crate) fn reset() {
     ATT_DB.with(|d| d.set(false));
     ATT_DB_LENT.with(|d| d.set(false));
+    // SAFETY: the stack is down; the shim's channel slots are plain data.
+    unsafe { ffi::bluecaster_cbm_reset() };
 }
 
 fn len16(data: &[u8]) -> Option<u16> {
@@ -168,6 +175,19 @@ impl Stack {
         // find the store set above.
         unsafe { ffi::bluecaster_le_init() };
         mark(INIT_LE);
+    }
+
+    /// After le_init, before any LE link: the LE TLV becomes `store` and
+    /// le_device_db reads its bonds from it anew (the bonds of the adapter
+    /// whose address HCI init has just read)
+    pub fn le_replace_store(&self, store: Box<dyn crate::TlvStore>) {
+        if !self.le_initialized() {
+            return;
+        }
+        crate::TLV.with(|t| *t.borrow_mut() = Some(store));
+        // SAFETY: on the BTstack thread after le_init; the TLV callbacks
+        // find the store set above.
+        unsafe { ffi::bluecaster_le_rescan_bonds() };
     }
 
     pub fn le_initialized(&self) -> bool {
@@ -274,6 +294,14 @@ impl Stack {
     pub fn le_connection_scan(&self, interval: u16, window: u16) {
         // SAFETY: on the BTstack thread.
         unsafe { ffi::bluecaster_gap_connection_scan(interval, window) }
+    }
+
+    /// The link parameters of the next connection attempt: the connection
+    /// interval range (1.25 ms units), the peripheral latency and the
+    /// supervision timeout (10 ms units)
+    pub fn le_connection_link(&self, min: u16, max: u16, latency: u16, supervision_timeout: u16) {
+        // SAFETY: on the BTstack thread.
+        unsafe { ffi::bluecaster_gap_connection_link(min, max, latency, supervision_timeout) }
     }
 
     /// The controller has LE (false while LE is hidden, and before HCI
@@ -913,6 +941,86 @@ impl Stack {
         status
     }
 
+    // ---- LE credit based channels (after le_init) ----
+
+    /// Opens an LE credit based channel to `psm` on the LE link `con` (ASHA:
+    /// the PSM a hearing aid names). Ok: its local cid;
+    /// L2CAP_EVENT_CBM_CHANNEL_OPENED follows ([`crate::Source::L2capCbm`]).
+    pub fn cbm_connect(&self, con: u16, psm: u16) -> Result<u16, u8> {
+        if !self.le_initialized() {
+            return Err(ERROR_CODE_COMMAND_DISALLOWED);
+        }
+        let mut cid = 0u16;
+        // SAFETY: on the BTstack thread after le_init; `cid` outlives the call.
+        let status = unsafe { ffi::bluecaster_cbm_connect(con, psm, &mut cid) };
+        tracing::debug!(target: "le", "LE channel to PSM 0x{psm:04X} on 0x{con:04X}: 0x{status:02X}, cid 0x{cid:04X}");
+        if status == 0 { Ok(cid) } else { Err(status) }
+    }
+
+    /// One SDU on the channel `cid` (at most [`CBM_SDU_MAX`] bytes and the
+    /// peer's MTU). [`crate::consts::BTSTACK_ACL_BUFFERS_FULL`]: the SDU
+    /// before it is still going out (L2CAP_EVENT_PACKET_SENT tells when it
+    /// did), nothing was taken.
+    pub fn cbm_send(&self, cid: u16, sdu: &[u8]) -> u8 {
+        if !self.le_initialized() {
+            return ERROR_CODE_COMMAND_DISALLOWED;
+        }
+        if sdu.len() > CBM_SDU_MAX {
+            return ERROR_CODE_INVALID_HCI_COMMAND_PARAMETERS;
+        }
+        // SAFETY: on the BTstack thread after le_init; the shim copies the SDU.
+        unsafe { ffi::bluecaster_cbm_send(cid, sdu.as_ptr(), sdu.len() as u16) }
+    }
+
+    /// Closes the channel (L2CAP_EVENT_CHANNEL_CLOSED follows)
+    pub fn cbm_disconnect(&self, cid: u16) -> u8 {
+        if !self.le_initialized() {
+            return ERROR_CODE_COMMAND_DISALLOWED;
+        }
+        // SAFETY: on the BTstack thread after le_init.
+        unsafe { ffi::l2cap_disconnect(cid) }
+    }
+
+    /// Asks for new connection parameters on the LE link `con`: the interval
+    /// in 1.25 ms units, the latency in connection events, the supervision
+    /// timeout in 10 ms units, the connection event length in 0.625 ms
+    /// units. [`crate::consts::BTSTACK_ACL_BUFFERS_FULL`]: another command
+    /// is on its way, nothing was sent.
+    pub fn le_update_connection(&self, con: u16, interval: u16, latency: u16, timeout: u16, ce_length: u16) -> u8 {
+        if !self.le_initialized() {
+            return ERROR_CODE_COMMAND_DISALLOWED;
+        }
+        // SAFETY: on the BTstack thread after le_init.
+        unsafe { ffi::bluecaster_le_update_connection(con, interval, latency, timeout, ce_length) }
+    }
+
+    /// Asks for the 2M PHY in both directions on the LE link `con`
+    pub fn le_prefer_2m_phy(&self, con: u16) -> u8 {
+        if !self.le_initialized() {
+            return ERROR_CODE_COMMAND_DISALLOWED;
+        }
+        // SAFETY: on the BTstack thread after le_init.
+        unsafe { ffi::bluecaster_le_prefer_2m_phy(con) }
+    }
+
+    /// Asks for link layer PDUs of up to `tx_octets` on the LE link `con`
+    pub fn le_set_data_length(&self, con: u16, tx_octets: u8) -> u8 {
+        if !self.le_initialized() {
+            return ERROR_CODE_COMMAND_DISALLOWED;
+        }
+        // SAFETY: on the BTstack thread after le_init.
+        unsafe { ffi::bluecaster_le_set_data_length(con, tx_octets) }
+    }
+
+    /// The connection interval of the LE link `con` in 1.25 ms units
+    pub fn le_connection_interval(&self, con: u16) -> Option<u16> {
+        if !self.le_initialized() {
+            return None;
+        }
+        // SAFETY: on the BTstack thread after le_init.
+        Some(unsafe { ffi::bluecaster_le_connection_interval(con) }).filter(|i| *i != 0)
+    }
+
     // ---- Broadcast: advertising and BIG (after le_init) ----
 
     /// Starts extended advertising (non-connectable, non-scannable, `adv`)
@@ -969,6 +1077,20 @@ impl Stack {
         status
     }
 
+    /// Replaces the periodic advertising data (the BASE) of
+    /// [`Stack::broadcast_advertise`] in `slot` while it runs
+    pub fn broadcast_set_pa_data(&self, slot: u8, pa: &[u8]) -> u8 {
+        if !self.le_initialized() {
+            return ERROR_CODE_COMMAND_DISALLOWED;
+        }
+        let Some(len) = len16(pa) else { return ERROR_CODE_INVALID_HCI_COMMAND_PARAMETERS };
+        // SAFETY: on the BTstack thread after le_init; the shim copies the
+        // data into its static buffer.
+        let status = unsafe { ffi::bluecaster_broadcast_set_pa_data(slot, pa.as_ptr(), len) };
+        tracing::debug!(target: "le", "broadcast periodic data (slot {slot}, {pa:02X?}): 0x{status:02X}");
+        status
+    }
+
     /// LE Create BIG on the broadcast's advertising set
     /// (GAP_SUBEVENT_BIG_CREATED follows); `code`: the Broadcast_Code of an
     /// encrypted BIG
@@ -996,11 +1118,12 @@ impl Stack {
                 params.max_transport_latency_ms,
                 params.rtn,
                 params.phy,
+                params.packing,
                 params.framing,
                 code,
             )
         };
-        tracing::debug!(target: "le", "BIG create {}: {} BIS, SDU {} us / {} bytes, latency {} ms, RTN {}, PHY {}, framing {}, encrypted {}: 0x{status:02X}",
+        tracing::debug!(target: "le", "BIG create {}: {} BIS, SDU {} us / {} bytes, latency {} ms, RTN {}, PHY {}, packing {}, framing {}, encrypted {}: 0x{status:02X}",
             params.big_handle,
             params.num_bis,
             params.sdu_interval_us,
@@ -1008,6 +1131,7 @@ impl Stack {
             params.max_transport_latency_ms,
             params.rtn,
             params.phy,
+            params.packing,
             params.framing,
             params.code.is_some()
         );

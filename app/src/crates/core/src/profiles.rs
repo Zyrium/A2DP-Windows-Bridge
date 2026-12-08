@@ -72,6 +72,16 @@ fn is_zero(n: &u8) -> bool {
 fn is_zero_u32(n: &u32) -> bool {
     *n == 0
 }
+fn crossfeed_is_default(c: &ipc::CrossfeedSetting) -> bool {
+    *c == ipc::CrossfeedSetting::default()
+}
+
+fn default_aid_volume() -> i8 {
+    crate::asha::DEFAULT_VOLUME
+}
+fn is_default_aid_volume(v: &i8) -> bool {
+    *v == crate::asha::DEFAULT_VOLUME
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -80,7 +90,7 @@ pub struct Profile {
     /// XX:XX:XX:XX:XX:XX
     pub device_address: String,
     pub device_name: String,
-    /// auto, ldac, aptxhd, aptxll, aptx, aptxad, sbcxq, sbc, aac, lhdcv5, opus, opus05, faststream
+    /// auto, ldac, aptxhd, aptxll, aptx, aptxad, sbcxq, sbc, aac, lhdcv5, opus, opus05, ssc, faststream
     #[serde(default = "auto")]
     pub codec: String,
     /// hq, sq, mq; mhq for LHDC V5 only; ll for aptX Adaptive only
@@ -90,6 +100,10 @@ pub struct Profile {
     /// LHDC V5: low latency asked for (issue #543)
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub lhdcv5_low_latency: bool,
+    /// aptX Adaptive: source-timed asked for (the Bose QC Ultra drops a
+    /// host-timed stream)
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub aptxad_source_timed: bool,
     /// Legacy (v1, and v2 before issue #86's Codecs redesign): whether a
     /// codec the device does not offer falls back to another. Kept in the
     /// file but no longer used: a profile falls back to the first codec in
@@ -166,6 +180,22 @@ pub struct Profile {
     pub sbc_channel_mode: String,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub le_audio: bool,
+    /// A hearing aid (ASHA, a proof of concept): an LE entry (`le_audio`)
+    /// that streams G.722 through the hearing aid session, not LE Audio
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hearing_aid: bool,
+    /// A classic device: the saved hearing aid (its address) that plays
+    /// beside this device's A2DP stream, for the other ear; "": none
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hearing_aid_beside: String,
+    /// With `hearing_aid_beside`: the hearing aid plays this many
+    /// milliseconds later (0 to 500)
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub hearing_aid_delay_ms: u32,
+    /// With `hearing_aid_beside`: the hearing aid's volume, -128 (muted) to
+    /// 0 (written only when it is not the default)
+    #[serde(default = "default_aid_volume", skip_serializing_if = "is_default_aid_volume")]
+    pub hearing_aid_volume: i8,
     /// LE Audio: GMAP low-latency presets with a gaming headset (the LC3 LL
     /// card); other headsets get the media configuration either way. Off by
     /// default since issue #86 (LC3), written only when on: before, on was
@@ -173,6 +203,32 @@ pub struct Profile {
     /// that had LC3 LL now has LC3.
     #[serde(default, skip_serializing_if = "is_false")]
     pub le_low_latency: bool,
+    /// LE Audio: these headphones' preset ("48_4_1"), set in the LC3
+    /// cards' Developer tab: tried first, the usual ones after it; empty:
+    /// Auto (written only when chosen). Taken by LC3 and LC3 LL.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub le_preset: String,
+    /// LE Audio: the headphones' preset while the microphone runs; empty:
+    /// they follow the microphone (Auto)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub le_call_preset: String,
+    /// The Game context for `le_call_preset` next to `le_mic_preset`
+    /// (developer codecs only)
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub le_call_game: bool,
+    /// LE Audio: these headphones' microphone preset; empty: Auto
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub le_mic_preset: String,
+    /// LE Audio: left and right swapped (written only when on); a change
+    /// takes effect while it streams
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub le_swap_channels: bool,
+    /// LE Audio: what an earbud alone plays while the other one of its set
+    /// is gone: "auto" (its own side) | "left" | "right" | "mono" (""
+    /// = mono, written only when chosen); a change takes effect while it
+    /// streams
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub le_alone_channel: String,
     /// Headset mode: "off" | "on" | "auto" ([`HeadsetMic`]; written only
     /// when not off). The headphones' microphone is rendered to
     /// `mic_device_id`; classic devices play over the voice link meanwhile
@@ -202,14 +258,20 @@ pub struct Profile {
     /// the best the voice link may use ([`Profile::voice_codec_in_force`])
     #[serde(skip_serializing_if = "String::is_empty")]
     pub voice_codec: String,
-    /// LE Audio: the microphone's sampling rate chosen with Auto-select off
-    /// (Hz; 0 = none, written only when chosen)
+    /// LE Audio: the microphone's sampling rate older versions let choose
+    /// (Hz). Read from their profiles and no longer used: the microphone
+    /// preset sets the rate (`le_mic_preset`). A save writes 0.
     #[serde(skip_serializing_if = "is_zero_u32")]
     pub mic_rate: u32,
     /// The microphone's gain, noise suppression and gate (written only when
     /// not all off); a change applies to the running microphone in place
     #[serde(default, skip_serializing_if = "ipc::MicProcessing::is_default")]
     pub mic_processing: ipc::MicProcessing,
+    /// The call codecs' own microphone processing, by call codec card
+    /// ([`Profile::call_card`]), taken while that codec carries the
+    /// microphone; none: `mic_processing` (written only when set)
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub call_mic_processing: BTreeMap<String, ipc::MicProcessing>,
     /// The settings of the other codecs, by codec key, as they were last
     /// chosen: choosing one of them again brings them back (the codec in
     /// use has its own in the fields above)
@@ -225,6 +287,14 @@ pub struct Profile {
     /// points)
     #[serde(skip_serializing_if = "MediaEq::is_default")]
     pub media_eq: MediaEq,
+    /// The call codecs' own playback EQ while the microphone runs, by call
+    /// codec card; none: `media_eq` (written only when set)
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub call_media_eq: BTreeMap<String, MediaEq>,
+    /// Crossfeed for this device (developer mode, issue #699; written only
+    /// when not the default)
+    #[serde(skip_serializing_if = "crossfeed_is_default")]
+    pub crossfeed: ipc::CrossfeedSetting,
     #[serde(flatten)]
     pub other: BTreeMap<String, serde_json::Value>,
 }
@@ -239,6 +309,7 @@ impl Default for Profile {
             quality: hq(),
             abr: false,
             lhdcv5_low_latency: false,
+            aptxad_source_timed: false,
             codec_fallback: true,
             codec_forced: false,
             unlisted_options: false,
@@ -263,7 +334,17 @@ impl Default for Profile {
             sbc_allocation: String::new(),
             sbc_channel_mode: String::new(),
             le_audio: false,
+            hearing_aid: false,
+            hearing_aid_beside: String::new(),
+            hearing_aid_delay_ms: 0,
+            hearing_aid_volume: crate::asha::DEFAULT_VOLUME,
             le_low_latency: false,
+            le_preset: String::new(),
+            le_call_preset: String::new(),
+            le_call_game: false,
+            le_mic_preset: String::new(),
+            le_swap_channels: false,
+            le_alone_channel: String::new(),
             headset_mic: headset_off(),
             mic_device_id: String::new(),
             mic_device_name: String::new(),
@@ -272,9 +353,12 @@ impl Default for Profile {
             voice_codec: String::new(),
             mic_rate: 0,
             mic_processing: ipc::MicProcessing::default(),
+            call_mic_processing: BTreeMap::new(),
             codec_settings: BTreeMap::new(),
             codec_order: Vec::new(),
             media_eq: MediaEq::default(),
+            call_media_eq: BTreeMap::new(),
+            crossfeed: ipc::CrossfeedSetting::default(),
             other: BTreeMap::new(),
         }
     }
@@ -292,6 +376,9 @@ pub struct CodecValues {
     /// LHDC V5: low latency asked for ([`Profile::lhdcv5_low_latency`])
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub lhdcv5_low_latency: bool,
+    /// aptX Adaptive: source-timed asked for ([`Profile::aptxad_source_timed`])
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub aptxad_source_timed: bool,
     #[serde(skip_serializing_if = "is_zero")]
     pub sbc_bitpool: u8,
     #[serde(skip_serializing_if = "is_zero")]
@@ -319,6 +406,7 @@ impl CodecValues {
         req.quality = Quality::from_key(&self.quality);
         req.abr = self.abr;
         req.lhdcv5_low_latency = self.lhdcv5_low_latency;
+        req.aptxad_source_timed = self.aptxad_source_timed;
         req.sbc_bitpool = self.sbc_bitpool;
         req.sbcxq_bitpool = self.sbcxq_bitpool;
         req.sbc_min_bitpool = self.sbc_min_bitpool;
@@ -347,6 +435,7 @@ impl Default for CodecValues {
             bit_depth: 0,
             abr: false,
             lhdcv5_low_latency: false,
+            aptxad_source_timed: false,
             sbc_bitpool: 0,
             sbcxq_bitpool: 0,
             sbc_min_bitpool: 0,
@@ -408,6 +497,7 @@ impl Profile {
             bit_depth: self.bit_depth,
             abr: self.abr,
             lhdcv5_low_latency: self.lhdcv5_low_latency,
+            aptxad_source_timed: self.aptxad_source_timed,
             sbc_bitpool: self.sbc_bitpool,
             sbcxq_bitpool: self.sbcxq_bitpool,
             sbc_min_bitpool: self.sbc_min_bitpool,
@@ -453,6 +543,7 @@ impl Profile {
             bit_depth: d.bit_depth,
             abr: d.abr,
             lhdcv5_low_latency: d.lhdcv5_low_latency,
+            aptxad_source_timed: d.aptxad_source_timed,
             sbc_bitpool: d.sbc_bitpool,
             sbcxq_bitpool: d.sbcxq_bitpool,
             sbc_min_bitpool: d.sbc_min_bitpool,
@@ -567,10 +658,59 @@ impl Profile {
     }
 
     /// `new` differs only in what a running stream takes in place: the
-    /// playback EQ, the microphone processing, or both
+    /// playback EQ, the microphone processing, the LE Audio channels, the
+    /// delay and volume of the hearing aid beside it
     pub fn only_live_processing_differs(&self, new: &Profile) -> bool {
         *self != *new
-            && Profile { media_eq: new.media_eq.clone(), mic_processing: new.mic_processing, ..self.clone() } == *new
+            && Profile {
+                media_eq: new.media_eq.clone(),
+                crossfeed: new.crossfeed,
+                mic_processing: new.mic_processing,
+                call_media_eq: new.call_media_eq.clone(),
+                call_mic_processing: new.call_mic_processing.clone(),
+                le_swap_channels: new.le_swap_channels,
+                le_alone_channel: new.le_alone_channel.clone(),
+                hearing_aid_delay_ms: new.hearing_aid_delay_ms,
+                hearing_aid_volume: new.hearing_aid_volume,
+                ..self.clone()
+            } == *new
+    }
+
+    /// The call codec card a voice link uses: the classic link's codec
+    /// ("cvsd", "msbc", "lc3_swb"), LE Audio's card ("lc3", "lc3_ll")
+    pub fn call_card(&self, voice: &ipc::VoiceStatus) -> String {
+        if voice.link != "le" {
+            return voice.codec.clone();
+        }
+        let card = if self.le_low_latency { "lc3_ll" } else { "lc3" };
+        card.to_owned()
+    }
+
+    /// The playback EQ and the microphone's processing in force: the call
+    /// codec's own while `voice` runs and it has them, else the device's
+    pub fn call_sound(&self, voice: Option<&ipc::VoiceStatus>) -> (MediaEq, ipc::MicProcessing) {
+        let card = voice.map(|v| self.call_card(v));
+        let card = card.as_deref();
+        let eq = card.and_then(|c| self.call_media_eq.get(c)).unwrap_or(&self.media_eq).clone();
+        let mic = card.and_then(|c| self.call_mic_processing.get(c)).copied().unwrap_or(self.mic_processing);
+        (eq, mic)
+    }
+
+    #[cfg(test)]
+    fn clone_with_calls_of(&self, base: &Profile) -> Profile {
+        Profile {
+            call_mic_processing: self.call_mic_processing.clone(),
+            call_media_eq: self.call_media_eq.clone(),
+            ..base.clone()
+        }
+    }
+
+    /// LE Audio: the channel settings the stream plays with
+    pub fn le_channels(&self) -> pipeline::channels::Channels {
+        pipeline::channels::Channels {
+            swap: self.le_swap_channels,
+            alone: pipeline::channels::AloneChannel::from_key(&self.le_alone_channel),
+        }
     }
 
     /// `new` is this profile with "Set as Windows default input while
@@ -591,12 +731,6 @@ impl Profile {
     /// profile, or a name not known).
     pub fn voice_codec_in_force(&self, auto_select: bool) -> Option<voice_link::VoiceCodec> {
         if auto_select || self.le_audio { None } else { voice_link::VoiceCodec::from_name(&self.voice_codec) }
-    }
-
-    /// LE Audio: the microphone's rate chosen, while Auto-select is off.
-    /// None: Auto.
-    pub fn mic_rate_in_force(&self, auto_select: bool) -> Option<u32> {
-        (!auto_select && self.le_audio && self.mic_rate != 0).then_some(self.mic_rate)
     }
 
     /// Why headset mode must not run with this profile's microphone output:
@@ -621,6 +755,23 @@ impl Profile {
     /// with error.le_audio_disabled while the setting is off); its codec,
     /// quality, rate and depth are not used (LC3 as the device and the
     /// preset decide).
+    /// What the stream does with hearing aids: the device is one, or (a
+    /// classic device) one plays beside it
+    pub fn asha_request(&self) -> Option<crate::stream::AshaRequest> {
+        if self.hearing_aid {
+            return Some(crate::stream::AshaRequest::Device);
+        }
+        if self.le_audio {
+            return None;
+        }
+        let aid = bt_host::parse_addr(&self.hearing_aid_beside)?;
+        Some(crate::stream::AshaRequest::Beside {
+            aid,
+            delay_ms: self.hearing_aid_delay_ms.min(crate::asha::MAX_DELAY_MS),
+            volume: self.hearing_aid_volume.min(0),
+        })
+    }
+
     pub fn to_request(&self, legacy_max_media_payload: u16) -> Result<StreamRequest, ProfileError> {
         let device = bt_host::parse_addr(&self.device_address)
             .ok_or_else(|| ProfileError::Address(self.device_address.clone()))?;
@@ -655,6 +806,7 @@ impl Profile {
             quality: Quality::from_key(&self.quality),
             abr: self.abr,
             lhdcv5_low_latency: self.lhdcv5_low_latency,
+            aptxad_source_timed: self.aptxad_source_timed,
             sbc_bitpool: self.sbc_bitpool,
             sbcxq_bitpool: self.sbcxq_bitpool,
             sbc_min_bitpool: self.sbc_min_bitpool,
@@ -680,9 +832,15 @@ impl Profile {
             max_media_payload: clamp_media_payload_limit(
                 self.max_media_payload.unwrap_or(legacy_max_media_payload) as u32
             ),
-            le: self
-                .le_audio
-                .then(|| bt_host::LeRequest { low_latency: self.le_low_latency, ..bt_host::LeRequest::default() }),
+            le: (self.le_audio && !self.hearing_aid).then(|| bt_host::LeRequest {
+                low_latency: self.le_low_latency,
+                preferred_preset: (!self.le_preset.is_empty()).then(|| self.le_preset.clone()),
+                preferred_call_preset: (!self.le_call_preset.is_empty()).then(|| self.le_call_preset.clone()),
+                call_game: !self.le_call_preset.is_empty() && self.le_call_game,
+                preferred_mic_preset: (!self.le_mic_preset.is_empty()).then(|| self.le_mic_preset.clone()),
+                ..bt_host::LeRequest::default()
+            }),
+            asha: self.asha_request(),
             // Whoever starts the stream decides (an output chosen, the
             // app's start_profile)
             headset_mic: HeadsetMic::Off,
@@ -930,13 +1088,9 @@ impl Cables {
     }
 }
 
-/// The microphone plays into `cable`. An LE Audio profile on Auto that had
-/// no output goes Off with it: LE Audio takes Auto as On, so the
-/// microphone would open by itself (issue #86).
+/// The microphone plays into `cable`. Auto stays Auto for LE Audio too: its
+/// microphone opens only while an app records (issue #86).
 fn give_mic(p: &mut Profile, cable: &Cable) {
-    if p.le_audio && p.mic_device_id.is_empty() && HeadsetMic::parse(&p.headset_mic) == HeadsetMic::Auto {
-        p.headset_mic = headset_off();
-    }
     p.mic_device_id = cable.id.clone();
     p.mic_device_name = cable.name.clone();
 }
@@ -1291,6 +1445,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_call_codec_takes_its_own_eq_and_processing_while_the_microphone_runs() {
+        let device_mic = ipc::MicProcessing { enabled: true, gain_db: 3, suppression: 0, gate_db: -80 };
+        let cvsd_mic = ipc::MicProcessing { enabled: true, gain_db: 9, suppression: 80, gate_db: -50 };
+        let device_eq = MediaEq { enabled: true, bands: Vec::new() };
+        let lc3_eq = MediaEq { enabled: false, bands: Vec::new() };
+        let mut p = Profile { mic_processing: device_mic, media_eq: device_eq.clone(), ..Profile::default() };
+        p.call_mic_processing.insert("cvsd".into(), cvsd_mic);
+        p.call_media_eq.insert("lc3_ll".into(), lc3_eq.clone());
+        let voice = |codec: &str, link: &str| ipc::VoiceStatus {
+            codec: codec.into(),
+            link: link.into(),
+            rate: 16000,
+            mic_device_id: String::new(),
+            frame_us: 0,
+        };
+        // No microphone: the device's
+        assert_eq!(p.call_sound(None), (device_eq.clone(), device_mic));
+        // CVSD has its own processing, the device's EQ
+        assert_eq!(p.call_sound(Some(&voice("cvsd", "hfp"))), (device_eq.clone(), cvsd_mic));
+        // mSBC has nothing of its own
+        assert_eq!(p.call_sound(Some(&voice("msbc", "hfp"))), (device_eq.clone(), device_mic));
+        // LE Audio: by the card in force, not the link's codec name
+        assert_eq!(p.call_sound(Some(&voice("lc3", "le"))), (device_eq.clone(), device_mic));
+        p.le_low_latency = true;
+        assert_eq!(p.call_card(&voice("lc3", "le")), "lc3_ll");
+        assert_eq!(p.call_sound(Some(&voice("lc3", "le"))), (lc3_eq, device_mic));
+        // A preset of its own keeps the card's sound
+        p.le_preset = "48_2_1".into();
+        assert_eq!(p.call_card(&voice("lc3", "le")), "lc3_ll");
+        // Changed alone, they are taken in place; written only when set
+        let before = Profile::default();
+        assert!(before.only_live_processing_differs(&p.clone_with_calls_of(&before)));
+        let json = serde_json::to_value(&before).unwrap();
+        assert!(json.get("call_mic_processing").is_none() && json.get("call_media_eq").is_none());
+    }
+
+    #[test]
     fn the_hifi_cable_is_told_apart_from_vb_cable() {
         assert!(is_hifi_cable("Hi-Fi Cable Input (VB-Audio Hi-Fi Cable)"));
         assert!(!is_vb_cable("Hi-Fi Cable Input (VB-Audio Hi-Fi Cable)", true));
@@ -1635,14 +1826,14 @@ mod tests {
     }
 
     #[test]
-    fn an_le_audio_microphone_gets_a_cable_but_stays_closed() {
-        // LE Audio takes Auto as On: the cable is chosen and the microphone
-        // Off until it is turned on; On stays On
+    fn an_le_audio_microphone_gets_a_cable_and_keeps_its_mode() {
+        // As for classic devices: Auto opens the microphone only while an
+        // app records, so it stays Auto; On stays On
         let le = |mode: &str| Profile { le_audio: true, headset_mic: mode.into(), ..cabled("{hifi}", "") };
         let mut list = vec![le("auto"), le("on")];
         assert_eq!(fill_mic_outputs(&mut list, &cables(true, true), ""), 2);
         assert_eq!(setup(&list), [("{hifi}", "{vb}"), ("{hifi}", "{vb}")]);
-        assert_eq!((list[0].headset_mic.as_str(), list[1].headset_mic.as_str()), ("off", "on"));
+        assert_eq!((list[0].headset_mic.as_str(), list[1].headset_mic.as_str()), ("auto", "on"));
     }
 
     #[test]
@@ -1670,6 +1861,53 @@ mod tests {
         // Kept as saved
         let back: Profile = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
         assert_eq!(back, p);
+    }
+
+    #[test]
+    fn a_hearing_aid_has_its_own_session_and_one_can_play_beside_a_classic_device() {
+        use crate::stream::AshaRequest;
+        let aid = Profile {
+            device_address: "00:A2:D0:00:00:22".into(),
+            le_audio: true,
+            hearing_aid: true,
+            ..Profile::default()
+        };
+        let r = aid.to_request(1023).unwrap();
+        assert_eq!((r.asha, r.le.is_some()), (Some(AshaRequest::Device), false));
+        // The delay within what the core takes
+        let classic = Profile {
+            device_address: "00:A2:D0:00:00:02".into(),
+            hearing_aid_beside: "00:a2:d0:00:00:23".into(),
+            hearing_aid_delay_ms: 9000,
+            ..Profile::default()
+        };
+        assert_eq!(
+            classic.to_request(1023).unwrap().asha,
+            Some(AshaRequest::Beside { aid: [0x00, 0xA2, 0xD0, 0x00, 0x00, 0x23], delay_ms: 500, volume: -20 })
+        );
+        // None beside an LE Audio device, none for what is no address
+        let le = Profile { le_audio: true, ..classic.clone() };
+        assert_eq!(le.to_request(1023).unwrap().asha, None);
+        assert!(le.to_request(1023).unwrap().le.is_some());
+        let none = Profile { hearing_aid_beside: "none".into(), ..classic.clone() };
+        assert_eq!(none.to_request(1023).unwrap().asha, None);
+        // Its volume, never above the loudest; another volume or delay is
+        // taken while the stream plays, another hearing aid is not
+        let quiet = Profile { hearing_aid_volume: -64, ..classic.clone() };
+        assert!(matches!(quiet.to_request(1023).unwrap().asha, Some(AshaRequest::Beside { volume: -64, .. })));
+        let loud = Profile { hearing_aid_volume: 5, ..classic.clone() };
+        assert!(matches!(loud.to_request(1023).unwrap().asha, Some(AshaRequest::Beside { volume: 0, .. })));
+        assert!(classic.only_live_processing_differs(&quiet));
+        assert!(classic.only_live_processing_differs(&Profile { hearing_aid_delay_ms: 40, ..classic.clone() }));
+        assert!(
+            !classic.only_live_processing_differs(&Profile { hearing_aid_beside: String::new(), ..classic.clone() })
+        );
+        assert!(serde_json::to_string(&quiet).unwrap().contains("\"hearing_aid_volume\":-64"));
+        // Written only when set
+        let text = serde_json::to_string(&Profile { device_address: "00:A2:D0:00:00:02".into(), ..Profile::default() })
+            .unwrap();
+        assert!(!text.contains("hearing_aid"), "{text}");
+        assert!(serde_json::to_string(&classic).unwrap().contains("\"hearing_aid_delay_ms\":9000"));
     }
 
     #[test]
@@ -2081,15 +2319,11 @@ mod tests {
         // A change of it alone goes the headset microphone's way
         assert!(p.only_headset_mic_differs(&msbc));
         assert!(!p.only_headset_mic_differs(&Profile { codec: "sbc".into(), ..msbc.clone() }));
-        // LE Audio: the microphone's rate
+        // LE Audio: no call codec; a rate an older version saved counts as
+        // a change of the microphone alone when it goes
         let le = Profile { le_audio: true, ..p.clone() };
         let rate = Profile { mic_rate: 16000, ..le.clone() };
-        assert_eq!(serde_json::to_value(&rate).unwrap()["mic_rate"], 16000);
-        assert_eq!((rate.mic_rate_in_force(false), rate.mic_rate_in_force(true)), (Some(16000), None));
-        assert_eq!(le.mic_rate_in_force(false), None);
         assert!(le.only_headset_mic_differs(&rate));
-        // Neither applies to the other kind of device
-        assert_eq!(Profile { mic_rate: 16000, ..p.clone() }.mic_rate_in_force(false), None);
         assert_eq!(Profile { voice_codec: "msbc".into(), ..le }.voice_codec_in_force(false), None);
     }
 
@@ -2150,6 +2384,25 @@ mod tests {
         assert_eq!(consolidate(&mut list, "Buds | AAC"), ["B"]);
         assert_eq!(names(&list), ["A"]);
         assert!(list[0].codec_settings.contains_key("ldac"));
+    }
+
+    #[test]
+    fn le_channels_are_written_only_when_chosen_and_taken_in_place() {
+        let p = Profile { name: "Buds".into(), le_audio: true, ..Default::default() };
+        let out = serde_json::to_value(&p).unwrap();
+        assert!(out.get("le_swap_channels").is_none() && out.get("le_alone_channel").is_none());
+        assert_eq!(p.le_channels(), pipeline::channels::Channels::default());
+        let set = Profile { le_swap_channels: true, le_alone_channel: "left".into(), ..p.clone() };
+        let out = serde_json::to_value(&set).unwrap();
+        assert_eq!((&out["le_swap_channels"], &out["le_alone_channel"]), (&true.into(), &"left".into()));
+        assert_eq!(serde_json::from_value::<Profile>(out).unwrap(), set);
+        assert_eq!(
+            set.le_channels(),
+            pipeline::channels::Channels { swap: true, alone: pipeline::channels::AloneChannel::Left }
+        );
+        // A running stream takes them without starting again
+        assert!(p.only_live_processing_differs(&set));
+        assert!(!p.only_live_processing_differs(&Profile { le_low_latency: true, ..set }));
     }
 
     #[test]

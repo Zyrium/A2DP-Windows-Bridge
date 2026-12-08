@@ -250,7 +250,7 @@ pub fn service_uuids(file: &Path, address: &str) -> Option<Vec<String>> {
 
 /// "0000184e-0000-1000-8000-00805f9b34fb" for a 16-bit UUID; a 128-bit one
 /// from BTstack's order (most significant octet first)
-fn uuid_string(uuid16: u16, uuid128: &[u8; 16]) -> String {
+pub(super) fn uuid_string(uuid16: u16, uuid128: &[u8; 16]) -> String {
     if uuid16 != 0 {
         return format!("0000{uuid16:04x}-0000-1000-8000-00805f9b34fb");
     }

@@ -16,9 +16,12 @@
 //!   log files of each day, the newest first (the last [`MAX_LOG_BYTES`] of
 //!   each, [`LOG_BUDGET`] in all)
 //! - `logs/crash/`: crash reports (win_sys::crash)
-//! - `logs/hci/`: the flight recorder now and its saved files (unless left
-//!   out: they hold Bluetooth addresses; the recorder zeroes pairing keys).
-//!   Captures started by hand keep the keys and stay out.
+//! - `logs/hci/`: the flight recorder now, its saved files and the newest
+//!   captures started by hand (unless left out). Only masked ones
+//!   (bt_host::HciCapture::is_masked_file): no audio, Bluetooth addresses,
+//!   device names, pairing keys or keyboard and mouse input. A capture that
+//!   keeps any of that (developer mode) and a recording of a version before
+//!   the masking stay out.
 //!
 //! With `mask`, Bluetooth addresses (`<addr-N>`, the adapters' own
 //! `<adapter>`), USB serial numbers, device names (`<device-N>`) and the
@@ -47,6 +50,10 @@ const MAX_LOG_BYTES: usize = 16 * 1024 * 1024;
 const LOG_BUDGET: usize = 48 * 1024 * 1024;
 /// HCI flight recordings and crash minidumps that go in
 const MAX_RECORDINGS: usize = 5;
+/// Captures started by hand that go in, and their size in all (they grow
+/// with the stream's bit rate)
+const MAX_CAPTURES: usize = 3;
+const CAPTURE_BUDGET: u64 = 16 * 1024 * 1024;
 const MAX_DUMPS: usize = 2;
 const KEEP_BUNDLES: usize = 3;
 
@@ -189,13 +196,37 @@ fn add_folder(
         }
     }
     if hci {
-        let recordings = newest_first(files_in(&paths::recorder_dir(config), |n| n.ends_with(".pklg")));
+        // Only masked files: none an earlier version saved, none that
+        // developer mode told to keep audio, addresses or keys
+        let masked = |dir: &Path, skipped: &mut Vec<String>| {
+            let (masked, other): (Vec<_>, Vec<_>) = newest_first(files_in(dir, |n| n.ends_with(".pklg")))
+                .into_iter()
+                .partition(|(_, p)| bt_host::HciCapture::is_masked_file(p));
+            for (_, path) in &other {
+                skipped.push(format!("{}: not a masked capture", zip_name(config, path)));
+            }
+            masked
+        };
+        let recordings = masked(&paths::recorder_dir(config), skipped);
         for (_, path) in recordings.iter().skip(MAX_RECORDINGS) {
             skipped.push(format!("{}: older recording", zip_name(config, path)));
         }
         for (_, path) in recordings.into_iter().take(MAX_RECORDINGS) {
             if let Ok(data) = std::fs::read(&path) {
                 zip.add(&zip_name(config, &path), &data);
+            }
+        }
+        // Captures started by hand: hci_<stamp>.pklg at the top of the folder
+        let mut budget = CAPTURE_BUDGET;
+        for (i, (name, path)) in masked(config, skipped).into_iter().enumerate() {
+            let size = std::fs::metadata(&path).map_or(u64::MAX, |m| m.len());
+            if i >= MAX_CAPTURES {
+                skipped.push(format!("{name}: older capture"));
+            } else if size > budget {
+                skipped.push(format!("{name}: over the size limit"));
+            } else if let Ok(data) = std::fs::read(&path) {
+                budget -= size;
+                zip.add(&format!("logs/hci/{name}"), &data);
             }
         }
         // Chip probe reports: raw HCI answers with the adapter's address
@@ -258,9 +289,12 @@ fn readme(stamp: &str, mask: bool, hci: bool, skipped: &[String]) -> String {
                           (driver changes)\n\
          logs/crash/      crash reports: .txt, and .dmp minidumps for Visual Studio / WinDbg (raw memory: not masked)\n\
          logs/hci/        HCI captures (.pklg) for Wireshark: recorder-* is the flight recorder at the time of\n\
-                          this bundle, hci-* were saved when a stream failed. Media payloads are cut short\n\
-                          and pairing keys zeroed (link keys, LTK, IRK, CSRK, DH key); captures started by\n\
-                          hand are not included (they keep them)\n\
+                          this bundle, hci-* were saved when a stream failed, hci_* were started by hand.\n\
+                          All are masked: no audio (media, SCO and ISO packets hold their headers only),\n\
+                          Bluetooth addresses (numbered stand-ins; a public address keeps its manufacturer\n\
+                          part), device names (device-N), pairing keys, keyboard and mouse input, the\n\
+                          track title and player name, calls and callers, or AirPods' serial numbers\n\
+                          (all zeroed). Not hidden: what else a device says in its own vendor's messages\n\
          probe/           chip probe reports (Adapter > Read chip info, developer mode): the adapter's\n\
                           answers to read commands, with its address; only with the HCI captures\n\n",
         env!("CARGO_PKG_VERSION")
@@ -279,7 +313,7 @@ fn readme(stamp: &str, mask: bool, hci: bool, skipped: &[String]) -> String {
     if !hci {
         s.push_str("HCI captures and chip probe reports: left out\n");
     } else if mask {
-        s.push_str("HCI captures: they contain the full Bluetooth addresses and device names (not the pairing keys)\n");
+        s.push_str("Chip probe reports (probe/): they contain the adapter's full Bluetooth address\n");
     }
     for k in skipped {
         let _ = writeln!(s, "left out: {k}");
@@ -415,7 +449,13 @@ mod tests {
         w(paths::core_log_file(&config, "2026-10-28"), "core 28");
         w(paths::verbose_file(&config), "{}");
         w(paths::crash_dir(&config).join("bluecaster-core-20261027-120000-000.txt"), "crash");
-        w(paths::recorder_dir(&config).join("hci-20261027_120000-x.pklg"), "pklg");
+        // A masked recording and capture, and ones that are not
+        let note = bt_host::MASKED_NOTE;
+        let masked = [&[0, 0, 0, 9 + note.len() as u8][..], &[0; 8], &[0xFC], note.as_bytes()].concat();
+        w(paths::recorder_dir(&config).join("hci-20261026_120000-old.pklg"), "pklg");
+        w(paths::capture_file(&config, "20261027_140000"), "pklg");
+        std::fs::write(paths::recorder_dir(&config).join("hci-20261027_120000-x.pklg"), &masked).unwrap();
+        std::fs::write(paths::capture_file(&config, "20261027_130000"), &masked).unwrap();
         w(paths::bundles_dir(&config).join("bluecaster-diag-20261027_120000.zip"), "zip");
 
         let mut zip = ZipWriter::new((2026, 10, 28, 12, 0, 0));
@@ -434,11 +474,19 @@ mod tests {
                 "logs/2026-10-28/core.log",
                 "logs/crash/bluecaster-core-20261027-120000-000.txt",
                 "logs/hci/hci-20261027_120000-x.pklg",
+                "logs/hci/hci_20261027_130000.pklg",
                 "profiles.json",
                 "settings.json",
             ]
         );
-        assert!(skipped.is_empty(), "{skipped:?}");
+        assert_eq!(
+            skipped,
+            [
+                "logs/hci/hci-20261026_120000-old.pklg: not a masked capture",
+                "hci_20261027_140000.pklg: not a masked capture"
+            ]
+        );
+        skipped.clear();
         // Without the HCI captures
         let mut zip = ZipWriter::new((2026, 10, 28, 12, 0, 0));
         add_folder(&mut zip, &config, &mut |s| s, false, &mut skipped);

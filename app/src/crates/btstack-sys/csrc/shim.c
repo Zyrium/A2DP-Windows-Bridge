@@ -24,6 +24,7 @@
 #include <windows.h>
 
 #include "bluetooth.h"
+#include "btstack_debug.h"
 #include "btstack_defines.h"
 #include "btstack_memory.h"
 #include "btstack_run_loop.h"
@@ -349,6 +350,8 @@ enum {
     SOURCE_SDP_SERVICES = 13,
     SOURCE_SCO = 14,
     SOURCE_HID = 15,
+    SOURCE_L2CAP_CBM = 16,
+    SOURCE_L2CAP_CLASSIC = 17,
 };
 
 /* A keyboard being added that may ask for a passkey (bluecaster_hid_pairing_target) */
@@ -611,6 +614,26 @@ uint8_t bluecaster_hfp_ag_remote_codecs(uint16_t acl_handle, uint8_t *out, uint8
     return n;
 }
 
+/* Why the HFP AG on `acl_handle` sends nothing (diagnostics, an audio
+ * connection that never came): out[0] state, [1] codecs state, [2] command,
+ * [3] ok pending, [4] establish audio connection, [5] RFCOMM can send,
+ * [6] ACL can send, [7] HCI packet buffer taken, [8] response pending for
+ * command. 0 without such a connection, else the bytes written (9). */
+uint8_t bluecaster_hfp_ag_send_state(uint16_t acl_handle, uint8_t *out, uint8_t max) {
+    hfp_connection_t *c = get_hfp_connection_context_for_acl_handle(acl_handle, HFP_ROLE_AG);
+    if (c == NULL || max < 9) return 0;
+    out[0] = (uint8_t)c->state;
+    out[1] = (uint8_t)c->codecs_state;
+    out[2] = (uint8_t)c->command;
+    out[3] = c->ok_pending;
+    out[4] = c->establish_audio_connection;
+    out[5] = c->rfcomm_cid != 0 && rfcomm_can_send_packet_now(c->rfcomm_cid) ? 1 : 0;
+    out[6] = hci_can_send_acl_packet_now(c->acl_handle) ? 1 : 0;
+    out[7] = hci_is_packet_buffer_reserved() ? 1 : 0;
+    out[8] = (uint8_t)c->response_pending_for_command;
+    return 9;
+}
+
 /* The voice codecs the AG offers from now on (HFP codec ids, in its
  * preference order, at most 3). BTstack suggests the first one the
  * headphones listed and CVSD when none is. Without voice (CVSD only, for
@@ -767,32 +790,33 @@ uint8_t bluecaster_sdp_query_rfcomm(const uint8_t *addr, const uint8_t *uuid128)
 /* The services a device lists (developer mode): every record with L2CAP in
  * its protocols, attributes ServiceClassIDList and ServiceName. Queued like
  * the RFCOMM query above; the results (SDP_EVENT_QUERY_ATTRIBUTE_VALUE per
- * byte, then SDP_EVENT_QUERY_COMPLETE) go to SOURCE_SDP_SERVICES. */
+ * byte, then SDP_EVENT_QUERY_COMPLETE) go to SOURCE_SDP_SERVICES.
+ *
+ * A second query then asks for the Device ID record (PnP Information) by its
+ * class: the Device ID record need not list L2CAP, and AirPods 4 list it
+ * without (#595). Its records come with SDP_SERVICES_DEVICE_ID_RECORDS added
+ * to their record ids, so they never mix with the first query's; one
+ * SDP_EVENT_QUERY_COMPLETE ends both. */
 static btstack_context_callback_registration_t sdp_services_request;
 static btstack_context_callback_registration_t sdp_services_kick;
 static int sdp_services_wanted;
 static int sdp_services_listed;
+/* 0: the services, 1: the Device ID record */
+static int sdp_services_step;
 static bd_addr_t sdp_services_addr;
+#define SDP_SERVICES_DEVICE_ID_RECORDS 0x8000u
 /* Own buffers: the SDP client reads them while the query runs */
 static const uint8_t sdp_services_pattern[] = {0x35, 0x03, 0x19, 0x01, 0x00};
-static const uint8_t sdp_services_attributes[] = {0x35, 0x06, 0x09, 0x00, 0x01, 0x09, 0x01, 0x00};
+static const uint8_t sdp_services_device_id_pattern[] = {0x35, 0x03, 0x19, 0x12, 0x00};
+/* Service class list, service name, and the Device ID record's vendor id,
+ * product id and vendor id source (other records use these ids for other
+ * things: read only where the class is PnP Information) */
+static const uint8_t sdp_services_attributes[] = {0x35, 0x0F, 0x09, 0x00, 0x01, 0x09, 0x01, 0x00, 0x09,
+                                                  0x02, 0x01, 0x09, 0x02, 0x02, 0x09, 0x02, 0x05};
 
-static void sdp_services_start(void *context) {
-    (void)context;
-    sdp_services_listed = 0;
-    if (!sdp_services_wanted) return;
-    sdp_services_wanted = 0;
-    uint8_t status = sdp_client_query(&handler_sdp_services, sdp_services_addr, sdp_services_pattern,
-                                      sdp_services_attributes);
-    if (status != ERROR_CODE_SUCCESS) {
-        uint8_t event[3] = {SDP_EVENT_QUERY_COMPLETE, 1, status};
-        handler_sdp_services(HCI_EVENT_PACKET, 0, event, sizeof(event));
-    }
-}
+static void sdp_services_start(void *context);
 
-uint8_t bluecaster_sdp_query_services(const uint8_t *addr) {
-    if (sdp_services_wanted) return ERROR_CODE_COMMAND_DISALLOWED;
-    memcpy(sdp_services_addr, addr, 6);
+static uint8_t sdp_services_register(void) {
     sdp_services_wanted = 1;
     if (!sdp_services_listed) {
         sdp_services_listed = 1;
@@ -810,11 +834,62 @@ uint8_t bluecaster_sdp_query_services(const uint8_t *addr) {
     return ERROR_CODE_SUCCESS;
 }
 
+static void sdp_services_complete(uint8_t status) {
+    sdp_services_step = 0;
+    uint8_t event[3] = {SDP_EVENT_QUERY_COMPLETE, 1, status};
+    handler_sdp_services(HCI_EVENT_PACKET, 0, event, sizeof(event));
+}
+
+static void handler_sdp_services_steps(uint8_t t, uint16_t c, uint8_t *p, uint16_t s) {
+    /* Event code, its length, then (COMPLETE) the status or (ATTRIBUTE_VALUE)
+     * the record id */
+    if (t == HCI_EVENT_PACKET && s >= 3 && p[0] == SDP_EVENT_QUERY_COMPLETE) {
+        uint8_t status = p[2];
+        if (sdp_services_step == 0 && status == ERROR_CODE_SUCCESS) {
+            sdp_services_step = 1;
+            if (sdp_services_register() == ERROR_CODE_SUCCESS) return;
+        }
+        /* The services are listed either way: a Device ID query that failed
+         * only leaves the id unknown */
+        sdp_services_complete(sdp_services_step == 1 ? ERROR_CODE_SUCCESS : status);
+        return;
+    }
+    if (sdp_services_step == 1 && t == HCI_EVENT_PACKET && s >= 4 && s <= 32 &&
+        p[0] == SDP_EVENT_QUERY_ATTRIBUTE_VALUE) {
+        uint8_t event[32];
+        memcpy(event, p, s);
+        little_endian_store_16(event, 2, little_endian_read_16(p, 2) | SDP_SERVICES_DEVICE_ID_RECORDS);
+        handler_sdp_services(t, c, event, s);
+        return;
+    }
+    handler_sdp_services(t, c, p, s);
+}
+
+static void sdp_services_start(void *context) {
+    (void)context;
+    sdp_services_listed = 0;
+    if (!sdp_services_wanted) return;
+    sdp_services_wanted = 0;
+    const uint8_t *pattern = sdp_services_step == 1 ? sdp_services_device_id_pattern : sdp_services_pattern;
+    uint8_t status = sdp_client_query(&handler_sdp_services_steps, sdp_services_addr, pattern, sdp_services_attributes);
+    if (status != ERROR_CODE_SUCCESS) {
+        sdp_services_complete(sdp_services_step == 1 ? ERROR_CODE_SUCCESS : status);
+    }
+}
+
+uint8_t bluecaster_sdp_query_services(const uint8_t *addr) {
+    if (sdp_services_wanted) return ERROR_CODE_COMMAND_DISALLOWED;
+    memcpy(sdp_services_addr, addr, 6);
+    sdp_services_step = 0;
+    return sdp_services_register();
+}
+
 /* sdp_client_deinit, and a services query asked for in this run is
  * forgotten (the next run may ask again) */
 void bluecaster_sdp_client_deinit(void) {
     sdp_client_deinit();
     sdp_services_wanted = 0;
+    sdp_services_step = 0;
 }
 
 /* ======================================================================== */
@@ -1005,6 +1080,10 @@ uint8_t bluecaster_cmd_read_failed_contact_counter(uint16_t con_handle) {
     return hci_send_cmd(&hci_read_failed_contact_counter, con_handle);
 }
 
+uint8_t bluecaster_cmd_read_clock(uint16_t con_handle) {
+    return hci_send_cmd(&hci_read_clock, con_handle, 1); /* piconet clock */
+}
+
 uint8_t bluecaster_cmd_read_link_quality(uint16_t con_handle) {
     return hci_send_cmd(&hci_read_link_quality, con_handle);
 }
@@ -1052,6 +1131,13 @@ int bluecaster_acl_role(uint16_t con_handle) {
     return r == HCI_ROLE_INVALID ? -1 : (int)r;
 }
 
+/* Whether BTstack has a connection for the handle. 1 before hci_init:
+   nothing to wait for then */
+int bluecaster_acl_link_known(uint16_t con_handle) {
+    if (transport_packet_handler == NULL) return 1;
+    return hci_connection_for_handle(con_handle) != NULL;
+}
+
 int bluecaster_acl_encryption_key_size(uint16_t con_handle) {
     if (hci_connection_for_handle(con_handle) == NULL) return -1;
     return gap_encryption_key_size(con_handle);
@@ -1073,6 +1159,24 @@ uint8_t bluecaster_cmd_read_bd_addr(void) {
 
 uint8_t bluecaster_cmd_read_local_version(void) {
     return hci_send_cmd(&hci_read_local_version_information);
+}
+
+/* The device whose next outgoing SDP channel asks for authentication and
+   encryption first (patched l2cap.c): a connect authenticates before its SDP
+   query, as Windows does. Once, then off. */
+static bd_addr_t secure_sdp_addr;
+static int secure_sdp_armed;
+
+void bluecaster_secure_next_sdp(const uint8_t *addr) {
+    secure_sdp_armed = addr != NULL;
+    if (addr != NULL) memcpy(secure_sdp_addr, addr, 6);
+}
+
+int bluecaster_secure_sdp_to(const uint8_t *address, uint16_t psm) {
+    if (!secure_sdp_armed || psm != 0x0001 /* SDP */ || memcmp(address, secure_sdp_addr, 6) != 0) return 0;
+    secure_sdp_armed = 0;
+    log_info("SDP channel to %s: authenticate first", bd_addr_to_str(secure_sdp_addr));
+    return 1;
 }
 
 uint8_t bluecaster_cmd_create_connection_cancel(const uint8_t *addr) {
@@ -1273,6 +1377,20 @@ static const btstack_tlv_t le_tlv_rust = {&rs_tlv_get_tag, &rs_tlv_store_tag, &r
 
 /* LE bonds in the Rust TLV store (le_device_db_tlv), SM with LE Secure
  * Connections, Just Works and bonding, GATT client, ISO. */
+/* The parameters of the next LE connection attempt: scan interval and
+ * window, connection interval range */
+static uint16_t le_conn_scan_interval = 0x0060;
+static uint16_t le_conn_scan_window = 0x0030;
+static uint16_t le_conn_interval_min = 0x0008;
+static uint16_t le_conn_interval_max = 0x0018;
+static uint16_t le_conn_latency = 0;
+static uint16_t le_conn_supervision_timeout = 500;
+
+static void le_conn_parameters_apply(void) {
+    gap_set_connection_parameters(le_conn_scan_interval, le_conn_scan_window, le_conn_interval_min,
+                                  le_conn_interval_max, le_conn_latency, le_conn_supervision_timeout, 0, 0);
+}
+
 int bluecaster_le_init(void) {
     le_slots_reset();
     cig_slots_reset();
@@ -1305,13 +1423,25 @@ int bluecaster_le_init(void) {
      * uses). The short one dropped the ACL less than a second after the
      * first CIS came up on a Realtek adapter with three headphones: the
      * CIG's schedule leaves the ACL few events while it starts. */
-    gap_set_connection_parameters(0x0060, 0x0030, 0x0008, 0x0018, 0, 500, 0, 0);
+    le_conn_scan_interval = 0x0060;
+    le_conn_scan_window = 0x0030;
+    le_conn_interval_min = 0x0008;
+    le_conn_interval_max = 0x0018;
+    le_conn_latency = 0;
+    le_conn_supervision_timeout = 500;
+    le_conn_parameters_apply();
 
     memset(&le_hci_registration, 0, sizeof(le_hci_registration));
     le_hci_registration.callback = &le_hci_handler;
     hci_add_event_handler(&le_hci_registration);
     hci_register_iso_packet_handler(&handler_iso);
     return 1;
+}
+
+/* The LE TLV was replaced (the adapter's own bonds): le_device_db reads its
+ * entries again */
+void bluecaster_le_rescan_bonds(void) {
+    le_device_db_tlv_configure(&le_tlv_rust, NULL);
 }
 
 void bluecaster_le_deinit(int att_server_started) {
@@ -1326,6 +1456,7 @@ void bluecaster_le_deinit(int att_server_started) {
 }
 
 /* ---- GAP ---- */
+
 
 uint8_t bluecaster_gap_connect(const uint8_t *addr, uint8_t addr_type) {
     bd_addr_t a;
@@ -1349,7 +1480,21 @@ uint8_t bluecaster_gap_auto_connection_stop_all(void) {
 /* How much of the time a connection attempt listens for its device; the
  * other parameters as bluecaster_le_init sets them */
 void bluecaster_gap_connection_scan(uint16_t interval, uint16_t window) {
-    gap_set_connection_parameters(interval, window, 0x0008, 0x0018, 0, 500, 0, 0);
+    le_conn_scan_interval = interval;
+    le_conn_scan_window = window;
+    le_conn_parameters_apply();
+}
+
+/* The link parameters of the next connection attempt: the connection
+ * interval range (1.25 ms units), the peripheral latency and the
+ * supervision timeout (10 ms units). Hearing aids start at the parameters
+ * they stream with. */
+void bluecaster_gap_connection_link(uint16_t min, uint16_t max, uint16_t latency, uint16_t supervision_timeout) {
+    le_conn_interval_min = min;
+    le_conn_interval_max = max;
+    le_conn_latency = latency;
+    le_conn_supervision_timeout = supervision_timeout;
+    le_conn_parameters_apply();
 }
 
 /* The controller has LE (only meaningful while LE is not hidden) */
@@ -1700,6 +1845,17 @@ uint8_t bluecaster_broadcast_advertise(uint8_t slot, uint8_t sid, uint16_t adv_i
     return status;
 }
 
+/* Replaces the periodic advertising data (the BASE) of slot `slot` while it
+ * runs: a new configuration of the same broadcast */
+uint8_t bluecaster_broadcast_set_pa_data(uint8_t slot, const uint8_t *pa, uint16_t pa_len) {
+    bc_slot_t *s = bc_slot(slot);
+    if (s == NULL) return ERROR_CODE_INVALID_HCI_COMMAND_PARAMETERS;
+    if (!s->adv_in_use) return ERROR_CODE_COMMAND_DISALLOWED;
+    if (pa_len > BLUECASTER_ADV_DATA_MAX) return ERROR_CODE_INVALID_HCI_COMMAND_PARAMETERS;
+    memcpy(s->pa_data, pa, pa_len);
+    return gap_periodic_advertising_set_data(s->adv_handle, pa_len, s->pa_data);
+}
+
 /* Stops periodic and extended advertising of slot `slot` and removes its
  * set */
 uint8_t bluecaster_broadcast_advertise_stop(uint8_t slot) {
@@ -1716,8 +1872,8 @@ uint8_t bluecaster_broadcast_advertise_stop(uint8_t slot) {
  * (GAP_SUBEVENT_BIG_CREATED follows, after BTstack set up the ISO data
  * paths). `code`: 16 bytes, or NULL for an unencrypted BIG. */
 uint8_t bluecaster_big_create(uint8_t big_handle, uint8_t num_bis, uint32_t sdu_interval_us, uint16_t max_sdu,
-                          uint16_t max_transport_latency_ms, uint8_t rtn, uint8_t phy, uint8_t framing,
-                          const uint8_t *code) {
+                          uint16_t max_transport_latency_ms, uint8_t rtn, uint8_t phy, uint8_t packing,
+                          uint8_t framing, const uint8_t *code) {
     bc_slot_t *s = bc_slot(big_handle);
     if (s == NULL) return ERROR_CODE_INVALID_HCI_COMMAND_PARAMETERS;
     if (!s->adv_in_use || s->big_in_use) return ERROR_CODE_COMMAND_DISALLOWED;
@@ -1732,7 +1888,7 @@ uint8_t bluecaster_big_create(uint8_t big_handle, uint8_t num_bis, uint32_t sdu_
     p->max_transport_latency_ms = max_transport_latency_ms;
     p->rtn = rtn;
     p->phy = phy;
-    p->packing = 0; /* sequential */
+    p->packing = packing; /* 0 sequential, 1 interleaved */
     p->framing = framing;
     p->encryption = code != NULL;
     if (code != NULL) memcpy(p->broadcast_code, code, 16);
@@ -1746,4 +1902,133 @@ uint8_t bluecaster_big_terminate(uint8_t big_handle) {
     bc_slot_t *s = bc_slot(big_handle);
     if (s == NULL || !s->big_in_use) return ERROR_CODE_COMMAND_DISALLOWED;
     return gap_big_terminate(big_handle);
+}
+
+/* ---- LE credit based channels (ASHA: the audio of a hearing aid) ---- */
+
+/* One channel per hearing aid. BTstack keeps a pointer to the SDU it sends
+ * until L2CAP_EVENT_PACKET_SENT, and to the buffer incoming SDUs are put
+ * together in: both live here. A hearing aid sends nothing on its channel,
+ * so the receive buffer is small. */
+#define BLUECASTER_CBM_CHANNELS 4
+#define BLUECASTER_CBM_SDU_MAX  512
+#define BLUECASTER_CBM_RX_MTU   64
+
+typedef struct {
+    uint16_t cid; /* 0: free */
+    uint8_t tx[BLUECASTER_CBM_SDU_MAX];
+    uint8_t rx[BLUECASTER_CBM_RX_MTU];
+} cbm_slot_t;
+
+static cbm_slot_t cbm_slots[BLUECASTER_CBM_CHANNELS];
+
+static cbm_slot_t *cbm_slot(uint16_t cid) {
+    for (int i = 0; i < BLUECASTER_CBM_CHANNELS; i++) {
+        if (cbm_slots[i].cid == cid) return &cbm_slots[i];
+    }
+    return NULL;
+}
+
+/* The channel's events (L2CAP_EVENT_CBM_CHANNEL_OPENED, _PACKET_SENT,
+ * _CHANNEL_CLOSED) go to SOURCE_L2CAP_CBM; a channel that did not open or
+ * was closed gives its slot back first */
+static void handler_l2cap_cbm(uint8_t t, uint16_t c, uint8_t *p, uint16_t s) {
+    if (t == HCI_EVENT_PACKET && s >= 4) {
+        uint16_t closed = 0;
+        if (p[0] == L2CAP_EVENT_CHANNEL_CLOSED) closed = little_endian_read_16(p, 2);
+        if (p[0] == L2CAP_EVENT_CBM_CHANNEL_OPENED && s >= 17 && p[2] != 0) closed = little_endian_read_16(p, 15);
+        cbm_slot_t *slot = closed != 0 ? cbm_slot(closed) : NULL;
+        if (slot != NULL) slot->cid = 0;
+    }
+    bluecaster_rs_on_packet(SOURCE_L2CAP_CBM, t, c, p, s);
+}
+
+/* Opens a channel to `psm` on the LE link `con_handle` (which the caller has
+ * encrypted if the device wants that); L2CAP_EVENT_CBM_CHANNEL_OPENED
+ * follows. The peer gets credits as it uses them up. */
+uint8_t bluecaster_cbm_connect(uint16_t con_handle, uint16_t psm, uint16_t *out_cid) {
+    cbm_slot_t *slot = cbm_slot(0);
+    if (slot == NULL) return BTSTACK_MEMORY_ALLOC_FAILED;
+    uint16_t cid = 0;
+    uint8_t status = l2cap_cbm_create_channel(&handler_l2cap_cbm, con_handle, psm, slot->rx, BLUECASTER_CBM_RX_MTU,
+                                              L2CAP_LE_AUTOMATIC_CREDITS, LEVEL_0, &cid);
+    if (status == ERROR_CODE_SUCCESS) {
+        slot->cid = cid;
+        *out_cid = cid;
+    }
+    return status;
+}
+
+/* One SDU. BTSTACK_ACL_BUFFERS_FULL while the SDU before it is not sent yet
+ * (L2CAP_EVENT_PACKET_SENT tells): nothing taken. BTstack waits for the
+ * peer's credits by itself. */
+uint8_t bluecaster_cbm_send(uint16_t cid, const uint8_t *sdu, uint16_t len) {
+    cbm_slot_t *slot = cid != 0 ? cbm_slot(cid) : NULL;
+    if (slot == NULL) return L2CAP_LOCAL_CID_DOES_NOT_EXIST;
+    if (len > BLUECASTER_CBM_SDU_MAX) return L2CAP_DATA_LEN_EXCEEDS_REMOTE_MTU;
+    /* The buffer still holds the SDU being sent: ask BTstack before the copy */
+    if (!l2cap_can_send_packet_now(cid)) return BTSTACK_ACL_BUFFERS_FULL;
+    memcpy(slot->tx, sdu, len);
+    return l2cap_send(cid, slot->tx, len);
+}
+
+/* All slots free (the stack was shut down: its channels are gone) */
+void bluecaster_cbm_reset(void) {
+    memset(cbm_slots, 0, sizeof(cbm_slots));
+}
+
+/* ======================================================================== */
+/* Classic L2CAP channels in basic mode (vendor control protocols)          */
+/* ======================================================================== */
+
+/* Their events (L2CAP_EVENT_INCOMING_CONNECTION, _CHANNEL_OPENED,
+ * _CHANNEL_CLOSED, _CAN_SEND_NOW) and data (L2CAP_DATA_PACKET, channel =
+ * local cid): SOURCE_L2CAP_CLASSIC */
+static void handler_l2cap_classic(uint8_t t, uint16_t c, uint8_t *p, uint16_t s) {
+    bluecaster_rs_on_packet(SOURCE_L2CAP_CLASSIC, t, c, p, s);
+}
+
+/* Opens a channel to `psm` of the device, over its ACL link; basic mode
+ * (BTstack's default for classic channels) */
+uint8_t bluecaster_l2cap_create_channel(const uint8_t *addr, uint16_t psm, uint16_t mtu, uint16_t *out_cid) {
+    bd_addr_t a;
+    memcpy(a, addr, 6);
+    return l2cap_create_channel(&handler_l2cap_classic, a, psm, mtu, out_cid);
+}
+
+/* Channels a device opens to `psm` come as L2CAP_EVENT_INCOMING_CONNECTION,
+ * to accept or decline. Encryption needed (the device is paired). */
+uint8_t bluecaster_l2cap_register_service(uint16_t psm, uint16_t mtu) {
+    return l2cap_register_service(&handler_l2cap_classic, psm, mtu, LEVEL_2);
+}
+
+/* LE Connection Update with one interval (1.25 ms units), the latency in
+ * connection events, the supervision timeout (10 ms units) and the connection
+ * event length (0.625 ms units; ASHA wants it non-zero). Sent as the HCI
+ * command itself: BTstack's gap_update_connection_parameters takes the event
+ * length from the values new connections are made with, which stay as they
+ * are. BTSTACK_ACL_BUFFERS_FULL while another command is on its way: ask
+ * again a little later. */
+uint8_t bluecaster_le_update_connection(uint16_t con_handle, uint16_t interval, uint16_t latency, uint16_t timeout,
+                                        uint16_t ce_length) {
+    if (!hci_can_send_command_packet_now()) return BTSTACK_ACL_BUFFERS_FULL;
+    return hci_send_cmd(&hci_le_connection_update, con_handle, interval, interval, latency, timeout, ce_length,
+                        ce_length);
+}
+
+/* LE Set PHY: 2M both ways preferred (BTstack sends it when it can) */
+uint8_t bluecaster_le_prefer_2m_phy(uint16_t con_handle) {
+    return gap_le_set_phy(con_handle, 0, 2, 2, 0);
+}
+
+/* LE Set Data Length: PDUs of up to `tx_octets` (BTstack sends it when it
+ * can); the time is that of the longest PDU, which every controller takes */
+uint8_t bluecaster_le_set_data_length(uint16_t con_handle, uint8_t tx_octets) {
+    return gap_le_set_data_length(con_handle, tx_octets, 2120);
+}
+
+/* The connection interval of an LE link in 1.25 ms units, as its last
+ * connection (update) complete event said; 0: no such link */
+uint16_t bluecaster_le_connection_interval(uint16_t con_handle) {
+    return gap_le_connection_interval(con_handle);
 }

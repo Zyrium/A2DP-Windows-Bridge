@@ -725,6 +725,7 @@ pub fn from_windows_driver(name: &str) -> Option<Vec<u8>> {
     driver_files(&windows, name).iter().find_map(|path| {
         let data = std::fs::read(path).ok().filter(|d| d.starts_with(MAGIC) || d.starts_with(CORE_MAGIC))?;
         tracing::info!("realtek: {name} from Realtek's driver ({}), {} bytes", file_name(path), data.len());
+        crate::driver_files::note_driver_file(name, path);
         Some(data)
     })
 }

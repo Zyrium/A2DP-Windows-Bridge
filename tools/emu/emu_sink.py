@@ -5,7 +5,7 @@ Runs two Bumble virtual controllers on one in-process link:
     `bluecaster-core.exe --cli --hci-tcp 127.0.0.1:<port>`
   - controller "SINK" is driven by a Bumble host acting as an A2DP sink that
     offers SBC (SBC XQ capable), AAC, aptX, aptX HD, aptX LL, LDAC, LHDC V5,
-    FastStream, Opus, Opus 05 and aptX Adaptive like a typical headset; with
+    FastStream, Opus, Opus 05, aptX Adaptive and SSC like a typical headset; with
     --hfp also an HFP hands-free unit with SCO audio (hfp_audio.py)
 
 The sink's HCI traffic is written to a PacketLogger (.pklg) capture, so
@@ -33,6 +33,7 @@ from bumble.a2dp import (
     make_audio_sink_service_sdp_records,
 )
 from bumble.avdtp import (
+    AVDTP_PSM,
     AVDTP_AUDIO_MEDIA_TYPE,
     AVDTP_BAD_STATE_ERROR,
     AVDTP_DELAY_REPORTING_SERVICE_CATEGORY,
@@ -51,6 +52,7 @@ from bumble.avdtp import (
 )
 from bumble.controller import Controller
 from bumble.device import Device
+from bumble import l2cap
 from bumble.core import BT_BR_EDR_TRANSPORT, UUID
 from bumble.host import Host
 from bumble.link import LocalLink
@@ -62,6 +64,10 @@ from bumble.transport import open_transport
 from bumble.transport.common import AsyncPipeSink
 
 BLUECASTER_ADDRESS = '00:A2:D0:00:00:01'
+# The Device ID each vendor's earbuds list by default: source 1 (Bluetooth
+# SIG company id), vendor id, product id. BlueCaster tells the vendors apart
+# by it, never by the name.
+VENDOR_DEVICE_IDS = {'huawei': (1, 0x027D, 0x0001), 'oppo': (1, 0x079A, 0x0001), 'airpods': (1, 0x004C, 0x2014)}
 SINK_ADDRESS = '00:A2:D0:00:00:02'
 
 log = logging.getLogger('emu_sink')
@@ -127,6 +133,10 @@ class EmuController(Controller):
     # Seconds between an HCI Disconnect and its Disconnection Complete: the
     # link stays up meanwhile, as with headphones that take their time
     disconnect_delay = 0
+    # Seconds BlueCaster's own Encryption Change comes after the sink's
+    # (--encryption-change-delay): over USB a real adapter can deliver the
+    # device's next ACL packet first (issue #602)
+    encryption_change_delay = 0
 
     # Link details BlueCaster reads, none of which Bumble answers: link quality,
     # supervision timeout and the remote version as a controller has them,
@@ -243,6 +253,71 @@ class EmuController(Controller):
             self.inquiry_task = None
         return hci.HCI_StatusReturnParameters(hci.HCI_ErrorCode.SUCCESS)
 
+    # The connection interval range of the last LE connection attempt (1.25
+    # ms units): a hearing aid of emu_asha.py drops a link that does not
+    # start at 20 ms
+    le_connect_interval = None
+
+    def on_hci_le_create_connection_command(self, command):
+        self.le_connect_interval = (command.connection_interval_min, command.connection_interval_max)
+        print(f'le create connection interval={command.connection_interval_min}-'
+              f'{command.connection_interval_max} latency={command.max_latency} '
+              f'timeout={command.supervision_timeout}', flush=True)
+        return super().on_hci_le_create_connection_command(command)
+
+    def on_hci_le_extended_create_connection_command(self, command):
+        self.le_connect_interval = (command.connection_interval_mins[0], command.connection_interval_maxs[0])
+        print(f'le create connection interval={self.le_connect_interval[0]}-{self.le_connect_interval[1]} '
+              f'latency={command.max_latencies[0]} timeout={command.supervision_timeouts[0]}', flush=True)
+        return super().on_hci_le_extended_create_connection_command(command)
+    # Called once each time the host stops an LE scan (emu_asha.py
+    # --new-address-after-scan)
+    scan_stopped_hooks = ()
+
+    def on_hci_le_set_scan_enable_command(self, command):
+        result = super().on_hci_le_set_scan_enable_command(command)
+        if not command.le_scan_enable:
+            for hook in self.scan_stopped_hooks:
+                hook()
+        return result
+
+    def on_hci_le_connection_update_command(self, command):
+        # Taken as asked (Bumble's controller has no such command): the host
+        # gets LE Connection Update Complete with its own values. ASHA asks
+        # for a 20 ms interval before it streams.
+        print(f'le connection update interval={command.connection_interval_max} '
+              f'latency={command.max_latency} timeout={command.supervision_timeout} '
+              f'ce={command.min_ce_length}', flush=True)
+        self._send_hci_command_status(hci.HCI_COMMAND_STATUS_PENDING, command.op_code)
+        self.send_hci_packet(hci.HCI_LE_Connection_Update_Complete_Event(
+            status=hci.HCI_ErrorCode.SUCCESS, connection_handle=command.connection_handle,
+            connection_interval=command.connection_interval_max, peripheral_latency=command.max_latency,
+            supervision_timeout=command.supervision_timeout))
+        return None
+
+    def on_hci_le_set_phy_command(self, command):
+        # Taken as asked too (Bumble's controller has no such command and,
+        # as it expects Command Status from a handler, would not answer at
+        # all: BTstack then sends no further command). ASHA asks for 2M.
+        print(f'le set phy tx={int(command.tx_phys)} rx={int(command.rx_phys)}', flush=True)
+        self._send_hci_command_status(hci.HCI_COMMAND_STATUS_PENDING, command.op_code)
+        phy = 2 if int(command.tx_phys) & 2 else 1
+        self.send_hci_packet(hci.HCI_LE_PHY_Update_Complete_Event(
+            status=hci.HCI_ErrorCode.SUCCESS, connection_handle=command.connection_handle, tx_phy=phy, rx_phy=phy))
+        return None
+
+    # Called for the first Create Connection, which is refused with ACL
+    # Connection Already Exists: the peer pages this controller at that
+    # moment (--crossed-page)
+    crossed_page = None
+
+    def on_hci_create_connection_command(self, command):
+        if self.crossed_page is None:
+            return super().on_hci_create_connection_command(command)
+        page, self.crossed_page = self.crossed_page, None
+        self._send_hci_command_status(hci.HCI_ErrorCode.CONNECTION_ALREADY_EXISTS_ERROR, command.op_code)
+        page()
+
     def on_hci_disconnect_command(self, command):
         if not self.disconnect_delay:
             return super().on_hci_disconnect_command(command)
@@ -307,11 +382,13 @@ class EmuController(Controller):
         if enabled and self.aes_ccm:
             # Secure Connections: AES-CCM, as a real link after SC pairing
             enabled = 2
-        self.send_hci_packet(
-            hci.HCI_Encryption_Change_Event(
-                status=0, connection_handle=connection.handle, encryption_enabled=enabled
-            )
+        own = hci.HCI_Encryption_Change_Event(
+            status=0, connection_handle=connection.handle, encryption_enabled=enabled
         )
+        if self.encryption_change_delay:
+            asyncio.get_running_loop().call_later(self.encryption_change_delay, self.send_hci_packet, own)
+        else:
+            self.send_hci_packet(own)
         peer = self.link.find_classic_controller(connection.peer_address)
         peer_connection = peer.classic_connections.get(self.public_address) if peer else None
         if peer_connection:
@@ -350,7 +427,8 @@ class PacketLoggerSnooper(Snooper):
 
 
 # Codec of each sink_codec_capabilities() entry, in order (for --in-use)
-CODEC_NAMES = ['sbc', 'aac', 'aptx', 'aptxhd', 'aptxll', 'ldac', 'lhdcv5', 'faststream', 'opus', 'opus05', 'aptxad']
+CODEC_NAMES = ['sbc', 'aac', 'aptx', 'aptxhd', 'aptxll', 'ldac', 'lhdcv5', 'faststream', 'opus', 'opus05', 'aptxad',
+               'ssc']
 
 # aptX Adaptive as the B&W Px7 S2e lists it (AKS-Logic/aptx-adaptive-linux
 # spec/px7s2e-a2dp-caps.md), after the vendor header: an R1 sink, 48 + 44.1
@@ -364,13 +442,14 @@ APTXAD_R2 = ([0x39, 0x0A, 0x37, 0x6A, 0x00, 0xAF, 0x64, 0x4B, 0x00, 0x01, 0x03, 
 
 
 def sink_codec_capabilities(sbc_dual=True, sbc_max_bitpool=53, aptxad_r2=False, aptxad_rates=None,
-                            lhdcv5_limited=False, aptxll_ext=False):
+                            lhdcv5_limited=False, aptxll_ext=False, ssc_flags=0x3E):
     """Endpoints a typical high-end headset offers (all sample rates / modes).
     SBC allows SBC XQ (dual channel, bitpool up to 53) unless sbc_dual is
     False; aptX Adaptive is an R1 sink's unless aptxad_r2, with its rate
     byte (bits 7..3 of byte 6) replaced by aptxad_rates when given. aptX LL
     lists the extended capabilities (buffer levels) with aptxll_ext, as a
-    FiiO BTR13 does (issue #520)."""
+    FiiO BTR13 does (issue #520). SSC lists the modes of ssc_flags (0x20 44.1
+    kHz, 0x10 48 kHz, 0x04 HiFi, 0x02 UHQ; 0x08: no 128 kbps limit)."""
     aptxad = list(APTXAD_R2 if aptxad_r2 else APTXAD_R1)
     if aptxad_rates is not None:
         aptxad[0] = (aptxad_rates & 0xF8) | (aptxad[0] & 0x07)
@@ -447,6 +526,8 @@ def sink_codec_capabilities(sbc_dual=True, sbc_max_bitpool=53, aptxad_r2=False, 
         # duration (0x1F), no bit rate limit; no return channel
         vendor(0x000005F1, 0x1005, [2, 0, 0x03, 0, 0, 0, 0x1F, 0, 0] + [0] * 9),
         vendor(0x000000D7, 0x00AD, aptxad),
+        # SSC (Samsung Scalable / Seamless Codec): one byte of flags
+        vendor(0x00000075, 0x0103, [ssc_flags]),
     ]
 
 
@@ -626,6 +707,146 @@ class EchoService:
         dlc.on('close', lambda: print('echo: channel closed', flush=True))
 
 
+def device_id_record(handle, source, vendor, product, protocols=True):
+    """A Device ID (PnP Information) record: what BlueCaster tells the
+    vendors apart by. Without protocols, a search for L2CAP misses it
+    (issue #595)."""
+    from bumble.core import BT_L2CAP_PROTOCOL_ID, BT_PNP_INFORMATION_SERVICE, BT_SDP_PROTOCOL_ID
+    from bumble.sdp import DataElement, ServiceAttribute
+    u16 = DataElement.unsigned_integer_16
+    attributes = [
+        ServiceAttribute(0x0000, DataElement.unsigned_integer_32(handle)),
+        ServiceAttribute(0x0001, DataElement.sequence([DataElement.uuid(BT_PNP_INFORMATION_SERVICE)])),
+    ]
+    if protocols:
+        attributes.append(ServiceAttribute(0x0004, DataElement.sequence([
+            DataElement.sequence([DataElement.uuid(BT_L2CAP_PROTOCOL_ID), u16(0x0001)]),
+            DataElement.sequence([DataElement.uuid(BT_SDP_PROTOCOL_ID)]),
+        ])))
+    return attributes + [
+        ServiceAttribute(0x0200, u16(0x0103)),
+        ServiceAttribute(0x0201, u16(vendor)),
+        ServiceAttribute(0x0202, u16(product)),
+        ServiceAttribute(0x0203, u16(0x0100)),
+        ServiceAttribute(0x0204, DataElement.boolean(True)),
+        ServiceAttribute(0x0205, u16(source)),
+    ]
+
+
+def device_id_arg(text):
+    if text == 'none':
+        return ()
+    source, vendor, product = (int(x, 16) for x in text.split(':'))
+    return source, vendor, product
+
+
+class AirPodsEarbuds:
+    """The control channel of AirPods on classic L2CAP PSM 0x1001, written from
+    a fact sheet on the AirPods control protocol. Answers the host's connect,
+    and once notifications are asked for reports the battery (left 75 %
+    charging, right 80 %, case 30 %; a second report 1 s later: right 79 %,
+    the case gone), both buds in the ear, the device info and the listening
+    mode. A listening mode the model has is set and echoed; Adaptive without
+    the host's features, or with adaptive_refused, is echoed as the mode in
+    force. A model without listening modes answers a set with nothing.
+    opens: the earbuds open the channel themselves (and take none of the
+    host's); silent_connect: no connect answer. Lines start with 'AirPods:'."""
+
+    PSM = 0x1001
+    # Model number, listening modes (1 off, 2 noise cancellation,
+    # 3 transparency, 4 adaptive)
+    # A0000 and A0001 are in no table: a model released later
+    MODELS = {'pro2': ('A3048', (1, 2, 3, 4)), 'pro': ('A2084', (1, 2, 3)), 'plain': ('A0000', ()),
+              'new': ('A0001', (1, 2, 3))}
+
+    def __init__(self, device, model, opens, silent_connect, adaptive_refused):
+        self.model, self.modes = self.MODELS[model]
+        self.silent_connect, self.adaptive_refused = silent_connect, adaptive_refused
+        self.mode = self.modes[0] if self.modes else None
+        self.features = False
+        self.channel = None
+        if opens:
+            device.on('connection', lambda connection: asyncio.ensure_future(self.open(connection)))
+        else:
+            device.create_l2cap_server(spec=l2cap.ClassicChannelSpec(psm=self.PSM), handler=self.on_channel)
+
+    async def open(self, connection):
+        down = []
+        connection.on('disconnection', lambda _reason: down.append(True))
+        # Until the host listens (it does once it streams)
+        await asyncio.sleep(2)
+        for _ in range(40):
+            if self.channel is not None or down:
+                return
+            try:
+                channel = await connection.create_l2cap_channel(spec=l2cap.ClassicChannelSpec(psm=self.PSM))
+            except Exception as e:  # refused while nobody listens
+                log.info('AirPods: open refused (%s)', e)
+                await asyncio.sleep(0.5)
+                continue
+            print('AirPods: opened the channel', flush=True)
+            self.on_channel(channel)
+            return
+
+    def on_channel(self, channel):
+        print('AirPods: channel open', flush=True)
+        self.channel = channel
+        channel.sink = self.on_data
+        channel.on('close', lambda: (print('AirPods: channel closed', flush=True), setattr(self, 'channel', None)))
+
+    def send(self, opcode, payload):
+        if self.channel is not None:
+            self.channel.write(bytes([4, 0, 4, 0]) + struct.pack('<H', opcode) + bytes(payload))
+
+    def battery(self, cells):
+        payload = bytes([len(cells)])
+        for part, level, state in cells:
+            payload += bytes([part, 1, level, state, 1])
+        self.send(0x0004, payload)
+
+    def on_data(self, data):
+        if data[:4] == bytes([0, 0, 4, 0]):
+            print(f'AirPods: connect {data[4:8].hex()}', flush=True)
+            if not self.silent_connect:
+                self.channel.write(bytes.fromhex('01000400 0000 0100 0200 0500494E0500A54F'))
+            return
+        if len(data) < 6 or data[:4] != bytes([4, 0, 4, 0]):
+            print(f'AirPods: unknown packet {data.hex()}', flush=True)
+            return
+        opcode = struct.unpack('<H', data[4:6])[0]
+        payload = data[6:]
+        if opcode == 0x004D:
+            self.features = True
+            print(f'AirPods: host features {payload.hex()}', flush=True)
+        elif opcode == 0x000F:
+            print(f'AirPods: notifications {payload.hex()}', flush=True)
+            asyncio.ensure_future(self.report())
+        elif opcode == 0x0009 and len(payload) >= 2 and payload[0] == 0x0D:
+            wanted = payload[1]
+            if not self.modes:
+                print(f'AirPods: listening mode {wanted} ignored', flush=True)
+                return
+            if wanted in self.modes and not (wanted == 4 and (self.adaptive_refused or not self.features)):
+                self.mode = wanted
+                print(f'AirPods: listening mode set to {wanted}', flush=True)
+            else:
+                print(f'AirPods: listening mode {wanted} refused', flush=True)
+            self.send(0x0009, [0x0D, self.mode, 0, 0, 0])
+        else:
+            print(f'AirPods: opcode {opcode:04X} {payload.hex()}', flush=True)
+
+    async def report(self):
+        self.battery([(0x04, 75, 0x01), (0x02, 80, 0x02), (0x08, 30, 0x02)])
+        self.send(0x0006, [0x00, 0x00])
+        name = b'Test AirPods'
+        self.send(0x001D, bytes.fromhex('02D5000400') + name + b'\0' + self.model.encode() + b'\0Apple Inc.\0')
+        if self.mode is not None:
+            self.send(0x0009, [0x0D, self.mode, 0, 0, 0])
+        await asyncio.sleep(1)
+        self.battery([(0x02, 79, 0x02), (0x04, 75, 0x01), (0x08, 0, 0x04)])
+        print('AirPods: reported', flush=True)
+
+
 def refuse_dual_channel(sink):
     """The SBC endpoint lists dual channel but rejects a SET_CONFIGURATION
     with it, as some headsets do (SBC XQ then has to fall back to SBC)."""
@@ -649,7 +870,7 @@ def refuse_dual_channel(sink):
 
 async def main(args):
     link = LocalLink()
-    if args.le_link_key:
+    if args.le_link_key or args.asha:
         # LE data from the address the connection uses (BTstack connects with
         # its public one), as for the LE Audio sinks
         from le_audio.controller import LeLocalLink
@@ -667,10 +888,27 @@ async def main(args):
         public_address=BLUECASTER_ADDRESS,
     )
     bluecaster_controller.disconnect_delay = args.disconnect_delay
+    bluecaster_controller.encryption_change_delay = args.encryption_change_delay
     bluecaster_controller.silent_remote_version = args.silent_remote_version
-    if args.dual_mode:
+    if args.dual_mode or args.asha:
         bluecaster_controller.lmp_features = DUAL_MODE_FEATURES
     sink_controller = controller_class('SINK', link=link, public_address=SINK_ADDRESS)
+    if args.ssp_host:
+        # Secure Simple Pairing in the controller's features and (page 1,
+        # bit 0) the host's, as real headphones report it. BTstack's Security
+        # Mode 4 check drops a link only for such a device.
+        sink_controller.lmp_features |= hci.LmpFeatureMask.SECURE_SIMPLE_PAIRING_CONTROLLER_SUPPORT | (1 << 64)
+        # ...and in BlueCaster's controller, as a real adapter: BTstack checks
+        # both sides
+        bluecaster_controller.lmp_features |= hci.LmpFeatureMask.SECURE_SIMPLE_PAIRING_CONTROLLER_SUPPORT
+        sink_controller.lmp_features_max_page_number = max(sink_controller.lmp_features_max_page_number, 1)
+        # BTstack reads page 1 only with the command in the supported ones
+        bluecaster_controller.supported_commands = bluecaster_controller.supported_commands | {
+            hci.HCI_READ_REMOTE_EXTENDED_FEATURES_COMMAND,
+        }
+        # A later connection authenticates with the stored link key, as
+        # with paired headphones
+        bluecaster_controller.link_key_request = True
     if args.hfp:
         from hfp_audio import VOICE_LMP_FEATURES
         bluecaster_controller.lmp_features |= VOICE_LMP_FEATURES
@@ -686,7 +924,7 @@ async def main(args):
     }
     if args.hfp:
         from hfp_audio import HfSide
-        HfSide(device, args.hfp)
+        HfSide(device, args.hfp, sink_controller)
     if args.avrcp_keys:
         AvrcpKeys(device, args.avrcp_keys, args.avrcp_key)
     huawei = None
@@ -699,6 +937,15 @@ async def main(args):
     if args.oppo:
         oppo = OppoEarbuds(device, args.oppo == 'on', args.oppo_drop, args.oppo_product, args.oppo_no_change,
                            args.oppo_spatial, args.oppo_codec_write, args.oppo_no_write)
+    if args.airpods:
+        AirPodsEarbuds(device, args.airpods, args.airpods_opens, args.airpods_silent_connect,
+                       args.airpods_no_adaptive)
+    device_id = args.device_id
+    if device_id is None:
+        device_id = next((VENDOR_DEVICE_IDS[v] for v in VENDOR_DEVICE_IDS if getattr(args, v)), None)
+    if device_id:
+        device.sdp_service_records[0x00010010] = device_id_record(
+            0x00010010, *device_id, protocols=not args.device_id_without_protocols)
     if args.ctkd:
         bluecaster_controller.aes_ccm = sink_controller.aes_ccm = True
         bluecaster_controller.link_key_request = True
@@ -724,7 +971,7 @@ async def main(args):
     # LE pairing of a dual-mode device (issue #86): its public address as
     # identity, LinkKey in its key distribution (--le-link-key on) or not,
     # CT2 (h7) with --le-ct2; the link key it derives is printed
-    sink_link_key = {'key': None}
+    sink_link_key = {'key': bytes.fromhex(args.keeps_classic_key) if args.keeps_classic_key else None}
     if args.le_link_key:
         distribution = PairingDelegate.DEFAULT_KEY_DISTRIBUTION
         if args.le_link_key == 'on':
@@ -819,13 +1066,14 @@ async def main(args):
         for name, capabilities in zip(CODEC_NAMES, sink_codec_capabilities(not args.sbc_no_dual, args.sbc_max_bitpool,
                                                                          args.aptxad_r2, args.aptxad_rates,
                                                                          oppo is not None and not oppo.unlimited,
-                                                                         args.aptxll_ext)):
+                                                                         args.aptxll_ext, args.ssc_flags)):
             if args.codecs and name not in args.codecs and not (name == 'ldac' and huawei and huawei.ldac):
                 continue
             # BTstack 1.8.1 keeps at most 10 discovered SEPs (a2dp.c
             # AVDTP_MAX_SEP_NUM) and overflows its array beyond that: aptX
-            # Adaptive, the 11th, only when asked for with --codecs
-            if not args.codecs and name == 'aptxad':
+            # Adaptive and SSC, the 11th and 12th, only when asked for with
+            # --codecs
+            if not args.codecs and name in ('aptxad', 'ssc'):
                 continue
             sink = server.add_sink(capabilities)
             sink.on('configuration', lambda sink=sink, name=name: remember_configuration(name, sink))
@@ -870,8 +1118,47 @@ async def main(args):
             # no RTP header, so the parser is bypassed.
             sink.on_avdtp_packet = lambda packet: None
 
+    # Links whose A2DP connection the sink opened and the PC closed
+    replaced_a2dp = set()
+    # --ends-link-on-reopen / --ends-link-after-reopen: links (not handles,
+    # which come back) whose A2DP connection the PC released
+    released_a2dp = set()
+
+    def on_pc_avdtp_connection(server):
+        connection = server.l2cap_channel.connection
+        if args.ends_link_on_a2dp_close and connection.handle in replaced_a2dp:
+            # As Sony headphones (issue #602): the PC replaced their A2DP
+            # connection with its own, and they end the link
+            print('ending the link: the PC replaced our A2DP connection', flush=True)
+            asyncio.ensure_future(connection.disconnect(hci.HCI_REMOTE_USER_TERMINATED_CONNECTION_ERROR))
+            return
+        if args.ends_link_after_reopen and connection in released_a2dp:
+            # As --ends-link-on-reopen, a moment later: the channel opened,
+            # and the link ends before the capability discovery finishes
+            print('ending the link: the PC\'s A2DP channel opened again on the link it released', flush=True)
+            asyncio.ensure_future(connection.disconnect(hci.HCI_REMOTE_USER_TERMINATED_CONNECTION_ERROR))
+            return
+        if args.ends_link_on_reopen or args.ends_link_after_reopen:
+            server.l2cap_channel.once('close', lambda c=connection: released_a2dp.add(c))
+        on_avdtp_connection(server)
+
     listener = Listener.for_device(device)
-    listener.on('connection', on_avdtp_connection)
+    listener.on('connection', on_pc_avdtp_connection)
+
+    if args.ends_link_on_reopen:
+        # As Sennheiser MOMENTUM headphones (issue #671): the PC released
+        # A2DP, and its next A2DP connection request on the same link meets
+        # the sink ending that link before it answers
+        manager = device.l2cap_channel_manager
+        answer_request = manager.on_l2cap_connection_request
+
+        def on_l2cap_connection_request(connection, cid, request):
+            if request.psm == AVDTP_PSM and connection in released_a2dp:
+                print('ending the link: the PC opened A2DP again on the link it released', flush=True)
+                asyncio.ensure_future(connection.disconnect(hci.HCI_REMOTE_USER_TERMINATED_CONNECTION_ERROR))
+                return
+            answer_request(connection, cid, request)
+        manager.on_l2cap_connection_request = on_l2cap_connection_request
 
     async def turn_off_and_on(connection):
         """Headphones switched off and on: they drop the link and page the PC,
@@ -883,14 +1170,31 @@ async def main(args):
         connection = await device.connect(BLUECASTER_ADDRESS, transport=BT_BR_EDR_TRANSPORT)
         print('turned on', flush=True)
         if args.opens_a2dp:
-            await asyncio.sleep(0.5)
-            protocol = await Protocol.connect(connection)
-            protocol.l2cap_channel.on('close', lambda: print('A2DP closed', flush=True))
-            listener.set_server(connection, protocol)
-            on_avdtp_connection(protocol)
-            print('A2DP opened', flush=True)
-            if args.opens_stream:
-                await open_last_stream(protocol)
+            await open_a2dp(connection)
+
+    async def open_a2dp(connection):
+        """A2DP signaling opened by the sink, as headphones just turned on
+        open it to the PC they used last"""
+        await asyncio.sleep(0.5)
+        protocol = await Protocol.connect(connection)
+
+        def on_close():
+            print('A2DP closed', flush=True)
+            replaced_a2dp.add(connection.handle)
+        protocol.l2cap_channel.on('close', on_close)
+        listener.set_server(connection, protocol)
+        on_avdtp_connection(protocol)
+        print('A2DP opened', flush=True)
+        if args.opens_stream:
+            await open_last_stream(protocol)
+
+    async def page_back():
+        """The PC ended the link (Disconnect): headphones that look for it
+        again page it a moment later and open A2DP themselves"""
+        await asyncio.sleep(args.pages_after_disconnect)
+        connection = await device.connect(BLUECASTER_ADDRESS, transport=BT_BR_EDR_TRANSPORT)
+        print('paged the PC after its disconnect', flush=True)
+        await open_a2dp(connection)
 
     async def open_last_stream(protocol):
         """Configure and open the stream BlueCaster set up last, at once, as
@@ -920,7 +1224,9 @@ async def main(args):
             le = connection.transport != BT_BR_EDR_TRANSPORT
 
             def on_pairing(keys):
-                if keys.link_key is not None:
+                # --keeps-classic-key: as OnePlus Buds Pro 4 (issue #671),
+                # LinkKey agreed over LE, the classic key used on as before
+                if keys.link_key is not None and not (le and args.keeps_classic_key):
                     sink_link_key['key'] = keys.link_key.value
                 if le:
                     print(f'LE pairing: link key {keys.link_key.value.hex() if keys.link_key else "-"}', flush=True)
@@ -928,6 +1234,21 @@ async def main(args):
                     print('classic pairing', flush=True)
             connection.on('pairing', on_pairing)
         on_connection.count += 1
+        if args.rfcomm_on_encryption:
+            async def open_rfcomm():
+                try:
+                    await connection.create_l2cap_channel(spec=l2cap.ClassicChannelSpec(psm=0x0003))
+                    print('RFCOMM L2CAP channel opened right after encryption', flush=True)
+                except Exception as e:
+                    print(f'RFCOMM L2CAP channel after encryption failed: {e}', flush=True)
+
+            opened = []
+
+            def on_encryption():
+                if connection.is_encrypted and not opened:
+                    opened.append(True)
+                    asyncio.ensure_future(open_rfcomm())
+            connection.on('connection_encryption_change', on_encryption)
         if args.ctkd:
             smp_over_br_edr(on_connection.count)
             # The keys as the sink has them (virtual ones: printed for run_test.py)
@@ -939,10 +1260,57 @@ async def main(args):
         if args.turn_off_after and not on_connection.turned_off:
             on_connection.turned_off = True
             asyncio.ensure_future(turn_off_and_on(connection))
+        if args.pages_after_disconnect is not None and not on_connection.paged_back:
+            def on_disconnection(reason):
+                if not on_connection.paged_back:
+                    on_connection.paged_back = True
+                    asyncio.ensure_future(page_back())
+            connection.on('disconnection', on_disconnection)
     on_connection.turned_off = False
+    on_connection.paged_back = False
     on_connection.count = 0
 
     device.on('connection', on_connection)
+
+    if args.leave_channel_unconfigured:
+        # As a Sony ULT WEAR now and then does (#602): the first channel the
+        # PC opens is accepted, but the sink's Configure Request never comes
+        left = []
+        send_configure_request = l2cap.ClassicChannel.send_configure_request
+
+        def leave_unconfigured(channel):
+            if not left and channel.state == channel.State.WAIT_CONFIG:
+                left.append(True)
+                print(f'L2CAP channel 0x{channel.source_cid:04X} accepted and left unconfigured', flush=True)
+                return
+            send_configure_request(channel)
+        l2cap.ClassicChannel.send_configure_request = leave_unconfigured
+
+    if args.l2cap_after_encryption:
+        # As a Sony ULT WEAR seemed to (#602): L2CAP requests on a link that
+        # is not encrypted yet get no answer at all
+        manager = device.l2cap_channel_manager
+        answer = manager.on_l2cap_connection_request
+
+        def on_l2cap_connection_request(connection, cid, request):
+            if not connection.is_encrypted:
+                print(f'L2CAP request for PSM 0x{request.psm:04X} ignored: link not encrypted', flush=True)
+                return
+            answer(connection, cid, request)
+        manager.on_l2cap_connection_request = on_l2cap_connection_request
+
+    if args.crossed_page:
+        async def page_the_pc():
+            # The Connection Request follows the refused page by some 10 ms
+            await asyncio.sleep(0.01)
+            await device.connect(BLUECASTER_ADDRESS, transport=BT_BR_EDR_TRANSPORT)
+            print('paged the PC', flush=True)
+        bluecaster_controller.crossed_page = lambda: asyncio.ensure_future(page_the_pc())
+    if args.asha:
+        # A hearing aid beside the A2DP sink (bimodal): its lines start
+        # with 'asha:' (emu_asha.py)
+        import emu_asha
+        await emu_asha.start_aids(link, [args.asha], args.asha_out, central=bluecaster_controller)
     print(f'READY 127.0.0.1:{args.port} sink={SINK_ADDRESS}', flush=True)
     await asyncio.get_running_loop().create_future()
 
@@ -952,13 +1320,37 @@ if __name__ == '__main__':
     parser.add_argument('--port', type=int, default=9001, help='TCP port for BlueCaster (H4)')
     parser.add_argument('--capture', help='PacketLogger capture of the sink HCI traffic')
     parser.add_argument('--log-level', default='WARNING')
+    parser.add_argument('--asha', choices=['left', 'right'],
+                        help='an ASHA hearing aid of this side on the same link (emu_asha.py), for bimodal '
+                             "streaming; BlueCaster's controller is dual mode then")
+    parser.add_argument('--asha-out', metavar='BASE', help='with --asha: the received G.722 to BASE-<side>.g722')
     parser.add_argument('--turn-off-after', type=float, metavar='S',
                         help='S seconds after the first connection, end the link as when turned off, then page BlueCaster')
     parser.add_argument('--opens-a2dp', action='store_true', help='with --turn-off-after, open A2DP after paging')
     parser.add_argument('--opens-stream', action='store_true',
                         help='with --opens-a2dp, also configure and open the last stream')
+    parser.add_argument('--pages-after-disconnect', type=float, metavar='S',
+                        help='S seconds after the PC ends the first link, page it and open A2DP')
+    parser.add_argument('--ends-link-on-a2dp-close', action='store_true',
+                        help='end the link when the PC replaces an A2DP connection the sink opened with its own')
+    parser.add_argument('--ends-link-on-reopen', action='store_true',
+                        help='end the link when the PC opens A2DP again on a link where it released A2DP')
+    parser.add_argument('--ends-link-after-reopen', action='store_true',
+                        help='as --ends-link-on-reopen, but after the PC\'s A2DP channel opened')
     parser.add_argument('--disconnect-delay', type=float, default=0, metavar='S',
                         help="seconds until an HCI Disconnect from BlueCaster takes effect")
+    parser.add_argument('--encryption-change-delay', type=float, default=0, metavar='S',
+                        help="seconds BlueCaster's Encryption Change comes after the sink's")
+    parser.add_argument('--ssp-host', action='store_true',
+                        help='report Secure Simple Pairing host support in feature page 1')
+    parser.add_argument('--rfcomm-on-encryption', action='store_true',
+                        help='open an RFCOMM L2CAP channel to the PC as soon as the link is encrypted')
+    parser.add_argument('--l2cap-after-encryption', action='store_true',
+                        help='leave L2CAP channel requests unanswered until the link is encrypted')
+    parser.add_argument('--leave-channel-unconfigured', action='store_true',
+                        help='accept the first L2CAP channel the PC opens, but never send a Configure Request for it')
+    parser.add_argument('--crossed-page', action='store_true',
+                        help="page the PC at its first page, which its controller then refuses (0x0B)")
     parser.add_argument('--silent-remote-version', action='store_true',
                         help='never answer Read Remote Version Information (no Command Status either)')
     parser.add_argument('--name', default='BlueCaster Test Sink',
@@ -985,6 +1377,9 @@ if __name__ == '__main__':
                         help='list dual channel but reject a configuration with it')
     parser.add_argument('--sbc-max-bitpool', type=int, default=53,
                         help='largest SBC bitpool the sink takes (default 53)')
+    parser.add_argument('--ssc-flags', type=lambda x: int(x, 0), default=0x3E,
+                        help='SSC: the flags the sink lists (default 0x3E: 44.1 / 48 kHz, HiFi, UHQ, no bit rate '
+                             'limit)')
     parser.add_argument('--aptxad-r2', action='store_true',
                         help='aptX Adaptive as an R2 sink lists it (default: R1, the B&W Px7 S2e)')
     parser.add_argument('--aptxad-rates', type=lambda x: int(x, 0),
@@ -1017,6 +1412,18 @@ if __name__ == '__main__':
     parser.add_argument('--oppo-spatial', action='store_true', help='report spatial audio on')
     parser.add_argument('--oppo-codec-write', action='store_true', help='advertise the codec write')
     parser.add_argument('--oppo-no-write', action='store_true', help='advertise no feature write')
+    parser.add_argument('--airpods', choices=sorted(AirPodsEarbuds.MODELS),
+                        help="serve AirPods' control channel (L2CAP PSM 0x1001) as this model")
+    parser.add_argument('--airpods-opens', action='store_true',
+                        help='with --airpods, the earbuds open the control channel (and take no open of the host)')
+    parser.add_argument('--airpods-silent-connect', action='store_true', help='with --airpods, no connect answer')
+    parser.add_argument('--airpods-no-adaptive', action='store_true',
+                        help='with --airpods, a request for Adaptive is echoed as the mode in force')
+    parser.add_argument('--device-id', type=device_id_arg, metavar='SOURCE:VENDOR:PRODUCT',
+                        help='the Device ID record listed, in hex (e.g. 1:004C:2014), or "none"; default: the one '
+                             'of the vendor given with --huawei, --oppo or --airpods, else none')
+    parser.add_argument('--device-id-without-protocols', action='store_true',
+                        help='list the Device ID record without a ProtocolDescriptorList (no L2CAP in it)')
     parser.add_argument('--ctkd', action='store_true',
                         help='encrypt with AES-CCM (Secure Connections) and answer SMP over BR/EDR: the LE keys '
                              'derived from the link key (cross-transport key derivation, issue #86)')
@@ -1034,7 +1441,16 @@ if __name__ == '__main__':
                              'distribution (on) or not (off); prints the link key derived (issue #86)')
     parser.add_argument('--le-ct2', action='store_true', help='with --le-link-key, derive with h7 (CT2) when asked')
     parser.add_argument('--no-smp-br-edr', action='store_true', help='do not list SMP over BR/EDR (no CTKD from BR/EDR)')
+    parser.add_argument('--keeps-classic-key', metavar='HEX',
+                        help='with --le-link-key on: the classic link key the sink has, kept after an LE pairing '
+                             'that derived another')
     parser.add_argument('--check-link-key', action='store_true',
                         help='authenticate a classic link only with the link key the sink has for BlueCaster')
     bumble.logging.setup_basic_logging(parser.parse_known_args()[0].log_level)
-    asyncio.run(main(parser.parse_args()))
+    args = parser.parse_args()
+    if args.hfp or args.le_link_key or args.asha:
+        # SCO and LE timing to about a millisecond, set before the event loop
+        # exists (le_audio/controller.py would do it on import, inside main)
+        from emu_timing import precise_event_loop_timing
+        precise_event_loop_timing()
+    asyncio.run(main(args))

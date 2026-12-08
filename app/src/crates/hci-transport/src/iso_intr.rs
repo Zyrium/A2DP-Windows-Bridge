@@ -8,11 +8,12 @@
 //! [`DEFAULT_PAD`] bytes, with 12 SDUs queued per CIS (bt_host's iso_send).
 //! Leaving out any of the three stalled it after the first few packets.
 //!
-//! Used for every MediaTek adapter whose descriptors have such an
-//! interface: the interface, its alternate setting and its endpoints are
-//! taken from the descriptors, nothing is assumed; without one ISO stays
-//! on the bulk pipe. Developer > Debug can keep it on the bulk pipe or set
-//! another padding. Outgoing ISO packets go to the interrupt OUT endpoint,
+//! Used for every MediaTek adapter (MediaTek's VID, or a module under its
+//! maker's VID that bt-host's chip table lists, #674) whose descriptors
+//! have such an interface: the interface, its alternate setting and its
+//! endpoints are taken from the descriptors, nothing is assumed; without
+//! one ISO stays on the bulk pipe. Developer > Debug can keep it on the
+//! bulk pipe or set another padding. Outgoing ISO packets go to the interrupt OUT endpoint,
 //! zero-padded; what arrives on its interrupt IN endpoint is split into
 //! ISO packets by their length field (all-zero padding dropped).
 //! Everything else stays on interface 0 as before.
@@ -40,7 +41,6 @@ use nusb::{Device, Endpoint, Interface, MaybeFuture};
 
 use crate::reassembly::Reassembler;
 
-const MEDIATEK_VID: u16 = 0x0E8D;
 /// Interfaces 0 (HCI) and 1 (SCO) are never taken
 const FIRST_CANDIDATE: u8 = 2;
 const OUT_IN_FLIGHT: usize = 8;
@@ -183,8 +183,8 @@ impl IsoInterface {
     /// The interface claimed and its threads started; None (logged) when
     /// the adapter is not MediaTek's or has no such interface, Debug keeps
     /// ISO on the bulk pipe, or claiming it failed
-    pub(crate) fn open(device: &Device, vid: u16, upstream: &Upstream) -> Option<IsoInterface> {
-        if vid != MEDIATEK_VID {
+    pub(crate) fn open(device: &Device, mediatek: bool, upstream: &Upstream) -> Option<IsoInterface> {
+        if !mediatek {
             return None;
         }
         let config = config();

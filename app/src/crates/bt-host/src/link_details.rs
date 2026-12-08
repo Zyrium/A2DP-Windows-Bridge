@@ -38,6 +38,8 @@ pub(crate) const COMMAND_TIMEOUT: Duration = Duration::from_millis(1500);
 /// A reading of a link, or a setting given to it again
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LinkRead {
+    /// Read Clock (the piconet clock): a source-timed aptX Adaptive stream
+    PiconetClock,
     FailedContacts,
     LinkQuality,
     RemoteVersion,
@@ -47,17 +49,23 @@ pub(crate) enum LinkRead {
     /// slower packets afterwards (issue #86, A2DP at under half its rate
     /// after some eSCO links, the next eSCO link fixing it again)
     PacketTypes,
-    /// Write Link Policy Settings without sniff, after a voice link ended
-    /// and until the stream runs again: headphones that take 2 s to accept
-    /// the stream can change their sniff mode twice in that wait, and a
-    /// controller stopped sending right after (issue #86)
+    /// Write Link Policy Settings without sniff, while a stream runs and
+    /// from a voice link's end until the stream runs again. Earbuds ask
+    /// for sniff about 0.4 s after a stream that was closed and opened
+    /// again on the same link (a codec change) has started: the link then
+    /// carried nothing for up to a sniff interval (0.5 s) and the audio of
+    /// that time was dropped. Headphones that take 2 s to accept the
+    /// stream after a voice link can change their sniff mode twice in that
+    /// wait, and a controller stopped sending right after (issue #86)
     SniffOff,
-    /// Sniff allowed again, as at connection set-up
+    /// Sniff allowed again, as at connection set-up: the stream stopped,
+    /// or a voice link is up
     SniffOn,
 }
 
 impl LinkRead {
-    const ALL: [LinkRead; 7] = [
+    const ALL: [LinkRead; 8] = [
+        LinkRead::PiconetClock,
         LinkRead::FailedContacts,
         LinkRead::LinkQuality,
         LinkRead::RemoteVersion,
@@ -69,6 +77,7 @@ impl LinkRead {
 
     fn opcode(self) -> u16 {
         match self {
+            LinkRead::PiconetClock => HCI_OPCODE_READ_CLOCK,
             LinkRead::FailedContacts => HCI_OPCODE_READ_FAILED_CONTACT_COUNTER,
             LinkRead::LinkQuality => HCI_OPCODE_READ_LINK_QUALITY,
             LinkRead::RemoteVersion => HCI_OPCODE_READ_REMOTE_VERSION_INFORMATION,
@@ -81,6 +90,7 @@ impl LinkRead {
     /// Its bit in Read Local Supported Commands: (octet, bit)
     fn supported_bit(self) -> (usize, u8) {
         match self {
+            LinkRead::PiconetClock => (15, 7),
             LinkRead::FailedContacts => (15, 2),
             LinkRead::LinkQuality => (15, 4),
             LinkRead::RemoteVersion => (2, 7),
@@ -92,6 +102,7 @@ impl LinkRead {
 
     fn send(self, stack: &Stack, handle: u16) -> u8 {
         match self {
+            LinkRead::PiconetClock => stack.cmd_read_clock(handle),
             LinkRead::FailedContacts => stack.cmd_read_failed_contact_counter(handle),
             LinkRead::LinkQuality => stack.cmd_read_link_quality(handle),
             LinkRead::RemoteVersion => stack.cmd_read_remote_version(handle),
@@ -111,6 +122,9 @@ struct Acl {
     fcc_last: Option<(u16, Instant)>,
     /// Sniff is refused for now ([`LinkRead::SniffOff`])
     sniff_off: bool,
+    /// The piconet clock is read with each poll
+    /// ([`LinkTracker::piconet_clock_wanted`])
+    clock_wanted: bool,
 }
 
 #[derive(Debug, Default)]
@@ -180,7 +194,7 @@ impl LinkTracker {
     pub fn connected(&mut self, stack: &Stack, handle: u16, addr: [u8; 6]) {
         let d =
             LinkDetails { central: stack.acl_role_central(handle), mode: Some(LinkMode::Active), ..Default::default() };
-        self.links.insert(handle, Acl { addr, d, fcc_last: None, sniff_off: false });
+        self.links.insert(handle, Acl { addr, d, fcc_last: None, sniff_off: false, clock_wanted: false });
     }
 
     pub fn disconnected(&mut self, handle: u16) {
@@ -190,7 +204,7 @@ impl LinkTracker {
 
     /// A voice link (SCO/eSCO) on the ACL link `handle` ended: its packet
     /// types are set again, and with a stream to `resume` on it, sniff is
-    /// refused until that runs
+    /// refused already while that starts
     pub fn voice_link_ended(&mut self, handle: u16, resume: bool) {
         if self.links.contains_key(&handle) {
             self.queue(LinkRead::PacketTypes, handle);
@@ -248,13 +262,22 @@ impl LinkTracker {
         }
     }
 
-    /// The stream started: the per-stream counts start over
+    /// The stream started: the per-stream counts start over, and sniff is
+    /// refused while it runs ([`LinkRead::SniffOff`])
     pub fn stream_started(&mut self, handle: Option<u16>) {
         if let Some(acl) = handle.and_then(|h| self.links.get_mut(&h)) {
             acl.d.role_changes = 0;
             acl.d.sniff_entries = 0;
             acl.d.failed_contacts_stream = 0;
         }
+        if let Some(h) = handle {
+            self.allow_sniff(h, false);
+        }
+    }
+
+    /// The stream stopped (suspended, closed, or its link is going down):
+    /// sniff as the headphones like it
+    pub fn stream_stopped(&mut self, handle: Option<u16>) {
         if let Some(h) = handle {
             self.allow_sniff(h, true);
         }
@@ -270,6 +293,23 @@ impl LinkTracker {
         }
         self.queue(LinkRead::FailedContacts, handle);
         self.queue(LinkRead::LinkQuality, handle);
+        // Read again: the PC's clock and the controller's drift apart
+        if self.links.get(&handle).is_some_and(|acl| acl.clock_wanted) {
+            self.queue(LinkRead::PiconetClock, handle);
+        }
+    }
+
+    /// The link `handle` may carry a source-timed stream (its sink offers
+    /// aptX Adaptive): its piconet clock is read now and with each poll
+    pub fn piconet_clock_wanted(&mut self, handle: u16) {
+        let Some(acl) = self.links.get_mut(&handle) else { return };
+        acl.clock_wanted = true;
+        self.queue(LinkRead::PiconetClock, handle);
+    }
+
+    /// The controller cannot be asked for the piconet clock
+    fn piconet_clock_unavailable(&self) -> bool {
+        !self.listed(LinkRead::PiconetClock) || self.refused.contains(&HCI_OPCODE_READ_CLOCK)
     }
 
     fn queue(&mut self, read: LinkRead, handle: u16) {
@@ -397,6 +437,16 @@ impl LinkTracker {
                         acl.d.failed_contacts = v;
                         acl.fcc_last = v.map(|v| (v, now));
                     }
+                    HCI_OPCODE_READ_CLOCK => {
+                        // CLK[27:0] in 312.5 µs ticks, kept as the low 32
+                        // bits of its µs (a time to play has 32). That
+                        // value jumps where CLK wraps (every 23.3 h): the
+                        // encoder takes the jump as a new time base
+                        acl.d.piconet_clock = p.get(8..12).filter(|_| ok).map(|b| {
+                            let ticks = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) & 0x0FFF_FFFF;
+                            ((u64::from(ticks) * 625 / 2) as u32, Instant::now())
+                        });
+                    }
                     HCI_OPCODE_READ_LINK_QUALITY => {
                         acl.d.link_quality = u8_at(p, 8).filter(|_| ok);
                         tracing::trace!("link details: link quality {:?}", acl.d.link_quality);
@@ -471,17 +521,24 @@ impl LinkTracker {
                     tracing::debug!("role change of {} failed (0x{status:02X})", addr_str(&addr));
                     return false;
                 }
-                let Some(acl) = self.links.values_mut().find(|a| a.addr == addr) else { return false };
+                let Some((&handle, acl)) = self.links.iter_mut().find(|(_, a)| a.addr == addr) else { return false };
                 let central = role == 0;
                 if acl.d.central != Some(central) {
                     acl.d.role_changes += 1;
+                    // The piconet is the other device's now, and so is its
+                    // clock: the reading is of the old one
+                    acl.d.piconet_clock = None;
                 }
                 acl.d.central = Some(central);
+                let read_clock = acl.clock_wanted && acl.d.piconet_clock.is_none();
                 tracing::info!(
                     "role change: {} with {}",
                     if central { "central" } else { "peripheral" },
                     addr_str(&addr)
                 );
+                if read_clock {
+                    self.queue(LinkRead::PiconetClock, handle);
+                }
                 true
             }
             HCI_EVENT_CONNECTION_PACKET_TYPE_CHANGED => {
@@ -534,7 +591,8 @@ impl LinkTracker {
     /// Puts the details of `a2dp` (the A2DP link's handle) into the stats;
     /// nothing without it
     pub fn publish(&self, stats: &LinkStats, a2dp: Option<u16>) {
-        let d = a2dp.and_then(|h| self.links.get(&h)).map(|a| a.d.clone()).unwrap_or_default();
+        let mut d = a2dp.and_then(|h| self.links.get(&h)).map(|a| a.d.clone()).unwrap_or_default();
+        d.piconet_clock_unavailable = self.piconet_clock_unavailable();
         stats.set_link(d);
     }
 }
@@ -566,7 +624,7 @@ mod tests {
     fn tracker_with(handle: u16, addr: [u8; 6]) -> LinkTracker {
         let mut t = LinkTracker::default();
         let d = LinkDetails { central: Some(true), mode: Some(LinkMode::Active), ..Default::default() };
-        t.links.insert(handle, Acl { addr, d, fcc_last: None, sniff_off: false });
+        t.links.insert(handle, Acl { addr, d, fcc_last: None, sniff_off: false, clock_wanted: false });
         t
     }
 
@@ -596,6 +654,60 @@ mod tests {
         t.reset();
         t.queue(LinkRead::FailedContacts, 0x0B);
         assert_eq!(t.reads.len(), 1);
+    }
+
+    #[test]
+    fn piconet_clock_reading_is_per_handle() {
+        let mut t = tracker_with(0x0b, [1; 6]);
+        let packet = command_complete(HCI_OPCODE_READ_CLOCK, &[0, 0x0b, 0, 3, 0, 0, 0, 0, 0]);
+        assert!(t.on_hci(HCI_EVENT_COMMAND_COMPLETE, &packet, false));
+        assert_eq!(t.links[&0x0b].d.piconet_clock.unwrap().0, 937);
+        t.disconnected(0x0b);
+        assert!(!t.on_hci(HCI_EVENT_COMMAND_COMPLETE, &packet, false));
+    }
+
+    #[test]
+    fn the_piconet_clock_is_read_again_with_each_poll_and_after_a_role_change() {
+        let addr = [1, 2, 3, 4, 5, 6];
+        let mut t = tracker_with(0x0B, addr);
+        let clock = (LinkRead::PiconetClock, 0x0B);
+        // Not for a link that carries no source-timed stream
+        let mut role = vec![HCI_EVENT_ROLE_CHANGE, 8, 0];
+        role.extend_from_slice(&[6, 5, 4, 3, 2, 1]);
+        role.push(1);
+        assert!(t.on_hci(HCI_EVENT_ROLE_CHANGE, &role, false));
+        assert!(!t.reads.contains(&clock));
+        t.piconet_clock_wanted(0x0B);
+        assert_eq!(t.reads.iter().filter(|&&r| r == clock).count(), 1);
+        t.reads.clear();
+        let answer = command_complete(HCI_OPCODE_READ_CLOCK, &[0, 0x0B, 0, 3, 0, 0, 0, 0, 0]);
+        assert!(t.on_hci(HCI_EVENT_COMMAND_COMPLETE, &answer, false));
+        assert!(t.links[&0x0B].d.piconet_clock.is_some());
+        // The other device's piconet now: the reading goes, another is asked for
+        role[9] = 0;
+        assert!(t.on_hci(HCI_EVENT_ROLE_CHANGE, &role, false));
+        assert_eq!(t.links[&0x0B].d.piconet_clock, None);
+        assert!(t.reads.contains(&clock));
+    }
+
+    #[test]
+    fn a_controller_without_read_clock_says_so() {
+        let stats = LinkStats::default();
+        let mut t = tracker_with(0x0B, [1; 6]);
+        t.publish(&stats, Some(0x0B));
+        assert!(!stats.link().piconet_clock_unavailable);
+        // Not in its supported commands
+        t.supported = Some([0; 64]);
+        t.piconet_clock_wanted(0x0B);
+        assert!(t.reads.is_empty());
+        t.publish(&stats, Some(0x0B));
+        assert!(stats.link().piconet_clock_unavailable);
+        // Listed, but refused as unknown
+        t.supported = None;
+        let refusal = command_complete(HCI_OPCODE_READ_CLOCK, &[ERROR_CODE_UNKNOWN_HCI_COMMAND]);
+        t.on_hci(HCI_EVENT_COMMAND_COMPLETE, &refusal, false);
+        t.publish(&stats, Some(0x0B));
+        assert!(stats.link().piconet_clock_unavailable);
     }
 
     #[test]
@@ -636,18 +748,42 @@ mod tests {
     }
 
     #[test]
-    fn sniff_is_refused_from_a_voice_link_until_the_stream_runs() {
+    fn sniff_is_refused_while_a_stream_runs() {
         let mut t = tracker_with(0x0B, [1; 6]);
-        // Nothing to take back on a first stream start
+        // Nothing to take back while no stream has run
+        t.stream_stopped(Some(0x0B));
+        assert!(t.reads.is_empty());
+        t.stream_started(Some(0x0B));
+        t.stream_started(Some(0x0B));
+        assert_eq!(t.reads, [(LinkRead::SniffOff, 0x0B)]);
+        // Sent, then the stream stops
+        t.reads.clear();
+        t.stream_stopped(Some(0x0B));
+        t.stream_stopped(Some(0x0B));
+        assert_eq!(t.reads, [(LinkRead::SniffOn, 0x0B)]);
+        // The next stream starts before that went out (a codec change): neither
         t.stream_started(Some(0x0B));
         assert!(t.reads.is_empty());
+        // ... and sniff stays refused: nothing more to send for it
+        t.stream_started(Some(0x0B));
+        assert!(t.reads.is_empty());
+        // No link, or another one: nothing
+        t.stream_stopped(None);
+        t.stream_started(Some(0x0C));
+        assert!(t.reads.is_empty());
+    }
+
+    #[test]
+    fn sniff_is_refused_from_a_voice_link_until_the_stream_stops() {
+        let mut t = tracker_with(0x0B, [1; 6]);
         t.voice_link_ended(0x0B, true);
         t.voice_link_ended(0x0B, true);
         assert_eq!(t.reads, [(LinkRead::PacketTypes, 0x0B), (LinkRead::SniffOff, 0x0B)]);
-        // Sent, then the stream starts
+        // Sent, then the stream starts: still refused, until it stops
         t.reads.clear();
         t.stream_started(Some(0x0B));
-        t.stream_started(Some(0x0B));
+        assert!(t.reads.is_empty());
+        t.stream_stopped(Some(0x0B));
         assert_eq!(t.reads, [(LinkRead::SniffOn, 0x0B)]);
         // The next voice link opens before the refusal went out: neither
         t.reads.clear();

@@ -48,6 +48,7 @@ use le_audio::pacs_ascs::{
 use le_audio::plan::{
     CisPlan, PlannedAse, StreamPlan, choose_streaming_contexts, codec_config_ltvs, source_codec_config_ltvs,
 };
+use le_audio::presets::StreamPreset;
 
 use super::LeDeviceId;
 use super::core::{CON_HANDLE_INVALID, LeCtx, LeDevice};
@@ -415,7 +416,57 @@ static CIG_OVERRIDES: std::sync::Mutex<CigOverrides> = std::sync::Mutex::new(Cig
     interleaved: false,
 });
 
+/// Developer > Debug's jitter buffer margin (sets over the controller
+/// queue at the start); u8::MAX: the default
+static BUFFER_MARGIN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+
+/// Sets the jitter buffer margin of the next LE Audio stream (unicast and
+/// broadcast; frames, capped at 7); None: the default (3)
+pub fn set_buffer_margin(margin: Option<u8>) {
+    BUFFER_MARGIN.store(margin.unwrap_or(u8::MAX), std::sync::atomic::Ordering::Release);
+}
+
+/// [`set_buffer_margin`]'s value
+pub(crate) fn buffer_margin() -> Option<u8> {
+    Some(BUFFER_MARGIN.load(std::sync::atomic::Ordering::Acquire)).filter(|&m| m != u8::MAX)
+}
+
+/// Developer > Debug: a CIS a frame behind the others is left as it is
+static REALIGN_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turns the realignment of a CIS that plays a frame behind the others off
+/// (true) or on again (the default); followed while a stream runs
+pub fn set_realign_off(off: bool) {
+    REALIGN_OFF.store(off, std::sync::atomic::Ordering::Release);
+}
+
+/// [`set_realign_off`]'s value
+pub(crate) fn realign_off() -> bool {
+    REALIGN_OFF.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Sets the overrides the next CIG is created with (default: none)
+/// The presentation delay LC3 LL asks of the sinks of a low-latency
+/// preset (Target_Latency low), as GMAP's game settings ask: BAP's 40 ms
+/// is only its presets' default, and earbuds that take 8 to 40 ms played
+/// LC3 LL 40 ms after the SDU arrived (issue #86)
+pub const LOW_LATENCY_PRESENTATION_DELAY_US: u32 = 10_000;
+
+/// The sinks' presentation delay for `preset` within `range`, the delays
+/// every sink ASE supports (lowest, highest): the preset's. With
+/// `low_latency` (LC3 LL, not a preset chosen by hand: that one keeps its
+/// own delay) a low-latency preset asks for at most
+/// [`LOW_LATENCY_PRESENTATION_DELAY_US`], but not below `preferred_min`,
+/// the lowest delay every sink ASE prefers (0: none named one)
+fn sink_presentation_delay(preset: &StreamPreset, low_latency: bool, range: (u32, u32), preferred_min: u32) -> u32 {
+    let wanted = if low_latency && preset.target_latency == TARGET_LATENCY_LOW {
+        preset.presentation_delay_us.min(LOW_LATENCY_PRESENTATION_DELAY_US.max(preferred_min))
+    } else {
+        preset.presentation_delay_us
+    };
+    wanted.min(range.1).max(range.0)
+}
+
 pub fn set_cig_overrides(o: CigOverrides) {
     *CIG_OVERRIDES.lock().unwrap_or_else(|e| e.into_inner()) = o;
 }
@@ -518,6 +569,10 @@ pub trait UnicastEnv {
     /// The CCIDs of the modules for Enable with these contexts
     fn ccids(&mut self, contexts: u16) -> Vec<u8>;
     fn cig_create(&mut self, params: &CigParams) -> u8;
+    /// LC3 LL is chosen (`BtHost::le_low_latency`)
+    fn low_latency(&self) -> bool {
+        false
+    }
     /// Developer > Debug's CIG values ([`set_cig_overrides`])
     fn cig_overrides(&self) -> CigOverrides {
         cig_overrides()
@@ -597,6 +652,11 @@ pub struct Unicast {
     /// Devices that rejected the Enable metadata: (device, fallback level)
     /// they got Enable again with (enable_metadata_level)
     enable_fallback: Vec<(u32, u8)>,
+    /// Config Codec waits for a planned ASE still Releasing from the stream
+    /// before (servers may take seconds, longer than the stop's Release
+    /// step: the SOUNDPEATS Air6 Pro's ASE 1 3.3-6.7 s); written to then,
+    /// such an ASE rejects it (response 0x04, invalid transition)
+    waiting_release: bool,
 }
 
 /// Plainer Enable metadata levels after a rejection (enable_ases)
@@ -777,10 +837,27 @@ impl Unicast {
             None => env.disarm(UnicastTimer::Refresh),
         }
         tracing::info!("LE Audio: unicast: {}", p.name());
+        self.waiting_release = false;
         let Some(plan) = self.plan.clone() else { return };
 
         match p {
             Phase::ConfigCodec => {
+                let releasing: Vec<String> = plan
+                    .ases()
+                    .iter()
+                    .filter(|a| connected(env, a.device_id))
+                    .filter(|a| ase_of(env, a).is_some_and(|x| x.state == AseState::Releasing))
+                    .map(|a| format!("device {} ASE {}", a.device_id, a.ase_id))
+                    .collect();
+                if !releasing.is_empty() {
+                    tracing::info!(
+                        "LE Audio: {} still Releasing from the last stream: Config Codec waits for it",
+                        releasing.join(", ")
+                    );
+                    self.waiting_release = true;
+                    env.arm(UnicastTimer::Refresh, REFRESH_MS);
+                    return;
+                }
                 for (dev, cis) in by_device(&plan) {
                     if !connected(env, dev) {
                         self.fail(env, "a device is not connected");
@@ -1020,6 +1097,8 @@ impl Unicast {
         // Per direction: presentation delay range, max transport latency
         // (sink ASEs: C->P, source ASEs: P->C); framing and PHY for all
         let mut range = [(0u32, 0xFF_FFFFu32); 2];
+        // The lowest presentation delay every sink ASE prefers
+        let mut preferred_pd_min = 0u32;
         let src = plan.source.as_ref();
         // One max transport latency for both directions, the larger of the
         // two presets: the controller picks one ISO interval for the whole
@@ -1064,6 +1143,9 @@ impl Unicast {
             if a.pd_max_us != 0 {
                 range[dir].1 = range[dir].1.min(a.pd_max_us);
             }
+            if pa.sink {
+                preferred_pd_min = preferred_pd_min.max(a.pref_pd_min_us);
+            }
             if a.pref_max_latency_ms != 0 {
                 latency[dir] = latency[dir].min(a.pref_max_latency_ms);
                 rtn_pref[dir] = rtn_pref[dir].min(a.pref_rtn);
@@ -1072,7 +1154,7 @@ impl Unicast {
                 phy = PHY_1M;
             }
         }
-        let pd = plan.preset.presentation_delay_us.min(range[0].1).max(range[0].0);
+        let pd = sink_presentation_delay(&plan.preset, env.low_latency(), range[0], preferred_pd_min);
         let mut latency = [latency[0].max(5), latency[1].max(5)];
         let mut rtn =
             [plan.preset.rtn.min(rtn_pref[0]), src.map_or(plan.preset.rtn, |s| s.preset.rtn).min(rtn_pref[1])];
@@ -1476,7 +1558,7 @@ impl Unicast {
     /// that did not reach the state the step waits for
     pub fn on_refresh(&mut self, env: &mut dyn UnicastEnv) {
         let Some(plan) = self.plan.clone() else { return };
-        let Some(ms) = refresh_ms(self.phase) else { return };
+        let Some(ms) = refresh_ms(self.phase).or(self.waiting_release.then_some(REFRESH_MS)) else { return };
         let done: fn(AseState) -> bool = match self.phase {
             Phase::WaitStreaming => |s| s == AseState::Streaming,
             Phase::Disable => |s| !matches!(s, AseState::Enabling | AseState::Streaming | AseState::Disabling),
@@ -1566,8 +1648,19 @@ impl Unicast {
             _ => {}
         }
         let Some(plan) = &self.plan else { return };
+        // Config Codec once no planned ASE is Releasing any more
+        if self.phase == Phase::ConfigCodec
+            && self.waiting_release
+            && all_ases(env, plan, false, |s| s != AseState::Releasing)
+        {
+            tracing::info!("LE Audio: the ASEs are released: Config Codec");
+            self.enter(env, Phase::ConfigCodec);
+            return;
+        }
         let next = match self.phase {
-            Phase::ConfigCodec if all_ases(env, plan, false, |s| s == AseState::CodecConfigured) => {
+            Phase::ConfigCodec
+                if !self.waiting_release && all_ases(env, plan, false, |s| s == AseState::CodecConfigured) =>
+            {
                 Some(Phase::CreateCig)
             }
             Phase::ConfigQos if all_ases(env, plan, false, |s| s == AseState::QosConfigured) => Some(Phase::Enable),
@@ -2033,6 +2126,25 @@ mod tests {
         outcome
     }
 
+    #[test]
+    fn config_codec_waits_for_an_ase_still_releasing() {
+        let mut env = Fake::new(vec![device(0, 0x40, &[1], CONTEXT_MEDIA), device(1, 0x41, &[1], CONTEXT_MEDIA)]);
+        env.set_state(0, 1, AseState::Releasing);
+        let mut u = Unicast::default();
+        let _outcome = start(&mut u, &mut env);
+        // Device 0's ASE is still Releasing: nothing written yet
+        assert!(env.take().iter().all(|l| !l.starts_with("Config Codec")));
+        u.on_refresh(&mut env);
+        assert_eq!(env.take(), ["read ASE 1 dev 0"]);
+        // Released (the server caches its codec): Config Codec for both
+        env.set_state(0, 1, AseState::CodecConfigured);
+        u.on_ase_update(&mut env, LeDeviceId(0), 1);
+        assert_eq!(env.take(), ["Config Codec dev 0 [01, 01]", "Config Codec dev 1 [01, 01]"]);
+        // and the stream goes on from there
+        both(&mut u, &mut env, AseState::CodecConfigured);
+        assert_eq!(u.phase, Phase::CreateCig);
+    }
+
     /// Up to Streaming
     fn bring_up(u: &mut Unicast, env: &mut Fake) -> Outcome {
         let outcome = start(u, env);
@@ -2210,6 +2322,27 @@ mod tests {
         }
         let cig = env.cig.clone().unwrap();
         assert_eq!((cig.max_transport_latency_c_to_p, cig.max_transport_latency_p_to_c), (100, 60));
+    }
+
+    #[test]
+    fn lc3_ll_asks_for_the_short_presentation_delay_the_sinks_allow() {
+        let t = PresetTable::default();
+        let (ll, hr, gr) = (t.find("48_6_1").unwrap(), t.find("48_6_2").unwrap(), t.find("48_4_gr").unwrap());
+        // Earbuds that take 8 to 40 ms (issue #86)
+        assert_eq!(sink_presentation_delay(ll, true, (8_000, 40_000), 0), 10_000);
+        assert_eq!(sink_presentation_delay(hr, true, (8_000, 40_000), 0), 40_000);
+        assert_eq!(sink_presentation_delay(gr, true, (8_000, 40_000), 0), 10_000);
+        // Within what the sinks support
+        assert_eq!(sink_presentation_delay(ll, true, (20_000, 40_000), 0), 20_000);
+        assert_eq!(sink_presentation_delay(ll, true, (0, 5_000), 0), 5_000);
+        assert_eq!(sink_presentation_delay(hr, true, (0, 0xFF_FFFF), 0), 40_000);
+        // Not below what the sinks prefer, up to the preset's own delay
+        assert_eq!(sink_presentation_delay(ll, true, (8_000, 40_000), 20_000), 20_000);
+        assert_eq!(sink_presentation_delay(ll, true, (8_000, 60_000), 50_000), 40_000);
+        assert_eq!(sink_presentation_delay(hr, true, (8_000, 40_000), 20_000), 40_000);
+        // A preset chosen by hand keeps its own delay
+        assert_eq!(sink_presentation_delay(ll, false, (8_000, 40_000), 0), 40_000);
+        assert_eq!(sink_presentation_delay(gr, false, (8_000, 40_000), 0), 10_000);
     }
 
     #[test]

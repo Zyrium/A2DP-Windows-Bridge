@@ -26,6 +26,7 @@ pub mod h2;
 mod process;
 mod render;
 mod resample;
+mod signal_out;
 mod tap;
 mod uplink;
 mod wav;
@@ -33,8 +34,9 @@ mod wav;
 pub use codec::{DecoderStats, EncoderStats, FirstSound, VoiceCodec, VoiceDecoder, VoiceEncoder};
 pub use process::{MicDsp, MicSettings};
 pub use render::{PcmConsumer, PcmProducer, RenderError, RenderStats, Renderer, pcm_channel};
+pub use signal_out::SignalPlayer;
 pub use tap::MicTap;
-pub use uplink::{UplinkConsumer, UplinkSink, UplinkStats};
+pub use uplink::{UplinkConsumer, UplinkSink, UplinkStats, Watch};
 pub use wav::WavSink;
 
 /// How often the parts log their debug summary

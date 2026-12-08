@@ -46,6 +46,10 @@ const MIX_AHEAD_FRAMES: usize = 6;
 const FIFO_FRAMES: usize = 8;
 /// How often the thread looks into the ring
 const POLL: Duration = Duration::from_millis(2);
+/// SDUs the thread takes from the ring before it decodes: few enough that a
+/// burst never runs past a jitter buffer, enough that the SDUs the streams
+/// sent in one interval are decoded together
+const DRAIN_SDUS: usize = JITTER_SLOTS / 2;
 
 /// The counters of the microphone path (shared with the session)
 #[derive(Debug, Default)]
@@ -488,12 +492,17 @@ fn run(
     stats: &MicStats,
 ) {
     while !stop.load(Ordering::Acquire) {
-        let mut any = false;
+        let mut pending = 0;
         while let Ok(sdu) = consumer.pop() {
             decoder.push(&sdu);
-            any = true;
+            pending += 1;
+            // Release ready frames before a burst can fill the jitter buffer
+            if pending == DRAIN_SDUS {
+                decoder.process(out.as_mut());
+                pending = 0;
+            }
         }
-        if any {
+        if pending > 0 {
             decoder.process(out.as_mut());
         }
         std::thread::sleep(POLL);
@@ -573,6 +582,11 @@ mod tests {
 
     /// LC3 frames of a 1 kHz tone at 16 kHz, 10 ms, 40 octets
     fn tone_frames(count: usize) -> Vec<Vec<u8>> {
+        tone(count, 1000.0, 10000.0)
+    }
+
+    /// LC3 frames of a tone at 16 kHz, 10 ms, 40 octets
+    fn tone(count: usize, hz: f64, amplitude: f64) -> Vec<Vec<u8>> {
         let p = Lc3Params { sample_rate: 16000, frame_us: 10000, octets: 40 };
         let mut enc = Lc3ChannelEncoder::new(p).unwrap();
         (0..count)
@@ -580,7 +594,7 @@ mod tests {
                 let pcm: Vec<i16> = (0..160)
                     .map(|n| {
                         let t = (f * 160 + n) as f64 / 16000.0;
-                        ((2.0 * std::f64::consts::PI * 1000.0 * t).sin() * 10000.0) as i16
+                        ((2.0 * std::f64::consts::PI * hz * t).sin() * amplitude) as i16
                     })
                     .collect();
                 let mut out = vec![0u8; 40];
@@ -653,31 +667,78 @@ mod tests {
         assert!(stats.snapshot().frames_out >= 8 + 10 - MIX_AHEAD_FRAMES as u64, "{:?}", stats.snapshot());
     }
 
-    #[test]
-    fn the_thread_decodes_from_the_ring_and_stops() {
-        let (mut producer, consumer) = rtrb::RingBuffer::new(64);
-        let rx = LeRxHandle {
+    fn rx_handle(consumer: rtrb::Consumer<RxSdu>, streams: u8) -> LeRxHandle {
+        LeRxHandle {
             consumer,
-            streams: vec![bt_host::LeRxStream { device_id: 0, cis_id: 0, ase_id: 3, channels: 1, octets: 40 }],
+            streams: (0..streams)
+                .map(|i| bt_host::LeRxStream { device_id: u32::from(i), cis_id: i, ase_id: 3, channels: 1, octets: 40 })
+                .collect(),
             sample_rate: 16000,
             frame_us: 10000,
             preset: "16_2_1".into(),
             stats: Arc::default(),
-        };
-        let out = Collect::default();
-        let p = LeRxPipeline::start(rx, Box::new(out.clone())).unwrap();
-        assert_eq!(p.sample_rate(), 16000);
-        for (i, f) in tone_frames(12).iter().enumerate() {
-            producer.push(sdu(0, i as u16, 0, f)).unwrap();
         }
+    }
+
+    /// Waits until the thread has given `frames` frames to the output
+    fn wait_for_frames(p: &LeRxPipeline, frames: u64) {
         for _ in 0..500 {
-            if p.stats().frames_out == 10 {
+            if p.stats().frames_out == frames {
                 break;
             }
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    #[test]
+    fn the_thread_decodes_from_the_ring_and_stops() {
+        let (mut producer, consumer) = rtrb::RingBuffer::new(64);
+        let out = Collect::default();
+        let p = LeRxPipeline::start(rx_handle(consumer, 1), Box::new(out.clone())).unwrap();
+        assert_eq!(p.sample_rate(), 16000);
+        for (i, f) in tone_frames(12).iter().enumerate() {
+            producer.push(sdu(0, i as u16, 0, f)).unwrap();
+        }
+        wait_for_frames(&p, 10);
         let c = p.stop();
         assert_eq!((c.sdus, c.frames_out), (12, 10));
         assert_eq!(out.0.lock().unwrap().len(), 1600);
+    }
+
+    #[test]
+    fn the_thread_decodes_a_burst_larger_than_the_jitter_buffer() {
+        let (mut producer, consumer) = rtrb::RingBuffer::new(64);
+        let out = Collect::default();
+        // Queue a burst larger than the jitter buffer before the thread starts.
+        for (i, f) in tone_frames(24).iter().enumerate() {
+            producer.push(sdu(0, i as u16, 0, f)).unwrap();
+        }
+        let p = LeRxPipeline::start(rx_handle(consumer, 1), Box::new(out.clone())).unwrap();
+        wait_for_frames(&p, 22);
+        let c = p.stop();
+        assert_eq!((c.sdus, c.frames_out, c.resyncs), (24, 22, 0));
+        assert_eq!(out.0.lock().unwrap().len(), 3520);
+    }
+
+    #[test]
+    fn the_thread_keeps_two_streams_in_step_in_a_burst() {
+        let (mut producer, consumer) = rtrb::RingBuffer::new(64);
+        let out = Collect::default();
+        // The second microphone sends the first one's tone inverted: the mix
+        // is near silence while both are in step. One frame apart, the two
+        // would add up (10 ms is 10.5 periods of 1050 Hz).
+        let a = tone(24, 1050.0, 10000.0);
+        let b = tone(24, 1050.0, -10000.0);
+        for i in 0..24 {
+            producer.push(sdu(0, i as u16, 0, &a[i])).unwrap();
+            producer.push(sdu(1, 9000 + i as u16, 0, &b[i])).unwrap();
+        }
+        let p = LeRxPipeline::start(rx_handle(consumer, 2), Box::new(out.clone())).unwrap();
+        wait_for_frames(&p, 22);
+        let c = p.stop();
+        assert_eq!((c.sdus, c.frames_out, c.resyncs), (48, 22, 0));
+        let pcm = out.0.lock().unwrap();
+        let peak = pcm.iter().map(|x| x.saturating_abs()).max().unwrap();
+        assert!(peak < 1000, "peak {peak}");
     }
 }

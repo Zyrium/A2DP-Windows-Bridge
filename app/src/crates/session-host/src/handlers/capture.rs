@@ -27,7 +27,12 @@ fn failed(what: &str, e: &CaptureError) -> WireError {
     // The variant only: its text can hold a device ID
     let kind = format!("{wire:?}");
     let kind = kind.split(['(', ' ', '{']).next().unwrap_or_default();
-    tracing::warn!("capture agent: {what} failed ({kind}, HRESULT {:08x?})", e.hresult());
+    // Held exclusively by another app: the core tries again every second
+    if e.in_exclusive_use() {
+        tracing::debug!("capture agent: {what} failed ({kind}, HRESULT {:08x?})", e.hresult());
+    } else {
+        tracing::warn!("capture agent: {what} failed ({kind}, HRESULT {:08x?})", e.hresult());
+    }
     WireError::failed(what, &wire)
 }
 

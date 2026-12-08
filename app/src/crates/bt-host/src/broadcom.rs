@@ -993,6 +993,7 @@ pub fn from_windows_driver(name: &str) -> Option<Vec<u8>> {
     driver_files(&windows, name).iter().find_map(|path| {
         let data = std::fs::read(path).ok().filter(|d| parse_hex(d).is_ok())?;
         tracing::info!("broadcom: {name} from Broadcom's driver ({}), {} bytes", file_name(path), data.len());
+        driver_files::note_driver_file(name, path);
         Some(data)
     })
 }

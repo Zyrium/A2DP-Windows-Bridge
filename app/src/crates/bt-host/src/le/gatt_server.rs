@@ -99,6 +99,12 @@ impl GattServerBuilder<'_> {
         self.server.add_char(uuid, properties, read_security, write_security, Some(self.owner), None)
     }
 
+    /// These characteristics' values stay out of HCI captures: what is
+    /// playing, who is calling
+    pub fn keep_out_of_captures(&mut self, value_handles: impl IntoIterator<Item = u16>) {
+        self.server.private_values.extend(value_handles);
+    }
+
     /// Ends the service; returns its end handle
     pub fn end_service(&mut self) -> u16 {
         self.server.last_handle
@@ -134,6 +140,9 @@ pub(crate) enum WriteAction {
 
 /// The server at run time (`ctx.gatt_server()`)
 pub struct GattServer {
+    /// Value handles whose values stay out of HCI captures
+    /// ([`GattServerBuilder::keep_out_of_captures`])
+    pub(crate) private_values: Vec<u16>,
     /// Owner module per value handle
     owners: HashMap<u16, usize>,
     ops: Vec<DbOp>,
@@ -199,6 +208,7 @@ impl GattServer {
             ops: Vec::new(),
             next_handle: 1,
             last_handle: 0,
+            private_values: Vec::new(),
             attrs: HashMap::new(),
             core_values: HashMap::new(),
             ccc: BTreeMap::new(),
@@ -355,7 +365,7 @@ impl GattServer {
     /// them - BTstack would replay them on the old handles - and remember
     /// which clients had Service Changed indications on, to tell them on
     /// their next encrypted link.
-    fn check_stored_client_configs(&mut self, stack: &Stack) {
+    pub(crate) fn check_stored_client_configs(&mut self, stack: &Stack) {
         if !stack.le_initialized() {
             return;
         }

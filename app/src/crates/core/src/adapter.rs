@@ -27,14 +27,15 @@ pub struct Adapter {
 
 /// Present USB devices that look like Bluetooth adapters (any driver).
 /// `probe_winusb` opens WinUSB-bound ones for a moment (not while the stack
-/// has the adapter open).
-pub fn adapters(probe_winusb: bool) -> Vec<Adapter> {
-    scan(probe_winusb).0
+/// has the adapter open). `filter` (Settings::adapter_filter) leaves out
+/// the devices that only look like one.
+pub fn adapters(probe_winusb: bool, filter: bool) -> Vec<Adapter> {
+    scan(probe_winusb, filter).0
 }
 
 /// `adapters`, and how many USB devices Windows could not read at all
 /// (`UsbDevice::unreadable`): one may be an adapter whose chip hung
-pub fn scan(probe_winusb: bool) -> (Vec<Adapter>, usize) {
+pub fn scan(probe_winusb: bool, filter: bool) -> (Vec<Adapter>, usize) {
     let ids = bt_host::realtek_usb_firmware();
     let devices = match usb_adapters::enumerate(probe_winusb) {
         Ok(d) => d,
@@ -50,14 +51,32 @@ pub fn scan(probe_winusb: bool) -> (Vec<Adapter>, usize) {
     let adapters = devices
         .into_iter()
         .filter_map(|d| {
+            // The shared radio's controller for Windows (USB/IP): Windows'
+            // own, never BlueCaster's to take
+            if (d.vid, d.pid) == hci_transport::shared::VIRTUAL_CONTROLLER_USB_ID {
+                return None;
+            }
             let realtek_pid = chips::resolve_realtek_pid(d.vid, d.pid, ids);
             let vendor = chips::vendor_for_usb(d.vid, d.pid, realtek_pid);
             // A chip maker's VID alone (a vendor-class adapter without a
             // driver) unless the device says it is something else: a CSR
-            // headset charging, a MediaTek phone
+            // headset charging, a MediaTek phone, or a debug interface with
+            // its own driver (Qualcomm's of an audio dongle)
             let by_vid = chips::is_bluetooth_vendor_vid(d.vid, d.pid);
-            let bluetooth = d.looks_like_bluetooth() || realtek_pid.is_some() || (by_vid && !d.other_class());
-            if by_vid && !bluetooth {
+            let candidate = is_candidate(&d, realtek_pid.is_some(), by_vid);
+            let hidden = if filter && candidate { hidden_by_filter(&d, realtek_pid.is_some()) } else { None };
+            let bluetooth = candidate && hidden.is_none();
+            if let Some(why) = hidden {
+                tracing::debug!(
+                    "adapter: {:04X}:{:04X} {:?} hidden by the filter: {why} (driver {:?}, class {:?}, functions {:?})",
+                    d.vid,
+                    d.pid,
+                    d.name,
+                    d.driver_kind,
+                    d.usb_class,
+                    d.function_classes
+                );
+            } else if by_vid && !bluetooth {
                 tracing::debug!(
                     "adapter: {:04X}:{:04X} {:?} skipped: {} VID, but class {:?} / functions {:?}",
                     d.vid,
@@ -92,6 +111,38 @@ pub fn scan(probe_winusb: bool) -> (Vec<Adapter>, usize) {
         })
         .collect();
     (adapters, unreadable)
+}
+
+/// A device the adapter list takes without the filter: on WinUSB, saying
+/// Bluetooth, a Realtek chip of the firmware tables, or a chip maker's VID
+/// unless its class says otherwise
+fn is_candidate(d: &UsbDevice, realtek: bool, by_vid: bool) -> bool {
+    d.looks_like_bluetooth() || realtek || (by_vid && !d.other_class())
+}
+
+/// Why Settings::adapter_filter leaves a candidate out, if it does: the
+/// device only looks like an adapter. Never one that says Bluetooth, nor
+/// one whose USB ID a chip table knows.
+fn hidden_by_filter(d: &UsbDevice, realtek: bool) -> Option<&'static str> {
+    if d.says_bluetooth() || realtek || known_adapter_id(d.vid, d.pid) {
+        return None;
+    }
+    if d.driver_kind == win_sys::driver::DriverKind::WinUsb && d.other_class() {
+        return Some("on WinUSB, but its class is not a Bluetooth adapter's");
+    }
+    if d.vendor_function() {
+        return Some("a vendor-class function with a driver of its own");
+    }
+    None
+}
+
+/// The USB ID of an adapter BlueCaster's tables name: a vendor-class
+/// adapter, an OEM adapter with a Realtek chip, an adapter of Broadcom's
+/// Windows driver, or a chip with a loader
+fn known_adapter_id(vid: u16, pid: u16) -> bool {
+    usb_known_ids(&[]).contains(&(vid, pid))
+        || chips::LOADER_CHIPS.iter().any(|c| (c.1, c.2) == (vid, pid))
+        || chips::QUALCOMM_AR30XX.contains(&(vid, pid))
 }
 
 /// A USB device Windows cannot read while no adapter is on WinUSB, after a
@@ -162,11 +213,11 @@ fn chosen_adapter<'a>(winusb: &[&'a Adapter], id: &str) -> Option<&'a Adapter> {
 /// The adapter `id` (Settings::adapter_id's form) is on WinUSB and free,
 /// or none is chosen: a stack started now opens that one, not the first
 /// adapter found
-pub fn chosen_present(id: &str) -> bool {
+pub fn chosen_present(id: &str, filter: bool) -> bool {
     if id.trim().is_empty() {
         return true;
     }
-    let present = adapters(false);
+    let present = adapters(false, filter);
     let winusb: Vec<&Adapter> =
         present.iter().filter(|a| a.device.driver_kind == win_sys::driver::DriverKind::WinUsb).collect();
     chosen_adapter(&winusb, id).is_some()
@@ -184,14 +235,14 @@ pub fn adapter_for(settings: &Settings, broadcast: bool) -> &str {
 /// adapters
 pub fn configure(config: &mut HostConfig, settings: &Settings, config_dir: &Path) {
     config.afh = Some(Box::new(WifiAfh::default()));
-    if matches!(config.transport, TransportConfig::Tcp(_)) {
+    if !matches!(config.transport, TransportConfig::Usb(_)) {
         return; // a virtual controller: no chipset, no firmware
     }
     let auto = chips::is_auto_chip(settings.bt_chip_pid, &settings.bt_chip_fw_stem);
     // The stack is not running yet (start and restart shut the old one
     // down first): the probe reads interface 0 of each WinUSB adapter, as
     // v1 did before opening one, and tells one another program holds
-    let present = adapters(true);
+    let present = adapters(true, settings.adapter_filter_on());
     let winusb: Vec<&Adapter> =
         present.iter().filter(|a| a.device.driver_kind == win_sys::driver::DriverKind::WinUsb).collect();
     tracing::debug!(
@@ -538,10 +589,18 @@ struct AdapterCaps {
     /// Device Manager's name while Windows' Bluetooth ran it
     #[serde(default, skip_serializing_if = "Option::is_none")]
     windows_name: Option<String>,
+    /// The Bluetooth SIG company ID the controller reports (its chip's
+    /// maker), as Windows' Bluetooth or a stack of BlueCaster read it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    company: Option<u16>,
     /// The app version Broadcom's patch failed with on it (bt-host's
     /// broadcom loader): while it is this app's, the ROM runs
     #[serde(default, skip_serializing_if = "Option::is_none")]
     broadcom_patch_failed: Option<String>,
+    /// The firmware BlueCaster's loader last read from the vendor's Windows
+    /// driver for it (the Adapters page, issue #86)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    driver_firmware: Option<ipc::DriverFirmware>,
 }
 
 /// The failed-patch marks of bt-host's Broadcom loader, in
@@ -631,6 +690,54 @@ pub fn save_hci_version(dir: &Path, vid: u16, pid: u16, version: u8) {
     }
     entry.hci_version = Some(version);
     tracing::debug!("adapter caps: {} HCI version {version}, saving adapter_caps.json", caps_key(vid, pid));
+    write_caps(dir, &caps);
+}
+
+/// The company ID the controller on this VID:PID reported (its chip's maker)
+pub fn company(dir: &Path, vid: u16, pid: u16) -> Option<u16> {
+    load_caps(dir).get(&caps_key(vid, pid)).and_then(|c| c.company)
+}
+
+/// Remembers the controller's company ID
+pub fn save_company(dir: &Path, vid: u16, pid: u16, company: u16) {
+    let mut caps = load_caps(dir);
+    let entry = caps.entry(caps_key(vid, pid)).or_default();
+    if entry.company == Some(company) {
+        return;
+    }
+    entry.company = Some(company);
+    tracing::debug!("adapter caps: {} company 0x{company:04X}, saving adapter_caps.json", caps_key(vid, pid));
+    write_caps(dir, &caps);
+}
+
+/// The firmware BlueCaster's loader last read from the vendor's Windows
+/// driver for the adapter with this VID:PID
+pub fn driver_firmware(dir: &Path, vid: u16, pid: u16) -> Option<ipc::DriverFirmware> {
+    load_caps(dir).get(&caps_key(vid, pid)).and_then(|c| c.driver_firmware.clone())
+}
+
+/// Remembers the firmware a stack's loader read for the adapter: from the
+/// vendor's driver, or none once it read the firmware folder's. A loader
+/// that read nothing (the firmware runs already) leaves it as it was.
+pub fn save_loaded_firmware(dir: &Path, vid: u16, pid: u16, loaded: &bt_host::LoadedFirmware) {
+    let firmware = if !loaded.driver_files.is_empty() {
+        Some(ipc::DriverFirmware { files: loaded.driver_files.clone(), version: loaded.driver_version.clone() })
+    } else if loaded.folder {
+        None
+    } else {
+        return;
+    };
+    let mut caps = load_caps(dir);
+    let entry = caps.entry(caps_key(vid, pid)).or_default();
+    if entry.driver_firmware == firmware {
+        return;
+    }
+    tracing::debug!(
+        "adapter caps: {} driver firmware {:?}, saving adapter_caps.json",
+        caps_key(vid, pid),
+        firmware.as_ref().map(|f| (&f.files, &f.version))
+    );
+    entry.driver_firmware = firmware;
     write_caps(dir, &caps);
 }
 
@@ -739,6 +846,64 @@ mod tests {
     }
 
     #[test]
+    fn filter_hides_devices_that_only_look_like_an_adapter() {
+        let class = |c, s, p| Some(UsbClass { class: c, subclass: s, protocol: p });
+        // Listed with the filter on / off
+        let listed = |d: &UsbDevice, filter: bool| {
+            let by_vid = chips::is_bluetooth_vendor_vid(d.vid, d.pid);
+            is_candidate(d, false, by_vid) && !(filter && hidden_by_filter(d, false).is_some())
+        };
+
+        // A USB-C dock's Billboard Device, on WinUSB by Windows
+        let mut billboard = device(0x2109, 0x8822, None);
+        billboard.driver_kind = DriverKind::WinUsb;
+        billboard.usb_class = class(0x11, 0, 0);
+        assert!(!listed(&billboard, true));
+        assert!(listed(&billboard, false));
+
+        // Qualcomm's USB Debug Interface of an audio dongle, its own driver
+        let mut debug = device(0x0A12, 0x4000, None);
+        debug.driver_kind = DriverKind::Other;
+        debug.usb_class = class(0xFF, 0, 0);
+        assert!(!listed(&debug, true));
+        assert!(listed(&debug, false));
+        // The same class without a driver may be an adapter
+        debug.driver_kind = DriverKind::None;
+        assert!(listed(&debug, true));
+
+        // An adapter on WinUSB: Bluetooth class, vendor class, or no class
+        // known (a composite device on WinUSB)
+        let mut adapter = device(0x0A12, 0x0001, None);
+        adapter.driver_kind = DriverKind::WinUsb;
+        for c in [Some(UsbClass::BLUETOOTH), Some(UsbClass::VENDOR_BLUETOOTH), class(0xFF, 0xFF, 0xFF), None] {
+            adapter.usb_class = c;
+            assert!(listed(&adapter, true), "{c:?}");
+        }
+        // Another class on WinUSB, but interface 0 read as Bluetooth
+        adapter.usb_class = class(0x11, 0, 0);
+        assert!(!listed(&adapter, true));
+        adapter.probe = Some(Ok(InterfaceProbe { class: UsbClass::BLUETOOTH, num_endpoints: 3, hci_endpoints: true }));
+        assert!(listed(&adapter, true));
+
+        // A vendor-class adapter a chip table names keeps its place under
+        // its vendor's own driver (a BCM20702A0 before its firmware)
+        let mut known = device(0x0A5C, 0x21E8, None);
+        known.driver_kind = DriverKind::Other;
+        known.usb_class = class(0xFF, 0xFF, 0xFF);
+        assert!(known.vendor_function());
+        assert!(listed(&known, true));
+        // One no table names does not
+        let mut unknown = device(0x0A5C, 0x0001, None);
+        unknown.driver_kind = DriverKind::Other;
+        unknown.usb_class = class(0xFF, 0xFF, 0xFF);
+        assert!(!known_adapter_id(unknown.vid, unknown.pid));
+        assert!(!listed(&unknown, true));
+        assert!(listed(&unknown, false));
+        // A Realtek chip of the firmware tables is never hidden
+        assert!(hidden_by_filter(&unknown, true).is_none());
+    }
+
+    #[test]
     fn a_broadcast_goes_on_the_auracast_adapter() {
         let s = |adapter: &str, auracast: &str, debug_mode: bool| Settings {
             adapter_id: adapter.into(),
@@ -804,6 +969,30 @@ mod tests {
         // The other values stay
         assert_eq!(address(&dir, 0x0BDA, 0xA729).as_deref(), Some("00:11:22:33:44:55"));
         assert_eq!(le_audio(&dir, 0x0BDA, 0xA729), Some(false));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn driver_firmware_remembered_per_adapter() {
+        let dir = std::env::temp_dir().join(format!("bluecaster-driver-fw-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let from_driver = bt_host::LoadedFirmware {
+            driver_files: vec!["BT_RAM_CODE_MT7925_1_1_hdr.bin".into()],
+            driver_version: Some("26.40.3.69".into()),
+            folder: false,
+        };
+        save_loaded_firmware(&dir, 0x0E8D, 0x7925, &from_driver);
+        let saved = driver_firmware(&dir, 0x0E8D, 0x7925).unwrap();
+        assert_eq!(saved.files, ["BT_RAM_CODE_MT7925_1_1_hdr.bin"]);
+        assert_eq!(saved.version.as_deref(), Some("26.40.3.69"));
+        assert_eq!(driver_firmware(&dir, 0x0E8D, 0x7922), None);
+        // Nothing read (the firmware ran already): kept
+        save_loaded_firmware(&dir, 0x0E8D, 0x7925, &bt_host::LoadedFirmware::default());
+        assert!(driver_firmware(&dir, 0x0E8D, 0x7925).is_some());
+        // The firmware folder's: dropped
+        let folder = bt_host::LoadedFirmware { folder: true, ..Default::default() };
+        save_loaded_firmware(&dir, 0x0E8D, 0x7925, &folder);
+        assert_eq!(driver_firmware(&dir, 0x0E8D, 0x7925), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

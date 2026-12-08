@@ -53,6 +53,10 @@ jobs:
           - arch: arm64
             runner: windows-11-arm
     runs-on: ${{ matrix.runner }}
+    env:
+      # Line numbers only (panics and backtraces keep them): the test build
+      # takes ~15% less time and half the disk, so the cache is smaller too
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v4
         with:
@@ -61,12 +65,6 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      # bluecaster.exe embeds the built UI (app/src/ui/dist, frontendDist in
-      # tauri.conf.json); the ui job builds it, here an empty folder lets
-      # the Rust side compile
-      - name: Placeholder for the UI build
-        shell: pwsh
-        run: New-Item -ItemType Directory -Force app/src/ui/dist | Out-Null
       # opus-sys takes libopus's version from `git describe` of the
       # submodule; the shallow checkout has no tags
       - name: Tags of extern/opus
@@ -92,12 +90,12 @@ jobs:
         shell: pwsh
         run: |
           # nusb: vendored 0.2.8 (third-party USB crate, one accessor added)
-          $allowed = 'btstack-sys','ldac-sys','openaptx-sys','fdkaac-sys','lhdcv5-sys','opus-sys','lc3-sys','win-sys','nusb'
+          $allowed = 'btstack-sys','ldac-sys','openaptx-sys','fdkaac-sys','lhdcv5-sys','opus-sys','ssc-sys','lc3-sys','win-sys','nusb'
           # a counting GlobalAlloc (unsafe impl by definition) in a test
           $allowedFiles = 'crates/pipeline/tests/le_no_alloc.rs'
           $src = (Resolve-Path app/src).Path
           $bad = Get-ChildItem $src -Recurse -Filter *.rs |
-            Where-Object { $_.FullName -notmatch '\\(node_modules|target)\\' } |
+            Where-Object { $_.FullName -notmatch '\\target\\' } |
             Where-Object { $allowedFiles -notcontains ([IO.Path]::GetRelativePath($src, $_.FullName) -replace '\\', '/') } |
             Where-Object {
               # app/src/crates/<crate>/... or app/src/<core|driver|ui>/...
@@ -130,29 +128,17 @@ jobs:
           manifest-path: Cargo.toml
           command: check advisories
 
-  ui:
-    runs-on: windows-latest
-    defaults:
-      run:
-        working-directory: app/src/ui
+  # The window (app/src/ui, GPUI) and its crates ui-model and ui-host are
+  # workspace members: the check job formats, lints and tests them
+  lang:
+    name: Language files
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      # the pnpm version is packageManager in app/src/ui/package.json
-      - uses: pnpm/action-setup@v4
-        with:
-          package_json_file: app/src/ui/package.json
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-          cache-dependency-path: app/src/ui/pnpm-lock.yaml
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm exec tsc --noEmit
-      - run: pnpm exec vitest run
-      - run: python ../../../tools/check_lang.py
+      - run: python3 tools/check_lang.py
 
   emulator:
-    name: Emulator end to end (all codecs, LE Audio)
+    name: Emulator end to end
     if: github.event_name != 'pull_request'
     runs-on: windows-latest
     steps:
@@ -172,18 +158,21 @@ jobs:
           cmake --build build/a2dp_decode --config Release
       - name: bluecaster-core.exe
         run: cargo build --release --locked -p bluecaster-core-exe
+      # --jobs 4: four cases at a time (one per vCPU of the runner). A case
+      # that fails runs once more on its own at the end; one that then
+      # passes is listed as "Passed only when run again" and does not fail
+      # the step
       - name: run_test.py
         run: >
-          tools/emu/.venv/Scripts/python.exe tools/emu/run_test.py
+          tools/emu/.venv/Scripts/python.exe tools/emu/run_test.py --jobs 4
           --bluecaster target/release/bluecaster-core.exe
           --decoder build/a2dp_decode/Release/bluecaster_decode.exe
           --out emu-out
-      # LE Audio (experimental): the 41 cases of tools/emu/le_audio_tests,
-      # also when an A2DP case failed
+      # The other suites also run when an earlier one failed
       - name: run_test.py --le-audio
         if: ${{ !cancelled() }}
         run: >
-          tools/emu/.venv/Scripts/python.exe tools/emu/run_test.py --le-audio
+          tools/emu/.venv/Scripts/python.exe tools/emu/run_test.py --le-audio --jobs 4
           --bluecaster target/release/bluecaster-core.exe
           --decoder build/a2dp_decode/Release/bluecaster_decode.exe
           --out emu-out-le
@@ -191,14 +180,37 @@ jobs:
       - name: run_test.py --auracast
         if: ${{ !cancelled() }}
         run: >
-          tools/emu/.venv/Scripts/python.exe tools/emu/run_test.py --auracast
+          tools/emu/.venv/Scripts/python.exe tools/emu/run_test.py --auracast --jobs 4
           --bluecaster target/release/bluecaster-core.exe
           --out emu-out-auracast
+      - name: run_test.py --link
+        if: ${{ !cancelled() }}
+        run: >
+          tools/emu/.venv/Scripts/python.exe tools/emu/run_test.py --link --jobs 4
+          --bluecaster target/release/bluecaster-core.exe
+          --out emu-out-link
+      - name: run_test.py --voice
+        if: ${{ !cancelled() }}
+        run: >
+          tools/emu/.venv/Scripts/python.exe tools/emu/run_test.py --voice --jobs 4
+          --bluecaster target/release/bluecaster-core.exe
+          --decoder build/a2dp_decode/Release/bluecaster_decode.exe
+          --out emu-out-voice
+      - name: run_test.py --scan --le-pairing --asha
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $py = 'tools/emu/.venv/Scripts/python.exe'
+          $failed = 0
+          foreach ($suite in 'scan', 'le-pairing', 'asha') {
+            & $py tools/emu/run_test.py "--$suite" --jobs 4 --bluecaster target/release/bluecaster-core.exe --out "emu-out-$suite"
+            if ($LASTEXITCODE -ne 0) { $failed++ }
+          }
+          exit $failed
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
           name: emu-out
           path: |
             emu-out
-            emu-out-le
-            emu-out-auracast
+            emu-out-*

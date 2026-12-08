@@ -3,6 +3,8 @@
 //! and no IPC). A GUI-subsystem program: the resident process opens no
 //! console window; `--cli` attaches to the console it was started from.
 //! `--quit` asks a running core to exit (the installer uses it).
+//! `--resync` asks a running core to restart its A2DP stream (a shortcut
+//! key's target: headphones that grew their buffer drop the delay).
 //! `--headless` runs the core without a tray of its own: the session agent
 //! shows it (what a Windows service will host).
 
@@ -25,6 +27,8 @@ mod qcy_probe;
 mod quit;
 mod request;
 mod resident;
+mod resync;
+mod resync_hotkey;
 mod rfcomm;
 mod rules;
 mod server;
@@ -66,6 +70,11 @@ fn main() {
         // Neither logs nor the settings folder: only the running core's
         win_sys::console::attach_parent();
         std::process::exit(quit::run());
+    }
+    if args.iter().any(|a| a == "--resync") {
+        // As --quit: the running core logs it
+        win_sys::console::attach_parent();
+        std::process::exit(resync::run());
     }
     let cli_mode = args.iter().any(|a| a == "--cli");
     if cli_mode {
@@ -173,12 +182,30 @@ fn firmware_text(adapters: &[ipc::AdapterInfo]) -> Option<String> {
                 (Some(true), _) => format!("present ({files})"),
                 (Some(false), Some(bad)) => format!("INVALID: {bad} is not a valid file ({files})"),
                 (Some(false), None) => format!("MISSING ({files})"),
-                (None, _) => "none needed".to_string(),
+                (None, _) => vendor_firmware_text(a.vendor_note.as_ref().map(|m| m.key.as_str())).to_string(),
             };
             format!("{}: {status}", a.display_name)
         })
         .collect();
     (!parts.is_empty()).then(|| parts.join("; "))
+}
+
+/// Where an adapter without Realtek firmware files gets its firmware, by its
+/// vendor note (state::vendor_note)
+fn vendor_firmware_text(note: Option<&str>) -> &'static str {
+    match note {
+        Some("firmware.vendor_intel") => "loaded at start when needed (firmware folder or Intel's driver)",
+        Some(
+            "firmware.vendor_mediatek"
+            | "firmware.vendor_qualcomm"
+            | "firmware.vendor_realtek_driver"
+            | "firmware.vendor_realtek_driver_other",
+        ) => "loaded at start (vendor's driver or firmware folder)",
+        Some("firmware.vendor_broadcom") => "optional patch (firmware folder or Broadcom's driver)",
+        Some("firmware.vendor_marvell") => "loaded by the Wi-Fi driver",
+        Some("firmware.vendor_unsupported") => "not supported",
+        _ => "none needed",
+    }
 }
 
 /// The codec details back in the core's types (the same fields)
@@ -226,6 +253,9 @@ fn core_codec_details(d: ipc::CodecDetails) -> bluecaster_core::CodecDetails {
             max_bitrate: c.max_bitrate,
             lhdcv5_low_latency: c.lhdcv5_low_latency,
         }),
+        aptx_adaptive: d
+            .aptx_adaptive
+            .map(|a| bluecaster_core::AptxAdaptiveDetails { r2: a.r2, source_timed: a.source_timed }),
     }
 }
 
@@ -237,7 +267,10 @@ pub(crate) fn diag_text(state: &state::CoreState, mask: bool) -> String {
     let flow = hub.flow();
     let lines = hub.recent();
     let log: Vec<_> = lines.iter().map(logging::entry).collect();
-    let adapters: Vec<String> = bluecaster_core::adapter::adapters(false).iter().map(diag::adapter_line).collect();
+    let adapters: Vec<String> = bluecaster_core::adapter::adapters(false, state.service.settings().adapter_filter_on())
+        .iter()
+        .map(diag::adapter_line)
+        .collect();
     let settings = state.service.settings();
     let profile = s
         .active_profile
@@ -293,6 +326,15 @@ pub(crate) fn diag_text(state: &state::CoreState, mask: bool) -> String {
         logging: Some(&logging_line(&state.config_dir())),
         clients: &server::clients(),
     })
+}
+
+/// The saved devices' names, for the HCI capture to mask wherever they
+/// appear (it learns the others from the packets that name a device)
+pub(crate) fn know_saved_names(capture: &bt_host::HciCapture, config: &std::path::Path) {
+    let profiles = bluecaster_core::profiles::load(config);
+    let devices = bluecaster_core::devices::load(config).into_iter().chain(bluecaster_core::devices::load_le(config));
+    let names: Vec<String> = profiles.into_iter().map(|p| p.device_name).chain(devices.map(|d| d.name)).collect();
+    capture.know_names(names.iter().map(String::as_str));
 }
 
 /// The adapters' own addresses, as remembered (`<adapter>` in masked text)
@@ -418,8 +460,15 @@ mod tests {
             address: None,
             bt_version: None,
             windows_name: None,
+            driver_firmware: None,
         };
         let csr = ipc::AdapterInfo { display_name: "CSR8510".into(), firmware_present: None, ..a.clone() };
+        let intel = ipc::AdapterInfo {
+            display_name: "Intel".into(),
+            firmware_present: None,
+            vendor_note: Some(ipc::Msg::new("firmware.vendor_intel")),
+            ..a.clone()
+        };
         let page = ipc::AdapterInfo { firmware_invalid: Some("rtl8761bu_fw.bin".into()), ..a.clone() };
         assert_eq!(
             firmware_text(&[a, csr]).unwrap(),
@@ -428,6 +477,10 @@ mod tests {
         assert_eq!(
             firmware_text(&[page]).unwrap(),
             "RTL8761BU: INVALID: rtl8761bu_fw.bin is not a valid file (rtl8761bu_fw.bin, rtl8761bu_config.bin)"
+        );
+        assert_eq!(
+            firmware_text(&[intel]).unwrap(),
+            "Intel: loaded at start when needed (firmware folder or Intel's driver)"
         );
         assert_eq!(firmware_text(&[]), None);
     }

@@ -13,8 +13,9 @@ use bt_host::media::{MEDIA_PAYLOAD_LIMIT_DEFAULT, clamp_media_payload_limit};
 /// default, 5 has one Auto-select for every device, 6 one Windows Volume
 /// Sync, media keys and remember volume for every device, 7 has what
 /// forgetting a device left behind gone, 8 the folder's sub folders (3.0.0;
-/// see migrate.rs)
-pub const SCHEMA_VERSION: u32 = 8;
+/// see migrate.rs), 9 Both for everyone (LE Audio out of developer mode,
+/// the Bluetooth mode removed)
+pub const SCHEMA_VERSION: u32 = 10;
 /// The first schema_version v2 wrote: a lower one is v1's folder
 pub const FIRST_V2_SCHEMA: u32 = 2;
 
@@ -22,9 +23,9 @@ fn v1_schema() -> u32 {
     1
 }
 /// The languages of app/lang
-pub const LANGUAGES: [&str; 11] = ["en", "ja", "de", "fr", "es", "ko", "zh-CN", "zh-TW", "uk", "ru", "pt-BR"];
+pub const LANGUAGES: [&str; 12] = ["en", "ja", "de", "fr", "es", "ko", "zh-CN", "zh-TW", "uk", "ru", "tr", "pt-BR"];
 
-/// One of LANGUAGES for a BCP 47 name ("ja-JP", "zh-Hant-HK", "pt-BR"):
+/// One of LANGUAGES for a BCP 47 name ("ja-JP", "zh-Hant-HK", "it-IT"):
 /// None when the app has no strings for it
 pub fn app_language_for(tag: &str) -> Option<&'static str> {
     let tag = tag.trim().to_ascii_lowercase().replace('_', "-");
@@ -44,8 +45,7 @@ pub fn app_language_for(tag: &str) -> Option<&'static str> {
         return Some(if traditional { "zh-TW" } else { "zh-CN" });
     }
     if primary == "pt" {
-        // Brazilian Portuguese for every Portuguese (pt-PT, pt-AO, ...):
-        // closer than English
+        // The only Portuguese the app has, for every region
         return Some("pt-BR");
     }
     LANGUAGES.iter().copied().find(|l| *l == primary)
@@ -64,6 +64,10 @@ fn default_language() -> String {
 fn pick_language(tags: &[String]) -> &'static str {
     tags.iter().find_map(|t| app_language_for(t)).unwrap_or("en")
 }
+fn default_device_order() -> String {
+    "name".into()
+}
+
 fn default_theme() -> String {
     "system".into()
 }
@@ -90,6 +94,81 @@ fn default_alphas() -> bool {
     crate::update::is_alpha(env!("CARGO_PKG_VERSION"))
 }
 
+/// The shared radio's peripherals: Windows' connections go to these, at
+/// most this many listed
+pub const SHARED_RADIO_MAX_PEERS: usize = 8;
+
+/// A peripheral of the shared radio's list (Adapter > Share with Windows)
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SharedPeer {
+    /// "XX:XX:XX:XX:XX:XX"
+    pub address: String,
+    /// As it advertised when it was added (may be empty)
+    #[serde(default)]
+    pub name: String,
+}
+
+/// Both modes: a device's choices ([`Settings::device_modes`])
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct DeviceModes {
+    /// The mode it connects in first: [`LE_MODE_CLASSIC`] or [`LE_MODE_LE`]
+    /// ("": LE Audio)
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub default: String,
+    /// Classic not used: neither first nor as the fallback
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub classic_off: bool,
+    /// LE Audio not used
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub le_off: bool,
+    /// Codec keys Home's codec list leaves out ("sbc", "aac", "lc3_ll",
+    /// ...); Auto and the fallback still take them
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub codecs_off: Vec<String>,
+    /// All of the device's playback EQs off (both sides', the call codecs'
+    /// own), their settings kept
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub eq_off: bool,
+}
+
+impl DeviceModes {
+    /// The side is used (`le`: LE Audio, else classic)
+    pub fn side_on(&self, le: bool) -> bool {
+        if le { !self.le_off } else { !self.classic_off }
+    }
+
+    /// The side it connects in first, the other one off or not: LE Audio
+    /// unless classic is chosen, or LE Audio is off
+    pub fn first_le(&self) -> bool {
+        if self.le_off {
+            return false;
+        }
+        if self.classic_off {
+            return true;
+        }
+        self.default != LE_MODE_CLASSIC
+    }
+}
+
+/// [`Settings::le_mode`]: classic devices only
+pub const LE_MODE_CLASSIC: &str = "classic";
+/// [`Settings::le_mode`]: LE Audio when available
+pub const LE_MODE_LE: &str = "le";
+/// [`Settings::le_mode`]: both, one entry per device
+pub const LE_MODE_BOTH: &str = "both";
+
+/// The mode `le_mode` names, else the one `le_audio_experimental` meant
+pub fn le_mode_of(le_mode: &str, le_audio_experimental: bool) -> &'static str {
+    match le_mode {
+        LE_MODE_CLASSIC => LE_MODE_CLASSIC,
+        LE_MODE_LE => LE_MODE_LE,
+        LE_MODE_BOTH => LE_MODE_BOTH,
+        _ if le_audio_experimental => LE_MODE_LE,
+        _ => LE_MODE_CLASSIC,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Settings {
@@ -111,6 +190,10 @@ pub struct Settings {
     /// The flyout opens above Windows 11's Quick Settings, along with them,
     /// and a click on the tray icon opens the main window (off by default)
     pub flyout_with_quick_settings: bool,
+    /// The order of the saved devices on Home, in the side list and in
+    /// Audio Devices: "name" (by name, the default) or "added"
+    #[serde(default = "default_device_order")]
+    pub device_order: String,
     /// A notification when a device connects (issue #86): its name, codec,
     /// what the codec runs with and the battery. On by default.
     #[serde(default = "default_true")]
@@ -119,6 +202,10 @@ pub struct Settings {
     /// or 5), 0: never (issue #86)
     #[serde(default = "default_battery_low")]
     pub battery_low_percent: u8,
+    /// The system-wide key that restarts the A2DP stream (stream.resync),
+    /// as "ctrl+alt+r"; empty: none (the default)
+    #[serde(default)]
+    pub resync_hotkey: String,
     /// The first-run setup was finished or skipped (issue #86): the window
     /// opens it by itself only before that, not each time no device is
     /// saved. A file written before this key is a folder in use already:
@@ -197,12 +284,24 @@ pub struct Settings {
     /// the Output and Input Source lists offer every output, the 16-channel
     /// cable and the other side's cable too (only with debug_mode on)
     pub all_audio_devices: bool,
+    /// 3.0.5-beta.11's one crossfeed for every device (issue #699): read
+    /// once into each profile by [`crate::migrate::prepare`], not written
+    #[serde(rename = "crossfeed", skip_serializing)]
+    pub legacy_crossfeed: ipc::Crossfeed,
     /// Developer > "Keyboard and mouse through BlueCaster" (experimental,
     /// dangerous; issue #413): in force only with debug_mode on
     /// ([`Settings::hid_host`]). Only crate::hid's confirmation turns it on.
     pub hid_host: bool,
 
     pub debug_mode: bool,
+    /// Adapter > Share with Windows (experimental, developer mode): on, and
+    /// with an adapter and peripherals, the next stack runs the shared
+    /// radio. Kept while developer mode is off, which turns sharing off.
+    pub shared_radio_enabled: bool,
+    /// The WinUSB adapter ("VID:PID") classic audio shares with Windows
+    pub shared_radio_adapter: String,
+    /// The LE peripherals Windows may connect to on the shared adapter
+    pub shared_radio_peers: Vec<SharedPeer>,
     /// Developer mode: overrides of the codec and media path (in force only
     /// while debug_mode is on)
     pub dev_overrides: codec::dev::DevOverrides,
@@ -217,6 +316,9 @@ pub struct Settings {
     /// only while debug_mode is on)
     #[serde(default, skip_serializing_if = "DevDebug::is_default")]
     pub dev_debug: DevDebug,
+    /// Developer > Features: the experimental features developer mode shows
+    /// and runs (each only while debug_mode is on)
+    pub dev_features: ipc::DevFeatures,
 
     /// Realtek chip for the firmware download: 0 = auto; a Realtek PID for
     /// OEM adapters whose VID is not Realtek's
@@ -236,6 +338,12 @@ pub struct Settings {
     /// `adapter_id` for the next scan or connection; empty: the same as
     /// everything else
     pub auracast_adapter_id: String,
+    /// Adapters > "Hide devices that are not Bluetooth adapters" (on by
+    /// default): the adapter list leaves out USB devices that only look
+    /// like one (a dock's Billboard Device on WinUSB, a chip's debug
+    /// interface with its own driver); off, the looser rules of before
+    /// show them too, in case an adapter is left out (adapter::scan)
+    pub adapter_filter: bool,
 
     /// AFH host channel classification: "auto", "off" or Wi-Fi channels "6,11"
     #[serde(default = "default_afh")]
@@ -246,11 +354,31 @@ pub struct Settings {
 
     pub last_profile: String,
 
-    /// LE Audio (experimental): BTstack starts with LE (SM, GATT, ISO) and
-    /// LE Audio profiles can stream. Adapters > "Use LE Audio when
-    /// available" (issue #86): off for new settings since 3.0.0-beta.4;
-    /// settings that have it on keep it (on since 2.0.1, schema 3).
+    /// LE Audio: BTstack starts with LE (SM, GATT, ISO) and LE Audio
+    /// profiles can stream. Kept in step with `le_mode` (on unless
+    /// "classic"); new settings have Both (schema 9).
+    // Absent: off and "", as before schema 9 (new settings: Both)
+    #[serde(default)]
     pub le_audio_experimental: bool,
+    /// Adapters > the Bluetooth mode of audio devices (experimental, with
+    /// LE Audio): "classic" | "le" (LE Audio when available, the device's
+    /// LE side only) | "both" (one entry for both sides, a default mode and
+    /// the other as a fallback). "": from `le_audio_experimental` (on: "le").
+    /// Saved with `le_audio_experimental` kept in step (on unless "classic").
+    #[serde(default)]
+    pub le_mode: String,
+    /// Both modes (`le_mode` "both"): each device's choices, by its address
+    /// in capitals; absent: LE Audio first, both modes and every codec used
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub device_modes: BTreeMap<String, DeviceModes>,
+    /// The user's own names of adapters: by the adapter's address in
+    /// capitals, or its Windows instance ID while the address is unknown
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub adapter_labels: BTreeMap<String, String>,
+    /// Hearing aids (ASHA, a proof of concept): BTstack starts with
+    /// Bluetooth LE for them, with or without LE Audio. Adapters > "Use
+    /// hearing aids" (discussion #584); off for new settings.
+    pub hearing_aids: bool,
     /// Before 2.0.1: GMAP low latency for every LE Audio profile. Now a
     /// profile option (`le_low_latency`); kept only so the file round-trips.
     pub le_audio_low_latency: bool,
@@ -319,9 +447,23 @@ pub struct DevDebug {
     pub le_rtn_p_to_c: Option<u8>,
     /// Interleaved CIS packing instead of sequential
     pub le_interleaved: bool,
+    /// LE Audio jitter buffer: frames buffered over the controller queue
+    /// at the start (0..=7); None: the default (3)
+    pub le_buffer_margin: Option<u8>,
+    /// LE Audio: a CIS that plays a frame behind the others is left as it
+    /// is (bt-host's iso_send realigns it otherwise)
+    pub le_realign_off: bool,
     /// The LE Audio microphone's preset ("32_2_1"), taken as it is; empty:
     /// as planned
     pub le_mic_preset: String,
+    /// The LE Audio media preset ("32_2_2"), taken as it is, without low
+    /// latency; empty: as planned (issue #86: does the SDU size or the
+    /// microphone's direction make an MT7925 start at once?)
+    pub le_media_preset: String,
+    /// With both presets set and the microphone in the stream: the media
+    /// preset with the Game context next to the microphone preset
+    /// (Conversational), as a whole or the usual way (issue #743)
+    pub le_game_context: bool,
     /// A stream with the microphone that failed is retried without it on
     /// the same link instead of a new one
     pub le_mic_retry_same_link: bool,
@@ -349,6 +491,11 @@ pub struct DevLog {
     /// The stream health line every 10 s for the whole stream, not only in
     /// its first minute (issue #84: comparing sessions)
     pub health_every_interval: bool,
+    /// An HCI capture started by hand keeps the audio
+    pub capture_audio: bool,
+    /// An HCI capture started by hand keeps Bluetooth addresses, device
+    /// names, pairing keys, and keyboard and mouse input
+    pub capture_private: bool,
 }
 
 impl Default for DevLog {
@@ -358,6 +505,8 @@ impl Default for DevLog {
             day_cap_mb: LOG_DAY_CAP_MB,
             always_verbose: String::new(),
             health_every_interval: false,
+            capture_audio: false,
+            capture_private: false,
         }
     }
 }
@@ -373,6 +522,8 @@ impl DevLog {
                 _ => String::new(),
             },
             health_every_interval: self.health_every_interval,
+            capture_audio: self.capture_audio,
+            capture_private: self.capture_private,
         }
     }
 }
@@ -397,8 +548,10 @@ impl Default for Settings {
             minimize_to_tray: true,
             tray_click_opens_window: false,
             flyout_with_quick_settings: false,
+            device_order: default_device_order(),
             notify_connected: true,
             battery_low_percent: default_battery_low(),
+            resync_hotkey: String::new(),
             setup_done: false,
             check_updates_on_startup: true,
             last_update_check: String::new(),
@@ -418,12 +571,17 @@ impl Default for Settings {
             mute_output: false,
             volume_mixer: false,
             all_audio_devices: false,
+            legacy_crossfeed: ipc::Crossfeed::Off,
             hid_host: false,
             debug_mode: false,
+            shared_radio_enabled: false,
+            shared_radio_adapter: String::new(),
+            shared_radio_peers: Vec::new(),
             dev_overrides: codec::dev::DevOverrides::default(),
             dev_vendors: Default::default(),
             dev_log: DevLog::default(),
             dev_debug: DevDebug::default(),
+            dev_features: ipc::DevFeatures::default(),
             bt_chip_pid: 0,
             bt_chip_fw_stem: String::new(),
             realtek_custom_firmware: false,
@@ -432,7 +590,12 @@ impl Default for Settings {
             afh: default_afh(),
             remote_sink: String::new(),
             last_profile: String::new(),
-            le_audio_experimental: false,
+            le_audio_experimental: true,
+            le_mode: LE_MODE_BOTH.to_owned(),
+            device_modes: BTreeMap::new(),
+            adapter_labels: BTreeMap::new(),
+            hearing_aids: false,
+            adapter_filter: true,
             le_audio_low_latency: false,
             auto_codec: true,
             max_media_payload: None,
@@ -442,6 +605,13 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// Whether adapter_filter applies: its switch is in developer mode
+    /// only, so outside it the filter is on whatever was saved (the saved
+    /// value stays for when developer mode is on again)
+    pub fn adapter_filter_on(&self) -> bool {
+        self.adapter_filter || !self.debug_mode
+    }
+
     /// The logging in force: developer mode's, else the defaults
     pub fn log(&self) -> DevLog {
         if self.debug_mode { self.dev_log.clamped() } else { DevLog::default() }
@@ -525,16 +695,60 @@ impl Settings {
         }
     }
 
-    /// LE Audio in force: its setting counts only in developer mode (issue
-    /// #86: off for everyone else until a later version)
+    /// LE Audio in force: always, but while Windows sharing is set up
+    /// (developer mode), which needs a classic-only stack
     pub fn le_audio(&self) -> bool {
-        self.le_audio_experimental && self.debug_mode
+        self.shared_radio().is_none()
+    }
+
+    /// The mode in force: always [`LE_MODE_BOTH`] since the Bluetooth mode
+    /// was removed (each device's card order says which side connects
+    /// first, its side switches which sides it uses); `le_mode` is kept in
+    /// the file only for older versions
+    pub fn le_mode_chosen(&self) -> &'static str {
+        LE_MODE_BOTH
+    }
+
+    /// Both modes in force: one entry per device, its default mode first,
+    /// the other one when that fails
+    pub fn dual_mode(&self) -> bool {
+        self.le_audio()
+    }
+
+    /// Hearing aids in force: only in developer mode, as LE Audio
+    pub fn hearing_aids(&self) -> bool {
+        self.debug_mode && self.shared_radio().is_none()
     }
 
     /// Keyboards and mice through BlueCaster in force: only in developer
     /// mode (issue #413; turning developer mode off turns it off)
     pub fn hid_host(&self) -> bool {
         self.hid_host && self.debug_mode
+    }
+
+    /// The shared radio in force: its adapter and peripherals, only in
+    /// developer mode with sharing on (the list stays while it is off)
+    pub fn shared_radio(&self) -> Option<(String, Vec<String>)> {
+        let peers: Vec<String> = self.shared_radio_peers.iter().map(|p| p.address.clone()).collect();
+        let on = self.debug_mode && self.dev_features.peripherals && self.shared_radio_enabled;
+        (on && !self.shared_radio_adapter.is_empty() && !peers.is_empty())
+            .then(|| (self.shared_radio_adapter.clone(), peers))
+    }
+
+    /// A device's crossfeed in force: developer mode with Features >
+    /// Crossfeed on
+    pub fn crossfeed(&self) -> bool {
+        self.debug_mode && self.dev_features.crossfeed
+    }
+
+    /// The codecs of developer mode (Opus 05, Samsung SSC) offered and used
+    pub fn developer_codecs(&self) -> bool {
+        self.debug_mode && self.dev_features.developer_codecs
+    }
+
+    /// The experimental AFH blend modes run (else they run as Auto)
+    pub fn afh_blend(&self) -> bool {
+        self.debug_mode && self.dev_features.afh_blend
     }
 
     /// Whether a stream mutes the default output device
@@ -584,6 +798,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_shared_radio_runs_only_in_developer_mode() {
+        let mut s = Settings {
+            shared_radio_enabled: true,
+            shared_radio_adapter: "8087:0033".into(),
+            shared_radio_peers: vec![SharedPeer { address: "AC:8E:BD:28:83:A3".into(), name: "Xbox".into() }],
+            dev_features: ipc::DevFeatures::ALL_ON,
+            ..Settings::default()
+        };
+        assert_eq!(s.shared_radio(), None);
+        s.debug_mode = true;
+        assert_eq!(s.shared_radio(), Some(("8087:0033".into(), vec!["AC:8E:BD:28:83:A3".to_owned()])));
+        // Off, or with no peripherals: none; the list stays
+        s.shared_radio_enabled = false;
+        assert_eq!(s.shared_radio(), None);
+        s.shared_radio_enabled = true;
+        s.shared_radio_peers.clear();
+        assert_eq!(s.shared_radio(), None);
+    }
+
+    #[test]
     fn language_from_the_windows_display_languages() {
         assert_eq!(app_language_for("ja-JP"), Some("ja"));
         assert_eq!(app_language_for("en-GB"), Some("en"));
@@ -599,6 +833,7 @@ mod tests {
         assert_eq!(app_language_for("zh-Hant-TW"), Some("zh-TW"));
         assert_eq!(app_language_for("uk-UA"), Some("uk"));
         assert_eq!(app_language_for("ru-RU"), Some("ru"));
+        assert_eq!(app_language_for("tr-TR"), Some("tr"));
         assert_eq!(app_language_for("pt-BR"), Some("pt-BR"));
         assert_eq!(app_language_for("pt_br"), Some("pt-BR"));
         assert_eq!(app_language_for("pt-PT"), Some("pt-BR"));
@@ -616,13 +851,51 @@ mod tests {
     }
 
     #[test]
-    fn le_audio_counts_only_in_developer_mode() {
-        let mut s = Settings { le_audio_experimental: true, ..Settings::default() };
-        assert!(!s.le_audio());
+    fn both_modes_always_but_while_windows_sharing_is_set_up() {
+        // Whatever mode an older file has, without developer mode too
+        let mut s = Settings { le_mode: LE_MODE_CLASSIC.into(), le_audio_experimental: false, ..Settings::default() };
+        assert!(!s.debug_mode && s.le_audio() && s.dual_mode() && !s.hearing_aids());
+        // Developer mode: hearing aids too, no switch of their own
         s.debug_mode = true;
-        assert!(s.le_audio());
-        s.le_audio_experimental = false;
-        assert!(!s.le_audio());
+        assert!(s.hearing_aids());
+        // Windows sharing needs a classic-only stack: LE Audio and hearing aids give way
+        s.dev_features = ipc::DevFeatures::ALL_ON;
+        s.shared_radio_enabled = true;
+        s.shared_radio_adapter = "8087:0033".into();
+        s.shared_radio_peers = vec![SharedPeer { address: "AC:8E:BD:28:83:A3".into(), name: String::new() }];
+        assert!(!s.le_audio() && !s.dual_mode() && !s.hearing_aids());
+    }
+
+    #[test]
+    fn a_feature_turned_off_in_developer_mode_is_not_in_force() {
+        // A file without the switches: every feature off
+        let mut s: Settings = serde_json::from_str(
+            r#"{"debug_mode":true,"le_mode":"both","afh":"blend-mild","shared_radio_enabled":true,
+                "shared_radio_adapter":"8087:0033","shared_radio_peers":[{"address":"AC:8E:BD:28:83:A3","name":""}]}"#,
+        )
+        .unwrap();
+        assert_eq!(s.dev_features, ipc::DevFeatures::default());
+        assert!(!s.afh_blend() && !s.crossfeed() && !s.developer_codecs() && s.shared_radio().is_none());
+        s.dev_features = ipc::DevFeatures::ALL_ON;
+        assert!(s.afh_blend() && s.crossfeed() && s.developer_codecs());
+        assert!(s.shared_radio().is_some());
+        s.dev_features = ipc::DevFeatures {
+            peripherals: false,
+            afh_blend: false,
+            crossfeed: false,
+            developer_codecs: false,
+            ..Default::default()
+        };
+        assert!(!s.afh_blend() && !s.crossfeed() && !s.developer_codecs());
+        assert_eq!(s.shared_radio(), None);
+        // The features' own settings are kept
+        assert_eq!((s.le_mode_chosen(), s.afh.as_str()), (LE_MODE_BOTH, "blend-mild"));
+        // Developer mode off: none of them, whatever the switches say
+        s.dev_features = ipc::DevFeatures::ALL_ON;
+        s.debug_mode = false;
+        assert!(!s.afh_blend() && !s.crossfeed() && !s.developer_codecs());
+        // LE Audio is not one of them any more
+        assert!(s.le_audio() && s.dual_mode());
     }
 
     #[test]
@@ -636,6 +909,16 @@ mod tests {
         s.dev_log.always_verbose = "trace".into();
         s.dev_log.day_cap_mb = 1 << 20;
         assert_eq!((s.log().always_verbose.as_str(), s.log().day_cap_mb), ("trace", 10240));
+    }
+
+    #[test]
+    fn the_adapter_filter_turned_off_counts_only_in_developer_mode() {
+        let mut s = Settings { adapter_filter: false, ..Settings::default() };
+        assert!(s.adapter_filter_on());
+        s.debug_mode = true;
+        assert!(!s.adapter_filter_on());
+        s.adapter_filter = true;
+        assert!(s.adapter_filter_on());
     }
 
     #[test]

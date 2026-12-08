@@ -16,3 +16,6 @@
 [submodule "extern/opus"]
 	path = extern/opus
 	url = https://github.com/xiph/opus.git
+[submodule "extern/ssc-enc"]
+	path = extern/ssc-enc
+	url = https://github.com/WillyBilly06/samsung-ssc-encoder.git

@@ -13,6 +13,7 @@
 
 use ldac_sys::{LdacAbr, LdacBt, SampleFormat, ffi};
 
+use crate::abr::StallMemory;
 use crate::{CodecKind, Encoded, Encoder, EncoderConfig, EncoderError, Pcm, PcmFormat, Quality};
 
 /// RTP header in front of the media payload (EncoderConfig::mtu excludes
@@ -29,12 +30,50 @@ pub const ABR_INTERVAL_MS: u32 = 100;
 /// Android's shallower queue.
 const ABR_THRESHOLDS: (u32, u32, u32) = (12, 8, 4);
 
+/// Send queue depth (packets) up to which libldac's ABR is told the queue
+/// is empty, as `sbc::ABR_UP_DEPTH`. libldac raises the quality only after
+/// 0.5 s windows in which every depth was 0, as Android's queue reads on a
+/// good link. The encode thread looks at BlueCaster's queue right after
+/// its round, when the packets just encoded may still wait for the
+/// controller: one such packet in a window kept the quality from ever
+/// going back up (#575).
+const ABR_DRAINED_DEPTH: u32 = 2;
+
+/// Developer mode's faster climb (`abr_extended`, #600): ABR steps
+/// ([`ABR_INTERVAL_MS`]) of a drained queue before one quality step up, 1 s.
+/// libldac waits 2 s (SQ to HQ) to 6 s (from MQ) per step; a step the queue
+/// backed up at waits like SBC's ([`StallMemory`]).
+const FAST_UP_TICKS: u32 = 10;
+
 const CODEC: CodecKind = CodecKind::Ldac;
+
+/// Rank of a quality mode on libldac's ladder, growing with the bit rate:
+/// MQ 0, Q1 (396 kbps) 1, Q0 (492 kbps) 2, SQ 3, HQ 4
+fn ladder_rank(eqmid: i32) -> u8 {
+    match eqmid {
+        ffi::LDACBT_EQMID_HQ => 4,
+        ffi::LDACBT_EQMID_SQ => 3,
+        ffi::LDACBT_EQMID_Q0 => 2,
+        ffi::LDACBT_EQMID_Q1 => 1,
+        _ => 0,
+    }
+}
+const LADDER_TOP: u8 = 4;
+
+/// State of the faster climb
+#[derive(Debug, Default)]
+struct FastClimb {
+    /// ABR steps in a row with a drained queue
+    calm: u32,
+    stalls: StallMemory,
+}
 
 pub struct LdacEncoder {
     bt: LdacBt,
     /// Some when EncoderConfig::abr is set and the ABR module started
     abr: Option<LdacAbr>,
+    /// Some with developer mode's extended ABR on (`abr_extended`)
+    fast: Option<FastClimb>,
     /// The quality mode asked for, where ABR starts again after a reset
     eqmid: i32,
     format: PcmFormat,
@@ -121,6 +160,11 @@ impl LdacEncoder {
             None
         };
 
+        let fast = (abr.is_some() && crate::dev::overrides().abr_extended).then(|| {
+            tracing::info!("LDAC: extended ABR (developer mode), one quality step up per second");
+            FastClimb::default()
+        });
+
         let bitrate_kbps = u32::try_from(bt.bitrate()).unwrap_or(0);
         tracing::info!(
             "LDAC: initialized (rate={}, ch={}, {}-bit, quality={:?}, transport mtu={}, bitrate={} kbps, abr={})",
@@ -135,6 +179,7 @@ impl LdacEncoder {
         Ok(LdacEncoder {
             bt,
             abr,
+            fast,
             eqmid,
             format,
             channels: config.channels as usize,
@@ -151,6 +196,34 @@ impl LdacEncoder {
     /// Quality mode libldac encodes at now (ABR moves it)
     pub fn eqmid(&self) -> i32 {
         self.bt.eqmid()
+    }
+
+    /// Developer mode's faster climb, after libldac's ABR step: one
+    /// quality step up per [`FAST_UP_TICKS`] of a drained queue (longer
+    /// back to a step the queue backed up at). libldac still steps down,
+    /// and may step up itself. `before` is the quality mode before
+    /// libldac's step.
+    fn fast_climb(&mut self, before: i32, drained: bool) {
+        let Some(fast) = self.fast.as_mut() else { return };
+        let (from, here) = (ladder_rank(before), ladder_rank(self.bt.eqmid()));
+        if here < from {
+            fast.stalls.stepped_down("LDAC", from);
+            fast.calm = 0;
+        } else if here > from || !drained {
+            fast.calm = 0;
+        } else {
+            fast.calm += 1;
+        }
+        fast.stalls.tick("LDAC", here, fast.calm, FAST_UP_TICKS);
+        if here >= LADDER_TOP || fast.calm < fast.stalls.wait(here, here + 1, FAST_UP_TICKS) {
+            return;
+        }
+        fast.calm = 0;
+        let eqmid = self.bt.eqmid();
+        match self.bt.alter_eqmid_priority(ffi::LDACBT_EQMID_INC_QUALITY) {
+            Ok(()) => tracing::debug!("LDAC: extended ABR quality mode {eqmid} -> {}", self.bt.eqmid()),
+            Err(e) => tracing::warn!("LDAC: extended ABR step up from {eqmid} failed: {e}"),
+        }
     }
 
     fn encode_error(e: ldac_sys::Error) -> EncoderError {
@@ -207,7 +280,9 @@ impl Encoder for LdacEncoder {
 
     /// The bit rate of the frames being encoded: 990 / 660 / 330 kbps at 48 /
     /// 96 kHz stereo (909 / 606 / 303 at 44.1 / 88.2 kHz, half for mono),
-    /// or 492 / 396 kbps on the way down under ABR
+    /// or 492 / 396 kbps on the way down under ABR (libldac's own steps,
+    /// reached through ldacBT_alter_eqmid_priority: ldacBT_set_eqmid takes
+    /// only HQ, SQ and MQ)
     fn bitrate_kbps(&self) -> u32 {
         self.bitrate_kbps
     }
@@ -215,19 +290,23 @@ impl Encoder for LdacEncoder {
     /// One ldac_ABR_Proc step. Call every [`ABR_INTERVAL_MS`] (100 ms) with
     /// the send queue depth in packets at that moment; libldac's observation
     /// windows assume that cadence. A deep queue moves the quality down
-    /// (HQ, SQ, 492 kbps, 396 kbps, MQ), an empty one back up step by step
-    /// after a few seconds. The new quality applies from the next packet.
+    /// (HQ, SQ, 492 kbps, 396 kbps, MQ), a drained one (at most
+    /// [`ABR_DRAINED_DEPTH`] packets) back up step by step after a few
+    /// seconds. The new quality applies from the next packet.
     /// Does nothing when ABR is off.
     fn abr_adjust(&mut self, queue_depth: u32) {
         let Some(abr) = self.abr.as_mut() else { return };
         let before = self.bt.eqmid();
-        match abr.process(&mut self.bt, queue_depth, true) {
+        let drained = queue_depth <= ABR_DRAINED_DEPTH;
+        let observed = if drained { 0 } else { queue_depth };
+        match abr.process(&mut self.bt, observed, true) {
             Ok(eqmid) if eqmid != before => {
                 tracing::debug!("LDAC: ABR quality mode {before} -> {eqmid} (queue {queue_depth})");
             }
             Ok(_) => {}
             Err(e) => tracing::warn!("LDAC: ABR step failed: {e}"),
         }
+        self.fast_climb(before, drained);
     }
 
     fn abr_active(&self) -> bool {
@@ -266,6 +345,9 @@ impl Encoder for LdacEncoder {
         match new_abr() {
             Ok(abr) => self.abr = Some(abr),
             Err(e) => tracing::warn!("LDAC: ABR restart failed, keeping its state: {e}"),
+        }
+        if let Some(fast) = self.fast.as_mut() {
+            *fast = FastClimb::default();
         }
         if self.bt.eqmid() != self.eqmid {
             match self.bt.set_eqmid(self.eqmid) {

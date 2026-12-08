@@ -1289,6 +1289,14 @@ fn codec_details(out: &mut String, c: &crate::CodecDetails) {
             );
         }
     }
+    if let Some(a) = &c.aptx_adaptive {
+        let _ = writeln!(
+            out,
+            "  aptX Adaptive: {}, {}",
+            if a.r2 { "R2" } else { "R1" },
+            if a.source_timed { "source-timed (piconet clock)" } else { "host-timed" }
+        );
+    }
     if let Some(d) = &c.device {
         let _ = writeln!(
             out,
@@ -1393,15 +1401,16 @@ pub struct LeAudioDiag {
 
 /// The [LE Audio (experimental)] section: only with the setting on or an LE stack running
 fn le_audio_section(out: &mut String, s: &Settings, le: Option<&LeAudioDiag>) {
-    if !s.le_audio() && le.is_none() {
+    if !s.le_audio() && !s.hearing_aids() && le.is_none() {
         return;
     }
     out.push_str("\n[LE Audio (experimental)]\n");
     let _ = writeln!(
         out,
-        "  Setting: {}, low latency {}; BTstack LE {}",
+        "  Setting: {}, low latency {}, hearing aids {}; BTstack LE {}",
         on_off(s.le_audio()),
         on_off(s.le_audio_low_latency),
+        on_off(s.hearing_aids()),
         if le.is_some() { "active" } else { "not running" }
     );
     let Some(le) = le else { return };
@@ -1635,10 +1644,11 @@ pub fn diag_text(d: &DiagInput<'_>) -> String {
         use std::sync::atomic::Ordering::Relaxed;
         let _ = writeln!(
             out,
-            "  Media packets sent {} ({} bytes), queue drops {}, send errors {}",
+            "  Media packets sent {} ({} bytes), queue drops {}, controller flushes {}, send errors {}",
             ls.packets_sent.load(Relaxed),
             ls.bytes_sent.load(Relaxed),
             ls.queue_drops.load(Relaxed),
+            ls.controller_flushes.load(Relaxed),
             ls.send_errors.load(Relaxed)
         );
         let _ = writeln!(
@@ -2387,6 +2397,7 @@ mod tests {
                 }),
                 aac: None,
                 device: None,
+                aptx_adaptive: None,
             })),
         };
         let stats = LinkStats::default();
@@ -2490,7 +2501,9 @@ mod tests {
         assert!(text.contains(
             "  Device SBC: 44.1/48 kHz; mono/joint_stereo; blocks 4/8/12/16; subbands 4/8; snr/loudness; bitpool 2-53\n"
         ));
-        assert!(text.contains("  Media packets sent 1500 (0 bytes), queue drops 0, send errors 0\n"));
+        assert!(
+            text.contains("  Media packets sent 1500 (0 bytes), queue drops 0, controller flushes 0, send errors 0\n")
+        );
         assert!(text.contains("  Capture frames 0, dropped 0, Windows audio gaps 2 (960 frames lost)\n"), "{text}");
         assert!(text.contains("  Device delay report 187.5 ms\n"), "{text}");
         // Masked: the path from the app's folder on
@@ -2512,24 +2525,26 @@ mod tests {
         assert!(text.contains("DA:71:13"));
         assert!(text.contains("  (none selected - receiver measurement or not connected)\n"));
         assert!(text.contains("[Stream]\n  not streaming\n"));
-        // LE Audio (experimental): off and no LE stack, no section
+        // LE Audio off (Windows sharing set up) and no LE stack, no section
         let mut off_settings = settings.clone();
-        off_settings.le_audio_experimental = false;
+        off_settings.debug_mode = true;
+        off_settings.dev_features = ipc::DevFeatures::ALL_ON;
+        off_settings.shared_radio_enabled = true;
+        off_settings.shared_radio_adapter = "8087:0033".into();
+        off_settings.shared_radio_peers =
+            vec![crate::settings::SharedPeer { address: "AC:8E:BD:28:83:A3".into(), name: String::new() }];
         input.settings = &off_settings;
         let text = diag_text(&input);
         assert!(!text.contains("[LE Audio"));
 
-        // The setting counts in developer mode only
+        // On without developer mode too
         let mut le_settings = settings.clone();
-        le_settings.le_audio_experimental = true;
         le_settings.debug_mode = false;
-        let outside = le_settings.clone();
-        input.settings = &outside;
-        assert!(!diag_text(&input).contains("[LE Audio"));
-        le_settings.debug_mode = true;
         input.settings = &le_settings;
         let text = diag_text(&input);
-        assert!(text.contains("[LE Audio (experimental)]\n  Setting: on, low latency off; BTstack LE not running\n\n"));
+        assert!(text.contains(
+            "[LE Audio (experimental)]\n  Setting: on, low latency off, hearing aids off; BTstack LE not running\n\n"
+        ));
         let le = LeAudioDiag {
             stream: Some("LC3 48 kHz 10 ms 100 octets (80 kbps/ch), 2 ch over 2 CIS, 48_4_2".into()),
             stats: Some(bt_host::LeStreamStats {
@@ -2553,6 +2568,7 @@ mod tests {
                 last_error: 0,
                 sink_locations: 3,
                 sink_ases: 2,
+                has_ascs: true,
                 pacs: String::new(),
                 source_locations: 1,
                 source_ases: 1,
@@ -2563,7 +2579,7 @@ mod tests {
         input.le_audio = Some(&le);
         input.mask = true;
         let text = diag_text(&input);
-        assert!(text.contains("  Setting: on, low latency off; BTstack LE active\n"), "{text}");
+        assert!(text.contains("  Setting: on, low latency off, hearing aids off; BTstack LE active\n"), "{text}");
         assert!(text.contains("  Stream: LC3 48 kHz 10 ms 100 octets (80 kbps/ch), 2 ch over 2 CIS, 48_4_2\n"));
         assert!(text.contains(
             "  ISO: 1000 SDU sets sent (2000 SDUs), 12 silence, 1 underruns, 3 dropped, 0 send errors, prefill 6\n"

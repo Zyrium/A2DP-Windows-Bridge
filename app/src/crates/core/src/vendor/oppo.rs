@@ -23,11 +23,11 @@ use bt_host::BtHost;
 
 use super::channel::{Channel, Place, Received};
 
-const PLACES: [Place; 3] = [
-    Place::Service("0000079A-D102-11E1-9B23-00025B00A5A5"),
-    Place::Service("00001107-D102-11E1-9B23-00025B00A5A5"),
-    Place::Channel(15),
-];
+/// The service of the HeyMelody protocol
+pub const OWN_SERVICE: &str = "0000079a-d102-11e1-9b23-00025b00a5a5";
+
+const PLACES: [Place; 3] =
+    [Place::Service(OWN_SERVICE), Place::Service("00001107-D102-11E1-9B23-00025B00A5A5"), Place::Channel(15)];
 
 const START: u8 = 0xAA;
 const ANSWER: u16 = 0x8000;
@@ -67,12 +67,6 @@ pub enum Taken {
     Kept,
     /// They ended the link for it: a new connection is due
     LinkClosed,
-}
-
-/// Earbuds of this protocol, by their name
-pub fn is_oppo(device_name: &str) -> bool {
-    let name = device_name.to_lowercase();
-    name.contains("oppo") || name.starts_with("enco ")
 }
 
 fn packet(command: u16, sequence: u8, payload: &[u8]) -> Vec<u8> {
@@ -305,12 +299,29 @@ pub fn ask_for_hi_res(host: &BtHost, addr: [u8; 6]) -> Option<(u8, Taken)> {
         tracing::info!("OPPO: spatial audio is on, Hi-Res stays as it is");
         return None;
     }
-    let taken = if capability(&state.capabilities, CAN_WRITE_CODEC) {
-        link.write(CODEC_WRITE, &LHDC_HI_RES)
+    // The codec write first, as for the earbuds of issue #237. The feature
+    // write follows in any case: OnePlus Buds 4 list the codec write too, yet
+    // take Hi-Res only from the feature write, as their own app sends it (#663).
+    let codec = if capability(&state.capabilities, CAN_WRITE_CODEC) {
+        let taken = link.write(CODEC_WRITE, &LHDC_HI_RES);
+        if taken == Some(Taken::LinkClosed) {
+            return Some((before, Taken::LinkClosed));
+        }
+        std::thread::sleep(REQUEST_GAP);
+        taken
     } else {
-        link.write(FEATURE_WRITE, &[HI_RES, 1])
+        None
     };
-    taken.map(|t| (before, t))
+    let feature = link.write(FEATURE_WRITE, &[HI_RES, 1]);
+    either(codec, feature).map(|t| (before, t))
+}
+
+/// How the earbuds took two writes: taken when either was, a closed link wins
+fn either(a: Option<Taken>, b: Option<Taken>) -> Option<Taken> {
+    match (a, b) {
+        (Some(Taken::LinkClosed), _) | (_, Some(Taken::LinkClosed)) => Some(Taken::LinkClosed),
+        (a, b) => a.or(b),
+    }
 }
 
 /// Sets the connected earbuds' Hi-Res back off; None when they did not take it
@@ -372,6 +383,14 @@ mod tests {
     }
 
     #[test]
+    fn either_write_counts() {
+        assert_eq!(either(None, None), None);
+        assert_eq!(either(Some(Taken::Kept), None), Some(Taken::Kept));
+        assert_eq!(either(None, Some(Taken::Kept)), Some(Taken::Kept));
+        assert_eq!(either(Some(Taken::Kept), Some(Taken::LinkClosed)), Some(Taken::LinkClosed));
+    }
+
+    #[test]
     fn capabilities_and_features() {
         // Bits 7 and 17, of bytes 0 and 2 after the status
         let caps = [0, 0x80, 0, 0x02];
@@ -383,15 +402,5 @@ mod tests {
         assert_eq!(feature(&features, SPATIAL_AUDIO), Some(0));
         assert_eq!(feature(&features, DUAL_CONNECTION), None);
         assert_eq!(feature(&[1, 2, HI_RES, 1], HI_RES), None);
-    }
-
-    #[test]
-    fn oppo_names() {
-        for n in ["OPPO Enco Free4", "oppo enco x3", "Enco Free4", "ENCO Air3"] {
-            assert!(is_oppo(n), "{n}");
-        }
-        for n in ["Encore Plus", "WH-1000XM4", ""] {
-            assert!(!is_oppo(n), "{n}");
-        }
     }
 }

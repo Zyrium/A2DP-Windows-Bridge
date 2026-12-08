@@ -149,12 +149,12 @@ fn main() -> Result<(), CaptureError> {
         println!("  {:>6}  {}  (find_process -> {:?})", a.process_id, a.name, audio_capture::find_process(&a.exe));
     }
 
-    let fill = CaptureOptions { preferred_rate: None, fill_silence: true };
+    let fill = CaptureOptions { preferred_rate: None, fill_silence: true, raw: false };
     run("system loopback", &Source::SystemLoopback, &fill);
     run(
         "system loopback at 44.1 kHz, no fill",
         &Source::SystemLoopback,
-        &CaptureOptions { preferred_rate: Some(44_100), fill_silence: false },
+        &CaptureOptions { preferred_rate: Some(44_100), fill_silence: false, raw: false },
     );
     if let Some(id) = audio_capture::default_render_device() {
         run("render device", &Source::RenderDevice { id }, &fill);

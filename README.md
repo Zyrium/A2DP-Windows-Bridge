@@ -1,23 +1,4 @@
-# BlueCaster (QCY + pt-BR Fork — formerly A2DP-Windows-Bridge)
-
-Fork of **[SeiyaFunaokaJP/BlueCaster](https://github.com/SeiyaFunaokaJP/BlueCaster)** (currently synced with **v3.0.4**), adding native **QCY MeloBuds N70** control and full **Brazilian Portuguese (`pt-BR`)** localization.
-
-## Fork Additions
-
-- **QCY MeloBuds N70 control (`Fones` / `Earbuds` screen)** via the [`qcy-protocol`](app/src/crates/qcy-protocol) crate and plain BLE GATT links (no pairing required, works alongside Classic A2DP/LDAC without needing LE Audio or Developer mode):
-  - Automatic state refresh when the earbuds connect
-  - Live battery levels (left, right, case, charging state) and firmware version
-  - Noise control: Off, Noise Cancelling (ANC with Adaptive, Indoor, Commuting, Noisy, and Anti-wind scenes), and Transparency
-  - Modes: Game mode, Sleep mode, and Wind reduction
-  - Equalizer & gestures: 10-band parametric EQ (8 presets + custom) and touch gesture mapping (double tap / long press)
-  - Earbud settings: Wear detection, LDAC toggle, Multipoint toggle, Auto power-off (Never / 5 / 15 / 30 / 60 min), and Prompt volume (read-only)
-- **Home screen bitrate / quality selector**:
-  - Quick bitrate picker right on the **Home** (`Início`) device card for codecs with multiple quality levels
-  - Quality/bitrate levels exposed for **SBC XQ** (`~552` / `~512` / `~385` kbps), **SBC** (`~345` / `~229` / `~133` kbps), and **AAC** (`256` / `192` / `128` kbps), in addition to **LDAC** and **LHDC V5**
-- **Brazilian Portuguese (`pt-BR`)**: complete UI translation ([`app/lang/pt-BR.json`](app/lang/pt-BR.json)) updated for **v3.0.4**.
-- **Automated Windows x64 releases**: GitHub Actions workflow ([`.github/workflows/release.yml`](.github/workflows/release.yml)) building `-win64-setup.exe`, `-win64-portable.zip`, and `-win64-symbols.zip`.
-
----
+# BlueCaster
 
 **Hi-Fi Bluetooth audio for Windows.** BlueCaster turns your Bluetooth adapter into a Hi-Fi audio transmitter. It streams Hi-Fi codecs like **LDAC@96 kHz**, **LHDC V5@192 kHz** and **aptX Adaptive** to your headphones and earbuds. Windows doesn't support any of these codecs on its own.
 
@@ -27,7 +8,7 @@ Fork of **[SeiyaFunaokaJP/BlueCaster](https://github.com/SeiyaFunaokaJP/BlueCast
 
 ![BlueCaster's Codecs screen, streaming LDAC 990 kbps / 96 kHz to Sony WH-1000XM4, with its card above Windows Quick Settings](docs/images/app_sample.png)
 
-**[Download (Fork Releases)](https://github.com/Zyrium/A2DP-Windows-Bridge/releases)** (installer `-win64-setup.exe` or `-win64-portable.zip`) | **[Changelog](CHANGELOG.md)** | **[Upstream](https://github.com/SeiyaFunaokaJP/BlueCaster)** | **[Documentation](https://seiyafunaokajp.github.io/BlueCaster/)**
+**[Download](https://github.com/SeiyaFunaokaJP/BlueCaster/releases)** (installer `-setup.exe` or `-portable.zip`) | **[Documentation](https://seiyafunaokajp.github.io/BlueCaster/)**
 
 ## Codecs
 
@@ -44,10 +25,11 @@ Fork of **[SeiyaFunaokaJP/BlueCaster](https://github.com/SeiyaFunaokaJP/BlueCast
 | SBC XQ | up to 552 kbps | 44.1/48 kHz | 16 bit |
 | SBC | up to ~345 kbps | 44.1/48 kHz | 16 bit |
 | FastStream | 198/216 kbps | 44.1/48 kHz | 16 bit |
+| SSC (Samsung) | 192 kbps (96 kHz: 584) | 44.1/48/96 kHz | 16/24 bit |
 
 ## Requirements
 
-- **Windows 10 (22H2) or 11**, x64 or ARM64 (ARM64 and Windows 10 not yet tested on real hardware)
+- **Windows 10 or 11**, x64 or ARM64 (ARM64 and Windows 10 not yet tested on real hardware)
 - **A USB Bluetooth adapter for BlueCaster**. A separate dongle is recommended. A built-in adapter also works if it is a USB device (as on many laptops), but Windows loses its own Bluetooth while BlueCaster uses it. See [Recommended Adapters](https://seiyafunaokajp.github.io/BlueCaster/setup#adapters) and the [verified hardware](https://seiyafunaokajp.github.io/BlueCaster/hardware).
 
 ### Why does BlueCaster take over a whole adapter?
@@ -68,7 +50,7 @@ See the [Setup guide](https://seiyafunaokajp.github.io/BlueCaster/setup) and the
 ## Features
 
 - **Codec choice**: uses the best codec your headphones support, or the one you choose; ABR for LHDC V5, LDAC and aptX Adaptive
-- **LE Audio (experimental, developer mode only)**: LC3 to LE Audio headphones and earbuds with a Bluetooth 5.2 adapter. LE Audio does not work reliably on real adapters yet, including the MediaTek MT7925 ([details](https://seiyafunaokajp.github.io/BlueCaster/usage#le-audio))
+- **LE Audio (experimental)**: LC3 to LE Audio headphones and earbuds with a Bluetooth 5.2 adapter. LE Audio does not work reliably on real adapters yet, including the MediaTek MT7925 ([details](https://seiyafunaokajp.github.io/BlueCaster/usage#le-audio))
 - **Auracast broadcast (experimental, developer mode only)**: LC3 to any number of Auracast receivers, as stereo, mono, left / right as two broadcasts, or a **matrix** of four speakers (front and rear, each stereo or one broadcast per speaker) from a multichannel source, with a live mixer (gains, presets, delay, polarity) and front and rear rates of their own. One broadcast per speaker needs an adapter that runs more than two BIGs: the ASUS BT600 runs two; an **nRF5340 DK** with the firmware in [tools/nrf5340-hci](tools/nrf5340-hci/README.md) runs four ([details](docs/le-audio-dev.md))
 - **Capture**: all system audio, a virtual audio device (e.g. VB-CABLE), or one application
 - **Runs in the tray**: keeps streaming when the window is closed, and reconnects after a dropped link or sleep
@@ -77,17 +59,23 @@ See the [Setup guide](https://seiyafunaokajp.github.io/BlueCaster/setup) and the
 - **Diagnostics**: link quality, AFH (avoids your Wi-Fi channels), connection flow, log, HCI capture
 - **Command line**: `bluecaster-core.exe --cli` ([CLI Mode](https://seiyafunaokajp.github.io/BlueCaster/usage#cli-mode))
 - **Updates**: checks daily and installs updates automatically
-- **11 languages**: English, Portuguese (Brazil), Japanese, Chinese (Simplified / Traditional), Korean, German, French, Spanish, Ukrainian, Russian
-- **Headset microphone**: use your headphones' microphone in Windows apps through a virtual audio cable such as VB-CABLE, with gain, noise suppression and a noise gate. In **Auto** mode, the microphone turns on only while an app is recording. While the microphone is on, classic Bluetooth headphones drop to call quality, but LE Audio headphones keep full quality ([details](https://seiyafunaokajp.github.io/BlueCaster/usage#codecs))
+- **12 languages**: English, Japanese, Chinese (Simplified / Traditional), Korean, German, French, Spanish, Ukrainian, Russian, Turkish, Brazilian Portuguese
+- **Headset microphone**: use your headphones' microphone in Windows apps through a virtual audio cable such as VB-CABLE, with gain, noise suppression and a noise gate. In **Auto** mode, the microphone turns on only while an app is recording. While the microphone is on, classic Bluetooth headphones drop to call quality, and LE Audio headphones play at the microphone's sample rate, usually 32 kHz ([details](https://seiyafunaokajp.github.io/BlueCaster/usage#codecs))
 - **Works with** third-party apps such as earbud control apps: [Works With](https://seiyafunaokajp.github.io/BlueCaster/works-with) (not supported by this project)
+
+## Fork Additions (Zyrium/A2DP-Windows-Bridge)
+
+- **QCY MeloBuds N70 (`Fones`)**: native GPUI screen for BLE GATT control alongside Classic A2DP (without enabling LE Audio or Developer mode), with auto-refresh on connect, battery levels, ANC/Transparency modes & scenes, Game/Sleep/Wind modes, 10-band EQ with 8 presets, touch gesture mapping, wear detection, LDAC & multipoint toggles, auto power-off, and read-only prompt volume.
+- **Home screen bitrate picker**: switch bitrate/quality directly from the **Home** device card when the active codec supports multiple levels (including `sq`/`mq` levels for **SBC XQ**, **SBC**, and **AAC**).
+- **Brazilian Portuguese (`pt-BR`)**: complete translation including all `Fones` controls. See [CHANGELOG.md](CHANGELOG.md).
 
 ## Building
 
-Requirements: **Rust** 1.90+, **Visual Studio 2022+** with the C++ desktop workload, **Node.js 22** with **pnpm** (`corepack enable`), **Git**, **PowerShell 7**.
+Requirements: **Rust** 1.90+, **Visual Studio 2022+** with the C++ desktop workload, **Git**, **PowerShell 7**.
 
 ```powershell
-git clone --recursive https://github.com/Zyrium/A2DP-Windows-Bridge.git
-cd A2DP-Windows-Bridge
+git clone --recursive https://github.com/SeiyaFunaokaJP/BlueCaster.git
+cd BlueCaster
 pwsh ./build.ps1                      # bluecaster.exe, bluecaster-core.exe, bluecaster-driver.exe in target/release/
 pwsh ./build.ps1 -Release -Arch x64   # installer and portable zip (-Arch arm64 for ARM64)
 ```
@@ -102,4 +90,4 @@ The BlueCaster source code is dual-licensed under the **Apache License 2.0** ([L
 
 > **Important:** The distributed programs include [BTstack](https://github.com/bluekitchen/btstack), whose license allows use and redistribution only for **personal, non-commercial purposes** ("solely for personal benefit and not for any commercial purpose or for monetary gain"). Commercial licenses are available from BlueKitchen GmbH.
 
-Third-party libraries (BTstack, libldac, libopenaptx, fdk-aac, the LHDC V5 encoder, libopus, Tauri, SolidJS and others) come under their own licenses; see [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
+Third-party libraries (BTstack, libldac, libopenaptx, fdk-aac, the LHDC V5 encoder, libopus, the SSC encoder, GPUI and others) come under their own licenses; see [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).

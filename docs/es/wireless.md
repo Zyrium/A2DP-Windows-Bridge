@@ -8,7 +8,7 @@ nav_order: 2.4
 # Cortes y problemas de conexión
 {: .no_toc }
 
-¿El sonido se corta, se entrecorta o se detiene, la conexión falla o la tasa de bits es menor de lo esperado? Esta página resume qué resultaron ser los informes anteriores sobre estos problemas, para que pueda comprobar las causas habituales antes de informar. También indica qué enviar si no encaja ninguna.
+¿El sonido se corta o se detiene, la conexión falla o la tasa de bits es menor de lo esperado? Revise las causas habituales que se indican a continuación antes de [informar](#reporting).
 
 ## Contenido
 {: .no_toc .text-delta }
@@ -18,110 +18,112 @@ nav_order: 2.4
 
 ## Compruebe esto primero {#checklist}
 
-Bluetooth comparte la banda de 2.4 GHz con la Wi-Fi, los ratones y teclados inalámbricos, los receptores de auriculares inalámbricos y cualquier otra radio Bluetooth de la habitación. Un adaptador USB tiene una antena pequeña, y unos auriculares de botón, una aún más pequeña, con su cabeza entre ellos y el PC. La mayoría de los informes de «mala conexión» recibidos hasta ahora se debían a una de las causas siguientes, y comprobar cada una lleva un minuto. El formulario de informe de errores tiene una casilla para cada una; marque las que haya probado.
+La mayoría de los informes de «mala conexión» recibidos hasta ahora se debían a una de estas causas. Bluetooth comparte la banda de 2.4 GHz con la Wi-Fi y otros dispositivos inalámbricos, y los auriculares de botón tienen antenas muy pequeñas.
 
 {: .note }
-Pruébelas de una en una y escuche unos minutos entre una y otra: si los cortes desaparecen, habrá encontrado la causa.
+Pruebe las comprobaciones de una en una y escuche unos minutos entre una y otra. Si los cortes desaparecen, habrá encontrado la causa. El formulario de informe de errores tiene una casilla para cada comprobación.
 
-### 1. Apague los demás adaptadores Bluetooth de este PC
+### 1. Apague los demás adaptadores Bluetooth de este PC {#1-turn-off-the-other-bluetooth-adapters-in-this-pc}
 
-El Bluetooth propio de Windows (el adaptador integrado) sigue transmitiendo mientras BlueCaster transmite por el adaptador USB que tiene al lado, y los dos comparten la misma banda y a menudo la misma zona de antena. Además, la app de los auriculares en el PC se conecta a través de él, lo que da a los auriculares un segundo enlace (consulte el punto siguiente). Deshabilite el adaptador integrado en el Administrador de dispositivos mientras usa BlueCaster, o al menos durante la prueba. BlueCaster muestra un aviso en Inicio cuando detecta otro adaptador activo.
+El Bluetooth integrado del PC sigue transmitiendo junto al adaptador de BlueCaster. La app de los auriculares en el PC también puede conectarse a través del adaptador integrado, lo que da a los auriculares un segundo enlace.
 
-Un probador veterano señaló un segundo adaptador activo como una de las dos causas de las conexiones inestables y los cambios de códec.
+**Qué hacer**: deshabilite el adaptador integrado en el Administrador de dispositivos, al menos durante la prueba. Inicio muestra un aviso cuando BlueCaster detecta otro adaptador activo.
 
-### 2. Deje a los auriculares una sola conexión
+### 2. Deje a los auriculares una sola conexión {#2-give-the-headphones-one-connection-only}
 
-La conexión doble (multipunto) permite a los auriculares estar conectados a la vez a un teléfono y al PC. Cada conexión consume tiempo de radio. Además, mientras el multipunto está activado, algunos auriculares ofrecen menos códecs, rechazan el enlace manos libres (y no se ve el nivel de batería) o reservan un extremo de códec para el otro dispositivo. La app complementaria de los auriculares también cuenta: mantiene abierto su propio enlace, en el teléfono o en el Bluetooth de este PC, aunque solo la use para la batería o el ecualizador.
+Cada conexión consume tiempo de radio. Mientras el multipunto (conexión doble) está activado, algunos auriculares también ofrecen menos códecs o una tasa de bits menor. Los auriculares Sony desactivan LDAC. La app complementaria de los auriculares también cuenta, aunque solo la use para la batería o el ecualizador.
 
-Para la prueba: desactive la conexión doble en la app de los auriculares, apague el Bluetooth del teléfono, cierre la app complementaria en el teléfono y en el PC, y vuelva a conectar desde BlueCaster.
+**Qué hacer**, para la prueba:
 
-La conexión doble es la otra causa que señaló ese probador; los cambios de códec fueron mucho más fluidos al desconectar la app complementaria. Unos auriculares rechazaron una primera conexión mientras seguían conectados a un teléfono con LE Audio activado, y varios auriculares de botón ofrecieron a BlueCaster menos códecs o una tasa de bits menor mientras intervenía un teléfono o su app. Los auriculares Sony desactivan LDAC mientras el multipunto está activado.
+1. Desactive la conexión doble en la app de los auriculares.
+2. Apague el Bluetooth del teléfono.
+3. Cierre la app complementaria en el teléfono y en el PC.
+4. Vuelva a conectar desde BlueCaster.
 
-### 3. Cambie de sitio el adaptador
+### 3. Cambie de sitio el adaptador {#3-move-the-adapter}
 
-- Use un **puerto USB 2.0**, o un cable alargador USB corto. Los puertos y cables USB 3 radian ruido en la banda de 2.4 GHz, justo donde está el adaptador.
-- Manténgalo **lejos de otros receptores inalámbricos**: receptores de ratón y teclado gaming, receptores de auriculares inalámbricos, antenas Wi-Fi. Un receptor en el puerto contiguo es una causa frecuente de exactamente este patrón.
-- Manténgalo **a la vista de los auriculares**. Un PC bajo la mesa, con usted y la mesa en medio, pierde mucha señal. Un cable alargador USB que suba el adaptador a la mesa ayuda más que cualquier otra cosa.
+- Use un **puerto USB 2.0** o un cable alargador USB corto. Los puertos USB 3 radian ruido en la banda de 2.4 GHz.
+- Mantenga el adaptador **lejos de otros receptores inalámbricos**, como los de ratones, teclados y auriculares inalámbricos.
+- Mantenga el adaptador **a la vista de los auriculares**. Lo que más ayuda es un cable alargador que suba el adaptador a la mesa.
 
-Un receptor de ratón gaming junto al adaptador, en un PC sin adaptador Wi-Fi que guiara el AFH, limitó el enlace a unos 750 kbps, y el adaptador marcó como malos hasta 46 de los 79 canales. Unos auriculares de botón a un metro del adaptador seguían teniendo una señal débil, suficiente para un corte total cada pocos minutos cerca del límite de la tasa de bits.
+### 4. Mantenga la Wi-Fi de 2.4 GHz lejos del enlace {#4-keep-24-ghz-wi-fi-away-from-the-link}
 
-### 4. Mantenga la Wi-Fi de 2.4 GHz lejos del enlace
+Conecte este PC a una Wi-Fi de 5 o 6 GHz. Si puede, haga lo mismo con el teléfono y los dispositivos cercanos.
 
-Conecte este PC y, si puede, el teléfono y los demás dispositivos cercanos a una Wi-Fi de 5 o 6 GHz. Si la de 2.4 GHz tiene que seguir activa, BlueCaster indica al adaptador que evite el canal que usa la Wi-Fi de este PC (AFH, Automático). BlueCaster no puede ver ese canal si el PC no tiene adaptador Wi-Fi, está conectado por cable o usa otra banda distinta de la red de 2.4 GHz del router. En ese caso, averigüe el canal del router (en su página de administración o con una app de análisis Wi-Fi en el teléfono), fíjelo en el router si va cambiando y escríbalo en **Adaptador > Evitar canales Wi-Fi > Manual**, por ejemplo `6` u `11`. Consulte [Calidad del enlace y AFH](usage#link-quality).
+Con AFH en Automático, BlueCaster indica al adaptador que evite el canal de la Wi-Fi de 2.4 GHz de este PC. Si el PC está conectado por cable, no tiene Wi-Fi o no está en la red de 2.4 GHz del router:
 
-LDAC 990 kbps perdió unos 1.700 paquetes en 5 minutos en una red de 2.4 GHz muy cargada, y solo 33 en 15 minutos después de fijar el router en un canal y poner AFH en Manual con ese canal.
+1. Averigüe el canal del router en su página de administración o con una app de análisis Wi-Fi.
+2. Si el canal cambia automáticamente, fije un canal en el router.
+3. Escriba el canal en **Adaptador > Radio > Evitar canales Wi-Fi > Manual**, por ejemplo `6` u `11`.
 
-### 5. Deje margen al enlace
+En un informe, esto redujo las pérdidas de LDAC 990 kbps de unos 1.700 paquetes en 5 minutos a 33 en 15 minutos. Consulte [Calidad del enlace y AFH](usage#link-quality).
 
-En el mejor de los casos, un enlace Bluetooth transporta poco más de 1 Mbps; LDAC 990 kbps, LHDC V5 a 900 y 1000 kbps y SBC XQ con un bitpool alto apenas dejan sitio para las retransmisiones. Los auriculares true wireless reenvían el audio de un auricular al otro, lo que también consume tiempo de radio, así que 900 kbps o más les cuesta incluso con un enlace limpio.
+### 5. Deje margen al enlace {#5-give-the-link-headroom}
 
-- Pruebe **ABR** (tasa de bits adaptativa; LDAC, LHDC V5, aptX Adaptive, bitpool adaptativo para SBC), o un nivel menos: LDAC 660, LHDC V5 500, SBC XQ bitpool de 29 a 36.
-- Compruebe si los cortes persisten con **SBC o AAC**. Si es así, la causa no es la tasa de bits.
-- Para comprobar los auriculares: emparéjelos con un teléfono, elija allí el mismo códec y la misma tasa de bits y escuche en el mismo sitio. Si también se cortan, el límite está en los auriculares.
+En el mejor de los casos, un enlace Bluetooth transporta poco más de 1 Mbps. LDAC 990 kbps, LHDC V5 a 900 o 1000 kbps y SBC XQ con un bitpool alto apenas dejan sitio para las retransmisiones. Los auriculares true wireless, además, reenvían el audio de un auricular al otro.
 
-En un enlace que transportaba 750 kbps, todo lo que pasaba de 500 kbps se cortaba, mientras que ABR no tuvo ningún corte. SBC XQ por encima del bitpool 36 se quedó en silencio en unos auriculares de botón económicos cuya capacidad SBC permitía 53. En esos mismos auriculares, LHDC V5 se cortaba de forma aleatoria, mientras que LDAC era estable. Un enlace limpio sí puede con ello: el adaptador integrado de un portátil transmitió LDAC 990 kbps durante 5 minutos sin perder ningún paquete.
+**Qué hacer**:
 
-### 6. Actualice BlueCaster
+- Pruebe **ABR**, o un nivel menos: LDAC 660, LHDC V5 500, SBC XQ con bitpool de 29 a 36.
+- Si los cortes persisten con **SBC o AAC**, la causa no es la tasa de bits.
+- Empareje los auriculares con un teléfono y pruebe el mismo códec y la misma tasa de bits en el mismo sitio. Si también se cortan, el límite está en los auriculares.
 
-Varios tirones que parecían problemas de radio eran errores de la aplicación. La 2.0.1 enviaba el audio más rápido que en tiempo real cuando un cable virtual lo entregaba tarde, y se oían segundos de sonido y de silencio alternos. Tras Desconectar > Conectar, la transmisión se entrecortaba hasta reiniciar la aplicación. Una pila Bluetooth obsoleta se negaba a conectar tras la suspensión, una sesión larga o muchos reinicios. Todo está corregido en la versión actual ([Actualizaciones](usage#updates)). Si el problema desaparece tras actualizar, no hace falta ningún informe.
+### 6. Actualice BlueCaster {#6-update-bluecaster}
+
+Varios tirones que parecían problemas de radio eran errores de la aplicación, ya corregidos en la versión actual ([Actualizaciones](usage#updates)).
 
 ## Cómo leer Calidad del enlace {#link-quality}
 
-**Diagnóstico > Calidad del enlace** (y el gráfico de Inicio) muestra si el problema está en la radio, en el PC o en la aplicación. Haga una captura de pantalla mientras ocurre el problema y adjúntela al informe.
+**Diagnóstico > Calidad del enlace** (y el gráfico de Inicio) muestra si el problema está en la radio, en el PC o en la aplicación. Adjunte al informe una captura de pantalla hecha mientras ocurre el problema.
 
 | Qué ve | Qué significa | Apunta a |
 |:--|:--|:--|
-| **Señal respecto al ideal** muy por debajo de 0 (unos -25 dB o menos) | La señal de los auriculares llega al adaptador muy por debajo del rango ideal del adaptador. No es un nivel absoluto: 0 es el ideal y -30 son 30 dB por debajo, así que con -30 aún se puede reproducir, pero sin margen | Radio: distancia, su cabeza y su cuerpo, colocación del adaptador |
-| **Cola de envío** llena, **paquetes descartados antes del envío** en aumento, tasa de bits por debajo de la del códec | Los paquetes esperaron demasiado a la radio; el enlace no puede transportar esta tasa de bits ahora mismo | Radio o interferencias, o una tasa de bits demasiado alta |
-| **Salto de frecuencia (AFH)** dando saltos, o fijo en 79 mientras se pierden paquetes | El adaptador marca como malos los canales en los que ve errores; en 79 ha dejado de distinguirlos | Interferencias: Wi-Fi, otros receptores, un segundo adaptador Bluetooth |
+| **Señal respecto al ideal** en unos -25 dB o menos | 0 es el nivel ideal del adaptador. Con -30 aún puede sonar, pero sin margen | Radio: distancia, su cuerpo, colocación del adaptador |
+| **Cola de envío** llena, **paquetes descartados antes del envío** en aumento, tasa de bits por debajo de la del códec | El enlace no puede transportar esta tasa de bits ahora mismo | Interferencias, o una tasa de bits demasiado alta |
+| **Salto de frecuencia (AFH)** dando saltos, o fijo en 79 mientras se pierden paquetes | El adaptador marca canales como malos | Interferencias: Wi-Fi, otros receptores, un segundo adaptador Bluetooth |
 | **Audio descartado en la captura** en aumento, Inicio indica **PC ocupado** | El PC no entregó el audio a tiempo | El PC: la carga, el dispositivo de captura, un cable virtual |
-| Todo plano y vacío, pero silencio o tirones | El enlace está bien y en el PC no se descarta nada | La aplicación o el decodificador de los auriculares: infórmelo con el paquete de diagnóstico |
+| Todo parece normal, pero hay silencio o tirones | El enlace y el PC están bien | La aplicación o los auriculares: infórmelo con el paquete de diagnóstico |
 
-El PC no puede ver el lado receptor. Para medir lo que llega de verdad, la [prueba con receptor par](usage#receiver) usa un PC con Linux en lugar de los auriculares.
+El PC no puede ver lo que llega a los auriculares. La [prueba con receptor par](advanced#receiver) lo mide con un PC con Linux.
 
 ## Lo que deciden los auriculares {#headphones}
 
-Algunos informes de «solo me da 400 kbps» o «falta LDAC» no tienen nada que ver con el enlace: los auriculares indican a BlueCaster qué códecs y tasas de bits aceptan, y BlueCaster lo respeta, igual que Android. La línea de registro `remote supports ...` muestra lo que ofrecieron.
+Los auriculares indican a BlueCaster qué códecs y tasas de bits aceptan, y BlueCaster lo respeta, igual que Android. Por eso, «solo me da 400 kbps» o «falta LDAC» no suele ser un problema del enlace. Para ver qué ofrecen, consulte [Comprobar qué ofrecen sus auriculares](usage#codec-fallback).
 
-- Los **Huawei FreeBuds** ofrecen LDAC a un PC solo después de que su app AI Life haya activado «priorizar la calidad de sonido» con la multiconexión desactivada; si no, solo ofrecen SBC y AAC. Desde la 2.0.2, BlueCaster pide ese modo automáticamente cuando se elige LDAC con la selección automática desactivada.
-- Los **auriculares LHDC V5** anuncian una tasa de bits máxima. Un modelo anunciaba 400 kbps en el modo de 96 kHz de su app y 1000 kbps en el de 192 kHz. Los OPPO Enco Free4 y Enco X4 anuncian 400 kbps y 48 kHz a un PC, independientemente del ajuste de la app. La 2.0.2 pide Hi-Res a los auriculares OPPO mediante su propio protocolo cuando LHDC V5 transmite con ABR desactivado, y se reconecta una vez para aplicarlo (aún sin confirmar con auriculares reales).
+- Los **Huawei FreeBuds** solo ofrecen LDAC en el modo «priorizar la calidad de sonido» y con la multiconexión desactivada. BlueCaster pide ese modo cuando elige LDAC con la selección automática desactivada.
+- Los **auriculares LHDC V5** fijan una tasa de bits máxima, a menudo según el modo de su app (por ejemplo, 400 kbps en el modo de 96 kHz y 1000 kbps en el de 192 kHz).
+- **Auriculares OPPO**: BlueCaster pide Hi-Res cuando LHDC V5 transmite con ABR desactivado, y se reconecta una vez. Aún no se ha confirmado con auriculares reales.
 - **ABR** mantiene LHDC V5 en 400 kbps o menos, como en Android.
-- Un códec que los auriculares **reservan para otro dispositivo** no aparece mientras ese dispositivo está conectado ([Falta un códec mientras los auriculares están conectados a otro dispositivo](usage#sep-in-use)).
-
-Para ver qué ofrecen: [Comprobar qué ofrecen sus auriculares](usage#codec-fallback).
+- Un códec que los auriculares **reservan para otro dispositivo** no aparece mientras ese dispositivo está conectado ([detalles](usage#sep-in-use)).
 
 ## La conexión falla {#connecting}
 
-El error de Inicio indica qué ha pasado; la tabla de [Tiempos de espera de conexión](usage#connection-timeouts) explica cada mensaje. Los casos de radio:
+El error de Inicio indica qué ha pasado. [Tiempos de espera de conexión](usage#connection-timeouts) explica cada mensaje. Los mensajes relacionados con la radio:
 
-- **El dispositivo no respondió** (Page Timeout): el dispositivo está apagado, fuera de alcance o no está en modo de emparejamiento para una primera conexión, o el adaptador sigue con su firmware de ROM. Un adaptador Realtek sin su firmware no encuentra nada al buscar y agota el tiempo de espera en cada conexión, o se abre bien y luego nunca transmite. En un caso, el archivo de firmware resultó ser una página web guardada. La pantalla Adaptador muestra si el firmware está cargado.
-- **La conexión se estableció, pero no transmitió nada**: condiciones de radio, o los auriculares están ocupados con otro dispositivo. Vuelva a intentarlo o cambie de sitio el adaptador.
-- **Error de autenticación**, o el registro dice `signaling connection failed (0x66)`: los auriculares conservan la clave de un emparejamiento anterior, normalmente con el Bluetooth de Windows de este mismo PC. `(0x67)`: están ocupados con otro dispositivo, por ejemplo un teléfono con LE Audio activado. Desconecte los demás dispositivos, desactive LE Audio en la app de los auriculares, póngalos en modo de emparejamiento y conecte una vez; las conexiones siguientes usan la clave guardada.
-- Los auriculares **no pueden conectarse al teléfono** tras Desconectar: desde la 2.0.2, Desconectar libera el enlace. Si cambia los auriculares del PC al teléfono apagándolos y encendiéndolos, desactive **Reconectar automáticamente**.
-
-## Qué resultaron ser los informes {#reports}
-
-Todos los informes sobre el lado inalámbrico recibidos hasta ahora, agrupados según su causa final.
-
-| Causa | Informes | Ejemplos |
+| Mensaje | Causa | Qué hacer |
 |:--|:--|:--|
-| **Entorno**: la radio, la colocación, otro dispositivo | Alrededor de un tercio | Wi-Fi de 2.4 GHz en los mismos canales, un receptor de ratón gaming junto al adaptador, un segundo adaptador Bluetooth activo, conexión doble y una app complementaria en ejecución, una tasa de bits sin margen en auriculares true wireless, una señal débil de unos auriculares de botón pequeños, un archivo de firmware que era una página web guardada |
-| **Auriculares**: lo que ofrecen a un PC | Alrededor de un cuarto | LDAC solo tras el modo de calidad de sonido de Huawei, LHDC V5 limitado a 400 kbps por el modo propio de los auriculares, Hi-Res configurado por el protocolo de OPPO, un códec reservado para el teléfono |
-| **Aplicación**: un error de BlueCaster, todos corregidos | Menos de la mitad | Audio enviado más rápido que en tiempo real con un cable virtual, tirones tras Desconectar > Conectar, una pila Bluetooth obsoleta tras la suspensión o muchos reinicios, el enlace mantenido tras Desconectar, auriculares que inician la conexión tomados por una clave incorrecta, una caché de códecs que ocultaba LDAC, adaptadores no reconocidos (un chip, una clase USB, una vinculación de controlador que aún no estaba activa) |
+| **El dispositivo no respondió** (Page Timeout) | El dispositivo está apagado, fuera de alcance o no está en modo de emparejamiento. O el adaptador no tiene firmware cargado | Encienda el dispositivo, acérquelo o póngalo en modo de emparejamiento. **Adaptador** muestra el estado del firmware |
+| **La conexión se cortó enseguida** | Condiciones de radio, o los auriculares están ocupados con otro dispositivo | Vuelva a intentarlo o cambie de sitio el adaptador |
+| **Error de autenticación**, o `signaling connection failed (0x66)` en el registro | Los auriculares conservan una clave de un emparejamiento anterior, normalmente con el Bluetooth de Windows | Consulte los pasos siguientes |
+| `(0x67)` en el registro | Los auriculares están ocupados con otro dispositivo, por ejemplo un teléfono con LE Audio activado | Consulte los pasos siguientes |
 
-Lo que destaca:
+Si el error es de clave o de dispositivo ocupado:
 
-- **Los tirones y los cortes se reparten casi a partes iguales** entre la aplicación (errores de temporización en 2.0.1 y las primeras betas de 2.0.2) y el entorno. Los dos casos de interferencias medidos muestran lo mismo: la tasa de bits enviada cae a entre 550 y 800 kbps, la cola de envío se llena y el mapa de canales del adaptador llega a 79 de 79.
-- **Los problemas de conexión fueron sobre todo la aplicación**, y casi todos en el mismo caso: los auriculares abren ellos mismos la conexión al encenderse. El emulador de Bluetooth no puede reproducir ese caso, así que estas correcciones se basan en los registros de los usuarios.
-- **«Falta un códec» y «tasa de bits bloqueada» eran los auriculares**, que deciden qué ofrecer a un PC, normalmente según su app complementaria.
-- Algunos problemas **parecían de radio pero no lo eran**: silencio con AAC en un modelo (el formato de trama), la salida de Windows que se quedó en el cable virtual después de apagar los auriculares, unos segundos de sonido por los altavoces mientras un cambio de códec se reconecta, y sonido también en unos auriculares con cable (así funciona el Loopback del sistema).
+1. Desconecte los demás dispositivos.
+2. Desactive LE Audio en la app de los auriculares.
+3. Ponga los auriculares en modo de emparejamiento y conecte una vez.
+
+Compruebe también:
+
+- **Adaptador Realtek sin firmware**: la búsqueda no encuentra nada y cada conexión agota el tiempo de espera. Asegúrese de que el archivo de firmware es un `.bin` de verdad y no una página web guardada.
+- **Los auriculares no se conectan al teléfono**: **Desconectar** los libera. Si cambia de dispositivo apagando y encendiendo los auriculares, desactive **Reconectar automáticamente**.
 
 ## Cómo informar {#reporting}
 
-Si las comprobaciones anteriores no han dado con la causa, abra un [informe de error](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/new?template=bug_report.yml) y marque lo que haya probado. Esto ayuda a resolver rápido un informe sobre el lado inalámbrico:
+Si las comprobaciones no han dado con la causa, abra un [informe de error](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/new?template=bug_report.yml) y marque lo que haya probado. Para ayudarnos a encontrar la causa:
 
 1. En **Diagnóstico > Informar de un problema**, ponga **Registro detallado** en **Detallado (debug)** y reproduzca el problema.
-2. El **paquete de diagnóstico** (**Paquete de diagnóstico > Guardar…** con **Incluir capturas HCI** activado y, después, **Informar en GitHub**). Contiene las líneas de estado de la transmisión (cola de envío, paquetes descartados, señal, canales AFH a lo largo del tiempo) y la captura HCI de una conexión fallida, que muestran dónde se detuvieron los paquetes.
+2. El **paquete de diagnóstico**: **Paquete de diagnóstico > Guardar…** con **Incluir capturas HCI** activado y, después, **Informar en GitHub**.
 3. Una **captura de pantalla de Calidad del enlace** mientras ocurre el problema.
 4. Si también ocurre con **SBC o AAC**, y con una **tasa de bits menor**.
-5. Sus respuestas a las preguntas del formulario sobre Conexión doble, Otro adaptador Bluetooth y Wi-Fi.
+5. Sus respuestas a las preguntas del formulario sobre la conexión doble, otros adaptadores Bluetooth y la Wi-Fi.

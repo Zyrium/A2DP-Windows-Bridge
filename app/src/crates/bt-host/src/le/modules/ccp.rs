@@ -507,6 +507,8 @@ impl LeModule for CcpModule {
             incoming: add(UUID_CHR_INCOMING_CALL, RN),
             friendly: add(UUID_CHR_CALL_FRIENDLY_NAME, RN),
         };
+        // The calls and who is calling: not for an HCI capture
+        server.keep_out_of_captures([h.list, h.target, h.incoming, h.friendly]);
         let end = server.end_service();
         self.h = h;
         self.built = true;

@@ -28,6 +28,8 @@ pub const OPUS_VENDOR_ID: u32 = 0x0000_00E0; // Google
 pub const OPUS_CODEC_ID: u16 = 0x0001;
 pub const OPUS05_VENDOR_ID: u32 = 0x0000_05F1; // The Linux Foundation (PipeWire)
 pub const OPUS05_CODEC_ID: u16 = 0x1005;
+pub const SSC_VENDOR_ID: u32 = 0x0000_0075; // Samsung
+pub const SSC_CODEC_ID: u16 = 0x0103;
 pub const FASTSTREAM_VENDOR_ID: u32 = 0x0000_000A; // CSR
 pub const FASTSTREAM_CODEC_ID: u16 = 0x0001;
 
@@ -101,6 +103,26 @@ const OPUS_CAPS: u8 = OPUS_FREQ_48000 | OPUS_FRAME_10MS | OPUS_FRAME_20MS | OPUS
 /// Android's default configuration: 48 kHz, 20 ms, stereo
 const OPUS_CONFIG_DEFAULT: u8 = OPUS_FREQ_48000 | OPUS_FRAME_20MS | OPUS_CH_STEREO;
 
+// SSC, the Samsung Scalable / Seamless Codec (the SSC decoder project's
+// docs/a2dp.md): one byte of flags after the vendor header. A capability
+// may set any of them; a configuration has HiFi, UHQ or exactly one of the
+// two rates, and the unlimited flag as the sink lists it.
+const SSC_INFO_LEN: usize = 7;
+/// 44.1 / 48 kHz, 16-bit
+pub const SSC_SR_44100: u8 = 0x20;
+pub const SSC_SR_48000: u8 = 0x10;
+/// Up to 192 kbps at 44.1 / 48 kHz; without it 128 kbps
+pub const SSC_UNLIMITED: u8 = 0x08;
+/// "HiFi": 48 kHz, 24-bit
+pub const SSC_HIFI: u8 = 0x04;
+/// "UHQ": 96 kHz, 24-bit (0x80 is an older 96 kHz mode no phone configures)
+pub const SSC_UHQ: u8 = 0x02;
+/// The sink asks not to be sent UHQ
+pub const SSC_NO_UHQ: u8 = 0x01;
+/// We offer every mode
+const SSC_CAPS: u8 = SSC_SR_44100 | SSC_SR_48000 | SSC_UNLIMITED | SSC_HIFI | SSC_UHQ;
+const SSC_CONFIG_DEFAULT: u8 = SSC_SR_44100 | SSC_UNLIMITED;
+
 // Opus 05 (PipeWire a2dp-codec-caps.h, a2dp_opus_05_t): 24 bytes, the
 // vendor header then two 9-byte directions, "main" (source to sink: the
 // music) and "bidi" (the return channel; 0 channels = none), each
@@ -150,6 +172,8 @@ const APTXAD_RATE_48000: u8 = 0x10;
 /// 96 kHz as configured (both bits, as a Snapdragon phone sends it)
 const APTXAD_RATE_96000: u8 = 0xA0;
 const APTXAD_SOURCE_TYPE_HOST: u8 = 0x02;
+/// Where the configured rate and source type are (after the vendor header)
+const APTXAD_RATE: usize = 6;
 const APTXAD_CH_STEREO: u8 = 0x02;
 const APTXAD_CH_JOINT_STEREO: u8 = 0x08;
 const APTXAD_DATA: usize = 8;
@@ -533,6 +557,9 @@ pub fn local_endpoints() -> Vec<LocalEndpoint> {
             config: aptxad_element(rate, APTXAD_CH_STEREO, &APTXAD_R1_DATA),
         });
     }
+    if CodecKind::Ssc.available() {
+        eps.push(vendor(CodecKind::Ssc, SSC_VENDOR_ID, SSC_CODEC_ID, SSC_INFO_LEN, &[SSC_CAPS], &[SSC_CONFIG_DEFAULT]));
+    }
     eps
 }
 
@@ -587,6 +614,9 @@ pub struct RemoteCaps {
     pub opus05_frames: u8,
     pub opus05_bitrate: u16,
     pub opus05_bidi: bool,
+    pub ssc: Option<RemoteSep>,
+    /// SSC codec information byte 6 (the modes and flags, `SSC_*`)
+    pub ssc_caps: u8,
     /// SEP discovery: audio sink SEPs, and how many of them were in use (a
     /// codec streaming to another device is missing from the above)
     pub audio_sinks: u8,
@@ -634,6 +664,7 @@ impl RemoteCaps {
             CodecKind::Opus05 => self.opus05,
             CodecKind::FastStream => self.faststream,
             CodecKind::AptxAdaptive => self.aptxad,
+            CodecKind::Ssc => self.ssc,
         }
     }
 
@@ -890,6 +921,18 @@ impl RemoteCaps {
             }
             return VendorCapability::Taken(CodecKind::Opus05);
         }
+        if vid == SSC_VENDOR_ID && cid == SSC_CODEC_ID {
+            let caps = byte(6);
+            if info.len() < SSC_INFO_LEN || ssc_modes(caps) == 0 || !CodecKind::Ssc.available() {
+                return VendorCapability::Ignored(CodecKind::Ssc, "no 44.1 / 48 / 96 kHz mode");
+            }
+            tracing::debug!("caps: SSC SEID {seid}: flags 0x{caps:02x}, taken {}", self.ssc.is_none());
+            if self.ssc.is_none() {
+                self.ssc = Some(RemoteSep { seid });
+                self.ssc_caps = caps;
+            }
+            return VendorCapability::Taken(CodecKind::Ssc);
+        }
         if vid == FASTSTREAM_VENDOR_ID && cid == FASTSTREAM_CODEC_ID {
             let rates = byte(7) & FASTSTREAM_SINK_MASK;
             if info.len() < FASTSTREAM_INFO_LEN || byte(6) & FASTSTREAM_DIRECTION_SINK == 0 || rates == 0 {
@@ -980,6 +1023,10 @@ impl RemoteCaps {
                 }
             }
             CodecKind::Opus | CodecKind::Opus05 => vec![48000],
+            CodecKind::Ssc => {
+                let modes = ssc_modes(self.ssc_caps);
+                from_bits(&[(SSC_SR_44100, 44100), (SSC_SR_48000 | SSC_HIFI, 48000), (SSC_UHQ, 96000)], modes)
+            }
         }
     }
 
@@ -990,9 +1037,18 @@ impl RemoteCaps {
         nearest_rate(&self.listed_sample_rates(kind), source)
     }
 
-    /// The bit depths the sink lists for `kind` (LHDC V5 only; empty for
-    /// the others: no choice, or the sink does not say)
+    /// The bit depths the sink lists for `kind` (LHDC V5, and SSC by its
+    /// modes: 16-bit at 44.1 / 48 kHz, 24-bit at 48 / 96 kHz; empty for the
+    /// others: no choice, or the sink does not say)
     pub fn listed_bit_depths(&self, kind: CodecKind) -> Vec<u32> {
+        if kind == CodecKind::Ssc && self.has(kind) {
+            let modes = ssc_modes(self.ssc_caps);
+            return [(SSC_SR_44100 | SSC_SR_48000, 16), (SSC_HIFI | SSC_UHQ, 24)]
+                .into_iter()
+                .filter(|&(b, _)| modes & b != 0)
+                .map(|(_, d)| d)
+                .collect();
+        }
         if kind != CodecKind::LhdcV5 || !self.has(kind) {
             return Vec::new();
         }
@@ -1018,6 +1074,47 @@ impl RemoteCaps {
             },
             _ => 0,
         }
+    }
+
+    /// SSC: the mode flag of a stream at `sample_rate` and `bits_per_sample`
+    /// (16-bit at 44.1 / 48 kHz, 24-bit HiFi at 48 kHz, 24-bit UHQ at 96
+    /// kHz); None when the sink does not list that mode
+    pub fn ssc_mode(&self, sample_rate: u32, bits_per_sample: u8) -> Option<u8> {
+        let mode = match (sample_rate, bits_per_sample) {
+            (44100, 16) => SSC_SR_44100,
+            (48000, 16) => SSC_SR_48000,
+            (48000, 24) => SSC_HIFI,
+            (96000, 24) => SSC_UHQ,
+            _ => return None,
+        };
+        (ssc_modes(self.ssc_caps) & mode != 0).then_some(mode)
+    }
+
+    /// SSC: the bit depth of a stream at `sample_rate`: 24-bit at 96 kHz,
+    /// 16-bit at 44.1 kHz; at 48 kHz 24-bit (HiFi) when the sink lists it,
+    /// unless 16-bit is asked for (`want_16`) and listed too
+    pub fn ssc_bits(&self, sample_rate: u32, want_16: bool) -> u8 {
+        let modes = ssc_modes(self.ssc_caps);
+        match sample_rate {
+            96000 => 24,
+            48000 if modes & SSC_HIFI != 0 && !(want_16 && modes & SSC_SR_48000 != 0) => 24,
+            _ => 16,
+        }
+    }
+
+    /// SSC: the sink lists the unlimited-bit-rate flag, which the
+    /// configuration then has too
+    pub fn ssc_unlimited(&self) -> bool {
+        self.ssc_caps & SSC_UNLIMITED != 0
+    }
+
+    /// Capture rate for SSC: `wanted` when the sink lists a mode at it,
+    /// else 48 kHz, 44.1 kHz, 96 kHz, the first it lists
+    pub fn pick_ssc_sample_rate(&self, wanted: u32) -> u32 {
+        let listed = self.listed_sample_rates(CodecKind::Ssc);
+        let rate = [wanted, 48000, 44100, 96000].into_iter().find(|r| listed.contains(r)).unwrap_or(wanted);
+        tracing::debug!("caps: SSC rate {wanted} -> {rate} (flags 0x{:02x})", self.ssc_caps);
+        rate
     }
 
     /// Opus: the frame duration (ms) and the channels on the wire for
@@ -1120,7 +1217,7 @@ impl RemoteCaps {
     /// #86): every rate and bit depth BlueCaster has for it, no largest bit
     /// rate or bitpool, SBC's whole frame setup. aptX Adaptive keeps its 96
     /// kHz to an R2 sink (an R1 bitstream has none), Opus has nothing to
-    /// widen. The sink may refuse what it did not list.
+    /// widen. SSC gets every mode. The sink may refuse what it did not list.
     pub fn unlisted(&self, kind: CodecKind) -> RemoteCaps {
         let mut caps = self.clone();
         match kind {
@@ -1153,6 +1250,7 @@ impl RemoteCaps {
                 caps.lhdcv5_info[7] = (caps.lhdcv5_info[7] | LHDCV5_BITS_16 | LHDCV5_BITS_24) & !0x30;
             }
             CodecKind::Opus05 => caps.opus05_bitrate = 0,
+            CodecKind::Ssc => caps.ssc_caps = (caps.ssc_caps | SSC_CAPS) & !SSC_NO_UHQ,
             CodecKind::AptxAdaptive | CodecKind::Opus => {}
         }
         caps
@@ -1225,6 +1323,7 @@ impl RemoteCaps {
             self.lhdcv5,
             self.opus,
             self.opus05,
+            self.ssc,
             self.faststream,
         ]
         .into_iter()
@@ -1543,7 +1642,9 @@ impl RemoteCaps {
                 let rc = &self.aptxad_info;
                 let byte = |i: usize| rc.get(i).copied().unwrap_or(0);
                 let mode = if byte(7) & APTXAD_CH_STEREO != 0 { APTXAD_CH_STEREO } else { APTXAD_CH_JOINT_STEREO };
-                let rate = freq | APTXAD_SOURCE_TYPE_HOST;
+                // Source-timed (the profile's choice): no host source type,
+                // the packets carry their time to play on the piconet clock
+                let rate = if asks.aptxad_source_timed { freq } else { freq | APTXAD_SOURCE_TYPE_HOST };
                 let info = if self.aptxad_r2() {
                     aptxad_element(rate, mode, &APTXAD_R2_DATA)
                 } else {
@@ -1556,6 +1657,21 @@ impl RemoteCaps {
                     data[0] = data[0].max(APTXAD_LL0_MIN);
                     aptxad_element(rate, mode, &data)
                 };
+                ConfigRequest::Vendor(info)
+            }
+            CodecKind::Ssc => {
+                // One mode, and the unlimited flag as the sink lists it (as
+                // a Galaxy phone); always stereo, the encoder duplicates
+                // mono input
+                let Some(mode) = self.ssc_mode(sample_rate, bits_per_sample) else {
+                    return Err(if self.listed_sample_rates(kind).contains(&sample_rate) {
+                        ConfigError::BitDepth(kind, bits_per_sample)
+                    } else {
+                        ConfigError::SampleRate(kind, sample_rate)
+                    });
+                };
+                let mut info = vendor_header(SSC_VENDOR_ID, SSC_CODEC_ID);
+                info.push(mode | (self.ssc_caps & SSC_UNLIMITED));
                 ConfigRequest::Vendor(info)
             }
             CodecKind::Opus05 => {
@@ -1601,6 +1717,13 @@ pub fn nearest_rate(listed: &[u32], source: u32) -> u32 {
     below(&same).or_else(|| above(&same)).or_else(|| above(&other)).or_else(|| below(&other)).unwrap_or(source)
 }
 
+/// The SSC modes among `caps` that BlueCaster streams: the two 16-bit
+/// rates, HiFi, and UHQ unless the sink asks not to be sent it
+fn ssc_modes(caps: u8) -> u8 {
+    let uhq = if caps & SSC_NO_UHQ == 0 { SSC_UHQ } else { 0 };
+    caps & (SSC_SR_44100 | SSC_SR_48000 | SSC_HIFI | uhq)
+}
+
 fn aptx_freq_bits(kind: CodecKind, remote_caps: u8, sample_rate: u32) -> Result<u8, ConfigError> {
     let freq = match sample_rate {
         44100 => APTX_FREQ_44100,
@@ -1623,6 +1746,9 @@ pub struct Asks {
     pub vbr: bool,
     /// LHDC V5's low latency (P9[6]); the encoder then runs every 10 ms
     pub lhdcv5_low_latency: bool,
+    /// aptX Adaptive source-timed: without the host source type, for sinks
+    /// that drop a host-timed stream (the Bose QC Ultra)
+    pub aptxad_source_timed: bool,
 }
 
 /// SET_CONFIGURATION of a stream
@@ -1631,6 +1757,19 @@ pub struct Configuration {
     pub kind: CodecKind,
     pub remote_seid: u8,
     pub request: ConfigRequest,
+}
+
+impl Configuration {
+    /// aptX Adaptive configured source-timed (no host source type,
+    /// [`Asks::aptxad_source_timed`])
+    pub fn aptxad_source_timed(&self) -> bool {
+        match &self.request {
+            ConfigRequest::Vendor(info) if self.kind == CodecKind::AptxAdaptive => {
+                info.get(APTXAD_RATE).is_some_and(|r| r & APTXAD_SOURCE_TYPE_HOST == 0)
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2640,7 +2779,7 @@ mod tests {
         assert_eq!(ep.caps, vec![0xE0, 0, 0, 0, 0x01, 0x00, 0x9B]);
         assert_eq!(ep.config, vec![0xE0, 0, 0, 0, 0x01, 0x00, 0x92]);
         // BTstack's static endpoint pool (MAX_NR_AVDTP_STREAM_ENDPOINTS)
-        assert!(eps.len() <= 11);
+        assert!(eps.len() <= 12);
     }
 
     /// PipeWire's opus_05 sink SEP (codec_fill_caps): stereo at front left +
@@ -2743,7 +2882,7 @@ mod tests {
         config.resize(24, 0);
         assert_eq!(ep.config, config);
         // BTstack's static endpoint pool (MAX_NR_AVDTP_STREAM_ENDPOINTS)
-        assert!(eps.len() <= 11);
+        assert!(eps.len() <= 12);
     }
 
     #[test]
@@ -2804,6 +2943,18 @@ mod tests {
                 Err(ConfigError::SampleRate(CodecKind::AptxAdaptive, 44100))
             );
         }
+
+        // Source-timed when asked for: without the host source type
+        let mut r2 = RemoteCaps::default();
+        r2.add_vendor(9, &r2_aptxad(0x0F00_0000)[..30]);
+        let host = r2.configuration(CodecKind::AptxAdaptive, 48000, 2, 24).unwrap();
+        assert!(!host.aptxad_source_timed());
+        let asks = Asks { aptxad_source_timed: true, ..Asks::default() };
+        let source =
+            r2.configuration_with(CodecKind::AptxAdaptive, 48000, 2, 24, asks, sbc::SbcParams::default()).unwrap();
+        assert!(source.aptxad_source_timed());
+        let ConfigRequest::Vendor(info) = source.request else { panic!("not a vendor configuration") };
+        assert_eq!(info[APTXAD_RATE], APTXAD_RATE_48000);
 
         // R2 sinks get the source's own R2 block, whatever their features
         for features in [0x0F00_0000, 0x0F00_0003, 0x0F00_0017] {
@@ -2916,6 +3067,90 @@ mod tests {
         assert_eq!(CodecKind::from_key("aptxad"), Some(CodecKind::AptxAdaptive));
     }
 
+    /// SSC codec information with `flags`
+    fn ssc_info(flags: u8) -> Vec<u8> {
+        vec![0x75, 0, 0, 0, 0x03, 0x01, flags]
+    }
+
+    #[test]
+    fn ssc_caps_and_configuration() {
+        let kind = CodecKind::Ssc;
+        if !kind.available() {
+            return;
+        }
+        let request = |caps: &RemoteCaps, rate, bits| caps.configuration(kind, rate, 2, bits).map(|c| c.request);
+        let vendor = |flags| Ok(ConfigRequest::Vendor(ssc_info(flags)));
+        // A sink with every mode
+        let mut all = RemoteCaps::default();
+        all.add_sbc(1);
+        assert_eq!(all.add_vendor(5, &ssc_info(0x3E)), VendorCapability::Taken(kind));
+        assert_eq!(all.sep(kind), Some(RemoteSep { seid: 5 }));
+        assert_eq!(all.listed_sample_rates(kind), vec![44100, 48000, 96000]);
+        assert_eq!(all.listed_bit_depths(kind), vec![16, 24]);
+        assert!(all.ssc_unlimited());
+        // One mode per configuration, the unlimited flag echoed
+        assert_eq!(request(&all, 44100, 16), vendor(0x28));
+        assert_eq!(request(&all, 48000, 16), vendor(0x18));
+        assert_eq!(request(&all, 48000, 24), vendor(0x0C));
+        assert_eq!(request(&all, 96000, 24), vendor(0x0A));
+        assert_eq!(request(&all, 44100, 24), Err(ConfigError::BitDepth(kind, 24)));
+        assert_eq!(request(&all, 96000, 16), Err(ConfigError::BitDepth(kind, 16)));
+        assert_eq!(request(&all, 88200, 24), Err(ConfigError::SampleRate(kind, 88200)));
+        // 48 kHz is HiFi unless 16-bit is asked for
+        assert_eq!((all.ssc_bits(48000, false), all.ssc_bits(48000, true)), (24, 16));
+        assert_eq!((all.ssc_bits(44100, false), all.ssc_bits(96000, true)), (16, 24));
+        for rate in [44100, 48000, 96000] {
+            assert_eq!(all.pick_ssc_sample_rate(rate), rate);
+        }
+        assert_eq!(all.pick_ssc_sample_rate(88200), 48000);
+
+        // 44.1 kHz only, without the unlimited flag
+        let mut plain = RemoteCaps::default();
+        plain.add_vendor(2, &ssc_info(0x20));
+        assert_eq!(plain.listed_sample_rates(kind), vec![44100]);
+        assert_eq!(plain.listed_bit_depths(kind), vec![16]);
+        assert!(!plain.ssc_unlimited());
+        assert_eq!(plain.pick_ssc_sample_rate(48000), 44100);
+        assert_eq!(request(&plain, 44100, 16), vendor(0x20));
+        assert_eq!(request(&plain, 48000, 16), Err(ConfigError::SampleRate(kind, 48000)));
+        // Its settings not held to the list: every mode
+        assert_eq!(plain.unlisted(kind).listed_sample_rates(kind), vec![44100, 48000, 96000]);
+
+        // HiFi only: 48 kHz is 24-bit even when 16-bit is asked for
+        let mut hifi = RemoteCaps::default();
+        hifi.add_vendor(2, &ssc_info(0x0C));
+        assert_eq!((hifi.listed_sample_rates(kind), hifi.ssc_bits(48000, true)), (vec![48000], 24));
+        assert_eq!(request(&hifi, 48000, 16), Err(ConfigError::BitDepth(kind, 16)));
+        // UHQ listed with the flag that asks not to be sent it
+        let mut no_uhq = RemoteCaps::default();
+        no_uhq.add_vendor(2, &ssc_info(0x2F));
+        assert_eq!(no_uhq.listed_sample_rates(kind), vec![44100, 48000]);
+        assert_eq!(request(&no_uhq, 96000, 24), Err(ConfigError::SampleRate(kind, 96000)));
+        assert_eq!(no_uhq.unlisted(kind).listed_sample_rates(kind), vec![44100, 48000, 96000]);
+
+        // Unusable: no mode BlueCaster streams (the old 96 kHz mode alone), too short
+        for info in [ssc_info(0x80), ssc_info(0x09), ssc_info(0x3E)[..6].to_vec()] {
+            let mut c = RemoteCaps::default();
+            assert!(matches!(c.add_vendor(3, &info), VendorCapability::Ignored(CodecKind::Ssc, _)), "{info:02X?}");
+            assert!(!c.has(kind));
+        }
+        assert_eq!(CodecKind::from_key("ssc"), Some(kind));
+        assert_eq!((kind.name(), kind.media_header_len(), kind.uses_rtp()), ("SSC", 0, true));
+        assert!(!CodecKind::AUTO_PRIORITY.contains(&kind));
+    }
+
+    #[test]
+    fn ssc_local_endpoint() {
+        let eps = local_endpoints();
+        let Some(ep) = eps.iter().find(|e| e.kind == CodecKind::Ssc) else {
+            assert!(!CodecKind::Ssc.available());
+            return;
+        };
+        assert_eq!(ep.codec_type, CODEC_TYPE_VENDOR);
+        assert_eq!(ep.caps, ssc_info(0x3E));
+        assert_eq!(ep.config, ssc_info(0x28));
+    }
+
     #[test]
     fn developer_codecs_left_out_as_not_offered() {
         use CodecKind::*;
@@ -2927,6 +3162,13 @@ mod tests {
         let ignored = RemoteCaps { ignored: vec![(Opus05, RemoteSep { seid: 3 })], ..caps.clone() };
         let without = ignored.without_developer_codecs();
         assert!(!without.has(Opus05) && without.has(Sbc));
+        let mut buds = RemoteCaps::default();
+        buds.add_sbc(1);
+        buds.add_vendor(2, &ssc_info(0x3E));
+        // SSC: never Auto's choice, and kept outside developer mode
+        assert_eq!(choose(&buds, None, true).unwrap().kind, Sbc);
+        let buds = buds.without_developer_codecs();
+        assert!(buds.has(Ssc) && buds.ssc_caps != 0 && buds.has(Sbc));
         assert!(without.ignored.is_empty());
         assert_eq!(choose(&without, None, true).unwrap().kind, Sbc);
     }
@@ -2949,7 +3191,7 @@ mod tests {
         assert_eq!(ep.config.len(), 40);
         // BTstack's endpoint pool and the shim's buffers (btstack_config.h,
         // shim.c) hold them all
-        assert!(eps.len() <= 11);
+        assert!(eps.len() <= 12);
         assert!(eps.iter().all(|e| e.caps.len() <= 40 && e.config.len() <= 40));
     }
 }

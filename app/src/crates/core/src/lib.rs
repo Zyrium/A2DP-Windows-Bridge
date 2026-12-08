@@ -6,15 +6,24 @@
 #![forbid(unsafe_code)]
 
 pub mod adapter;
-pub mod auracast_mix;
+pub mod asha;
+mod asha_stream;
+pub mod auracast_assist;
+pub mod auracast_last;
+pub mod broadcast_volume;
 pub mod compat;
+pub mod crossfeed;
 pub mod default_input;
 pub mod devices;
 mod health;
 pub mod hid;
+pub mod le_channels;
 pub mod le_sets;
 mod le_stream;
 pub mod link;
+mod loss_resync;
+pub mod matrix_mix;
+pub mod measure;
 pub mod media_eq;
 pub mod messages;
 mod mic_test;
@@ -30,16 +39,15 @@ mod voice;
 
 pub use hid::{HidCounts, HidDevice};
 pub use le_stream::{
-    BROADCAST_PRESET_HQ, BROADCAST_PRESET_SQ, LeAudioPath, LeMicPath, LeStreamDetails, broadcast_config, le_mic_target,
-    le_silence_set, le_stats_line, start_mic,
+    BROADCAST_PRESET_HQ, BROADCAST_PRESET_MQ, BROADCAST_PRESET_SQ, LeAudioPath, LeAudioTo, LeMicPath, LeStreamDetails,
+    broadcast_config, duplex_failed_line, le_mic_target, le_silence_set, le_stats_line, manual_game_duplex, start_mic,
 };
 pub use messages::{CodecStop, CodecStopKind, Msg};
 pub use service::{LeCliOptions, ScannedDevice, Service, ServiceEvent, ServiceOptions, VoiceChange};
 pub use stream::{
-    AacDetails, AacDeviceCaps, CodecDetails, CodecDeviceCaps, KnownCodecs, SbcDetails, SbcDeviceCaps, SourceInfo,
-    SourceRequest, StreamInfo, StreamRequest, StreamState, VolumeSync,
+    AacDetails, AacDeviceCaps, AptxAdaptiveDetails, CodecDetails, CodecDeviceCaps, KnownCodecs, SbcDetails,
+    SbcDeviceCaps, SourceInfo, SourceRequest, StreamInfo, StreamRequest, StreamState, VolumeSync,
 };
-pub use vendor::huawei::is_huawei;
 pub use voice::{HeadsetMic, MicOutput, MicTarget, apply_mic_processing, mic_conflict, resolve_mic_output};
 pub use voice_link::{MicDsp, VoiceCodec};
 pub mod diag;

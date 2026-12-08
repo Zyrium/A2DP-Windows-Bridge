@@ -10,6 +10,13 @@ use codec::caps::RemoteCaps;
 
 use crate::{ConnectFailure, DiscoveredDevice, InitFailure};
 
+/// [`State::profiles_closing`]: AVRCP's disconnect is out
+pub const CLOSING_AVRCP: u8 = 1;
+/// [`State::profiles_closing`]: HFP's service level connection is being released
+pub const CLOSING_HFP: u8 = 2;
+/// [`State::profiles_closing`]: an AVDTP Suspend of ours waits for its answer
+pub const CLOSING_SUSPEND: u8 = 4;
+
 #[derive(Default)]
 pub struct State {
     // ---- init ----
@@ -38,6 +45,9 @@ pub struct State {
     /// a Realtek download, if any, was read back (the first read of an init
     /// comes before the download, from the ROM code)
     pub hci_version_settled: bool,
+    /// The controller's Bluetooth SIG company ID, once it has answered Read
+    /// Local Version
+    pub controller_company: Option<u16>,
     /// The headphones' battery level in percent (HFP), once they said
     pub battery: Option<u8>,
 
@@ -47,6 +57,9 @@ pub struct State {
     pub start_done: Option<bool>,
     pub released: bool,
     pub acl_down: bool,
+    /// Profiles whose close went out with the A2DP release and that the
+    /// headphones have not confirmed yet ([`CLOSING_AVRCP`], [`CLOSING_HFP`])
+    pub profiles_closing: u8,
     pub inquiry_done: bool,
     pub name_done: bool,
     /// The last remote name answered, and whose
@@ -72,6 +85,11 @@ pub struct State {
     pub target_acl_down_reason: u8,
     /// HCI status of the last Authentication Complete on that link
     pub target_auth_status: Option<u8>,
+    /// The stored link key encrypted that link: a failed authentication
+    /// after this is no refused key (issue #602: BTstack drops the link
+    /// with 0x05 when the device's RFCOMM request beats the Encryption
+    /// Change to the host)
+    pub target_encrypted: bool,
     /// Device of the last ACL link that came up (also one the device
     /// opened itself, e.g. headphones turned back on)
     pub acl_up_from: Option<[u8; 6]>,
@@ -170,6 +188,14 @@ impl State {
 pub struct Shared {
     state: Mutex<State>,
     cv: Condvar,
+    /// L2CAP Disconnection Requests of ours not answered yet (ACL handle,
+    /// identifier), from the HCI packets ([`crate::l2cap_closes`]). A lock
+    /// of its own: the packet hook runs wherever BTstack sends, also while
+    /// the state lock is held.
+    l2cap_closes: Mutex<Vec<(u16, u8)>>,
+    /// Channels of ours the remote accepted but has not configured yet
+    /// ([`crate::l2cap_configs`]); a lock of its own, as above
+    l2cap_configs: Mutex<Vec<crate::l2cap_configs::Waiting>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,6 +215,51 @@ impl Shared {
         let r = f(&mut self.lock());
         self.cv.notify_all();
         r
+    }
+
+    /// Feeds one HCI packet to the L2CAP close tracker
+    pub fn track_l2cap_closes(&self, packet_type: u8, incoming: bool, p: &[u8]) {
+        if crate::l2cap_closes::concerns(packet_type, incoming, p) {
+            let mut c = self.l2cap_closes.lock().unwrap_or_else(|e| e.into_inner());
+            crate::l2cap_closes::track(&mut c, packet_type, incoming, p);
+        }
+    }
+
+    /// Feeds one HCI packet to the L2CAP configuration tracker
+    pub fn track_l2cap_configs(&self, packet_type: u8, incoming: bool, p: &[u8]) {
+        if crate::l2cap_configs::concerns(packet_type, incoming, p) {
+            let mut c = self.l2cap_configs.lock().unwrap_or_else(|e| e.into_inner());
+            crate::l2cap_configs::track(&mut c, packet_type, incoming, p, Instant::now());
+        }
+    }
+
+    /// A channel of ours on `handle` the remote accepted at least `limit`
+    /// ago and has not sent its Configure Request for: its ID and the time
+    /// it has waited
+    pub fn l2cap_config_stalled(&self, handle: u16, limit: Duration) -> Option<(u16, Duration)> {
+        let c = self.l2cap_configs.lock().unwrap_or_else(|e| e.into_inner());
+        c.iter().filter(|w| w.handle == handle).map(|w| (w.cid, w.since.elapsed())).find(|&(_, waited)| waited >= limit)
+    }
+
+    /// L2CAP Disconnection Requests of ours not answered yet
+    pub fn l2cap_closes_open(&self) -> usize {
+        self.l2cap_closes.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// Waits up to `timeout` until every L2CAP Disconnection Request of ours
+    /// is answered. Polled: the packet hook must not notify the condition
+    /// variable's waiters under the state lock.
+    pub fn wait_l2cap_closes(&self, timeout: Duration) -> Wait {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.l2cap_closes_open() == 0 {
+                return Wait::Done;
+            }
+            if Instant::now() >= deadline {
+                return Wait::TimedOut;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// Waits until `done` holds, `timeout` passes or (if `cancellable`) a

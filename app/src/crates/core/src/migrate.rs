@@ -54,6 +54,11 @@
 //! files go into a folder per day, and the leftovers of interrupted writes
 //! go. A v1 folder gets the v1 step and then this one, in one start.
 //!
+//! 3.0.5-beta.11 had one crossfeed setting for every device; later builds
+//! keep it in each profile (issue #699). A preset chosen there goes once
+//! into every profile that has no crossfeed of its own
+//! ([`crossfeed_into_profiles`]), and settings.json is saved without it.
+//!
 //! At every start, the profiles are folded into one per device
 //! ([`profiles::consolidate`]: the Codecs screen keeps one); the
 //! first time that changes anything, profiles.json is copied as it was to
@@ -131,6 +136,8 @@ pub struct Report {
     pub profiles_folded: usize,
     /// Schema 8's sub folders were made by this call
     pub relaid_out: bool,
+    /// Profiles that got 3.0.5-beta.11's crossfeed for every device
+    pub crossfeed_seeded: usize,
 }
 
 /// schema_version of the settings file: None without a readable file, 1 for
@@ -188,11 +195,42 @@ pub fn prepare(dir: &Path) -> Report {
     if let Some(note) = paths::take_folder_note() {
         tracing::info!("{note}");
     }
+    // Read before a schema step saves the settings, which drops it
+    let legacy_crossfeed = Settings::load(dir).legacy_crossfeed;
     let mut report = prepare_settings(dir);
     // After v1's files were backed up as they were
     crate::paths::move_loose_firmware(dir);
     report.profiles_folded = consolidate_profiles(dir);
+    report.crossfeed_seeded = crossfeed_into_profiles(dir, legacy_crossfeed);
     report
+}
+
+/// 3.0.5-beta.11's crossfeed for every device into each profile without one
+/// of its own (see the module documentation); how many got it
+fn crossfeed_into_profiles(dir: &Path, preset: ipc::Crossfeed) -> usize {
+    if preset == ipc::Crossfeed::Off {
+        return 0;
+    }
+    let mut settings = Settings::load(dir);
+    let mut list = profiles::load(dir);
+    let mut seeded = 0;
+    for p in list.iter_mut().filter(|p| p.crossfeed == ipc::CrossfeedSetting::default()) {
+        p.crossfeed = ipc::CrossfeedSetting { enabled: true, preset };
+        seeded += 1;
+    }
+    if seeded > 0
+        && let Err(e) = profiles::save(dir, &list)
+    {
+        // The setting stays in settings.json for the next start
+        tracing::error!("crossfeed: cannot save {}: {e}", profiles::path(dir).display());
+        return 0;
+    }
+    settings.legacy_crossfeed = ipc::Crossfeed::Off;
+    if let Err(e) = settings.save(dir) {
+        tracing::error!("crossfeed: cannot save {}: {e}", Settings::path(dir).display());
+    }
+    tracing::info!("crossfeed {preset:?} for every device: given to {seeded} profile(s)");
+    seeded
 }
 
 /// One profile per device (see the module documentation); how many were
@@ -310,6 +348,8 @@ fn prepare_settings(dir: &Path) -> Report {
     if !relayout(dir, &mut report) {
         return report;
     }
+    // Schema 9's Bluetooth mode
+    set_le_mode(&mut settings);
     if schema_before.is_some() {
         match settings.save(dir) {
             Ok(()) => report.schema_written = true,
@@ -392,6 +432,26 @@ fn drop_forgotten(dir: &Path, settings: &mut Settings) {
     }
 }
 
+/// Schema 9: Both for everyone, as the Bluetooth mode is gone (written
+/// for older versions, which read it)
+fn set_le_mode(settings: &mut Settings) {
+    if settings.le_mode != crate::settings::LE_MODE_BOTH {
+        tracing::info!("settings: Bluetooth mode {:?} -> both", settings.le_mode);
+    }
+    settings.le_mode = crate::settings::LE_MODE_BOTH.to_owned();
+    settings.le_audio_experimental = true;
+}
+
+/// Schema 10: Share with Windows, turned on before Developer > Features >
+/// Peripherals existed, stays on: Peripherals is turned on with it, without
+/// the confirmation it asks for now
+fn keep_sharing(settings: &mut Settings) {
+    if settings.shared_radio_enabled && !settings.dev_features.peripherals {
+        settings.dev_features.peripherals = true;
+        tracing::info!("settings: Share with Windows is on, so Peripherals is turned on");
+    }
+}
+
 /// The schema steps after v2's first one, for a folder v2 already used
 fn upgrade_v2(dir: &Path, report: &mut Report) {
     let mut settings = Settings::load(dir);
@@ -420,6 +480,14 @@ fn upgrade_v2(dir: &Path, report: &mut Report) {
     // 7: what forgetting a device left behind
     if report.schema_before.is_some_and(|n| n < 7) {
         drop_forgotten(dir, &mut settings);
+    }
+    // 9: LE Audio out of developer mode, the Bluetooth mode gone: Both
+    if report.schema_before.is_some_and(|n| n < 9) {
+        set_le_mode(&mut settings);
+    }
+    // 10: Share with Windows in use keeps working
+    if report.schema_before.is_some_and(|n| n < 10) {
+        keep_sharing(&mut settings);
     }
     match settings.save(dir) {
         Ok(()) => report.schema_written = true,
@@ -623,6 +691,7 @@ mod tests {
                 schema_written: true,
                 profiles_folded: 0,
                 relaid_out: true,
+                crossfeed_seeded: 0,
             }
         );
         // The backup has v1's files as they were, without v2's logs
@@ -656,6 +725,45 @@ mod tests {
         let r = prepare(dir);
         assert_eq!(r, Report { schema_before: Some(SCHEMA_VERSION), ..Report::default() });
         assert!(std::fs::read_to_string(b.join("link_keys.txt")).unwrap().starts_with("AA:BB"));
+    }
+
+    /// Schema 9: Both for everyone, whatever mode was there
+    #[test]
+    fn every_settings_file_gets_both_modes() {
+        let t = TempDir::new("schema9");
+        let dir = &t.0;
+        std::fs::create_dir_all(dir).unwrap();
+        let mode = |json: &str| {
+            std::fs::write(Settings::path(dir), json).unwrap();
+            prepare(dir);
+            let s = Settings::load(dir);
+            assert!(s.le_audio_experimental);
+            s.le_mode
+        };
+        for old in [
+            r#"{"schema_version":8,"le_audio_experimental":false}"#,
+            r#"{"schema_version":8,"debug_mode":true,"le_audio_experimental":true}"#,
+            r#"{"schema_version":8,"le_mode":"classic","le_audio_experimental":false}"#,
+            r#"{"schema_version":8,"le_mode":"le","le_audio_experimental":true}"#,
+        ] {
+            assert_eq!(mode(old), "both", "{old}");
+        }
+    }
+
+    #[test]
+    fn sharing_in_use_keeps_working_through_peripherals() {
+        let t = TempDir::new("schema10");
+        let dir = &t.0;
+        std::fs::create_dir_all(dir).unwrap();
+        let peripherals = |json: &str| {
+            std::fs::write(Settings::path(dir), json).unwrap();
+            prepare(dir);
+            Settings::load(dir).dev_features.peripherals
+        };
+        assert!(peripherals(r#"{"schema_version":8,"debug_mode":true,"shared_radio_enabled":true}"#));
+        assert!(!peripherals(r#"{"schema_version":8,"debug_mode":true,"shared_radio_enabled":false}"#));
+        // Already at 10: the switch as it is (turned off by the user)
+        assert!(!peripherals(r#"{"schema_version":10,"debug_mode":true,"shared_radio_enabled":true}"#));
     }
 
     #[test]
@@ -704,6 +812,33 @@ mod tests {
         assert!(s.device_options.is_none());
         assert!(read_json(&Settings::path(dir)).get("device_options").is_none());
         assert!(read_json(&Settings::path(dir)).get("remember_volume").is_none());
+    }
+
+    /// 3.0.5-beta.11's crossfeed for every device goes into each profile
+    /// without one of its own, once
+    #[test]
+    fn crossfeed_for_every_device_goes_into_the_profiles() {
+        let t = TempDir::new("crossfeed");
+        let dir = &t.0;
+        std::fs::write(Settings::path(dir), r#"{"schema_version":8,"crossfeed":"jan_meier"}"#).unwrap();
+        let own = profiles::Profile {
+            name: "B".into(),
+            device_address: "11:22:33:44:55:66".into(),
+            crossfeed: ipc::CrossfeedSetting { enabled: false, preset: ipc::Crossfeed::ChuMoy },
+            ..profiles::Profile::default()
+        };
+        let none = profiles::Profile { name: "A".into(), device_address: "AA:BB:CC:DD:EE:FF".into(), ..own.clone() };
+        let none = profiles::Profile { crossfeed: ipc::CrossfeedSetting::default(), ..none };
+        profiles::save(dir, &[none, own.clone()]).unwrap();
+        let r = prepare(dir);
+        assert_eq!(r.crossfeed_seeded, 1);
+        let list = profiles::load(dir);
+        let a = list.iter().find(|p| p.name == "A").unwrap();
+        assert_eq!(a.crossfeed, ipc::CrossfeedSetting { enabled: true, preset: ipc::Crossfeed::JanMeier });
+        let b = list.iter().find(|p| p.name == "B").unwrap();
+        assert_eq!(b.crossfeed, own.crossfeed);
+        assert!(read_json(&Settings::path(dir)).get("crossfeed").is_none());
+        assert_eq!(prepare(dir).crossfeed_seeded, 0);
     }
 
     #[test]
@@ -1113,7 +1248,7 @@ mod tests {
     #[test]
     fn a_newer_schema_is_not_touched() {
         let t = TempDir::new("newer");
-        let text = r#"{"schema_version":9,"language":"fr"}"#;
+        let text = r#"{"schema_version":11,"language":"fr"}"#;
         std::fs::write(Settings::path(&t.0), text).unwrap();
         let r = prepare(&t.0);
         assert!(!r.from_v1);

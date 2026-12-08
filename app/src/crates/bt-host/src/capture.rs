@@ -7,10 +7,20 @@
 //! still tells the AVDTP media channel from signaling.
 //!
 //! Flight recorder: the last packets are kept in memory all the time
-//! ([`RECENT_BYTES`]; media, SCO and ISO payloads cut to
-//! [`RECORDER_PAYLOAD`] bytes, so that it spans minutes of streaming) and
+//! ([`RECENT_BYTES`]; media, SCO and ISO packets cut to their headers, so
+//! that it spans minutes of streaming and holds no audio) and
 //! [`HciCapture::save_recent`] writes them to a file when something went
 //! wrong, without a capture started beforehand.
+//!
+//! Masked: what is written holds no Bluetooth addresses, device names,
+//! pairing keys, keyboard and mouse input, track titles or callers
+//! ([`mask`]), and no audio: of a media, SCO or ISO packet only the headers
+//! ([`audio_headers`]; the rest
+//! is cut in the flight recorder, zeroed in a capture started by hand, so
+//! that sizes, sequence numbers and timing can still be analysed). So the
+//! files can be posted with a report. The flight recorder always is masked;
+//! a capture started by hand is unless [`HciCapture::set_keep`] says
+//! otherwise. A masked file begins with [`MASKED_NOTE`].
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
@@ -24,6 +34,47 @@ use btstack_sys::consts::{
     HCI_ACL_DATA_PACKET, HCI_COMMAND_DATA_PACKET, HCI_EVENT_PACKET, HCI_ISO_DATA_PACKET, HCI_SCO_DATA_PACKET,
     LOG_MESSAGE_PACKET,
 };
+
+mod mask;
+
+/// The first record of a masked capture (a log message). It begins with
+/// [`MASKED_MARK`]; the rest may change from version to version.
+pub const MASKED_NOTE: &str = "BlueCaster: masked capture (no audio, Bluetooth addresses, device names, pairing keys, keyboard and mouse input, track titles or callers)";
+/// How the first record of every masked capture begins
+const MASKED_MARK: &str = "BlueCaster: masked capture";
+
+/// What a capture started by hand keeps (developer mode); nothing by
+/// default
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Keep {
+    /// The audio: media, SCO and ISO payloads (to decode the stream)
+    pub audio: bool,
+    /// Bluetooth addresses, device names, pairing keys, and keyboard and
+    /// mouse input
+    pub private: bool,
+}
+
+impl Keep {
+    fn all(self) -> bool {
+        self.audio && self.private
+    }
+}
+
+/// How many bytes of an audio packet are headers: SCO its HCI header; ISO
+/// the HCI header, the time stamp and the SDU header (none in a later
+/// fragment); media the ACL, L2CAP and RTP headers and the start of the
+/// first frame ([`RECORDER_PAYLOAD`]), the ACL header in a later fragment
+fn audio_headers(packet_type: u8, p: &[u8]) -> usize {
+    let later = p.len() >= 2 && (p[1] >> 4) & 0x01 == 0x01;
+    let n = match packet_type {
+        HCI_SCO_DATA_PACKET => 3,
+        HCI_ISO_DATA_PACKET if later => 4,
+        HCI_ISO_DATA_PACKET => 8 + if p.len() >= 2 && p[1] & 0x40 != 0 { 4 } else { 0 },
+        _ if later => 4,
+        _ => RECORDER_PAYLOAD,
+    };
+    n.min(p.len())
+}
 
 const PSM_AVDTP: u16 = 0x0019;
 const AVDTP_SIGNAL_DELAYREPORT: u8 = 0x0D;
@@ -138,66 +189,6 @@ impl Recorder {
     }
 }
 
-/// L2CAP's fixed channel of the Security Manager (LE pairing)
-const CID_SMP: u16 = 0x0006;
-
-/// The packet with its pairing keys zeroed, for the flight recorder (its
-/// files go into diagnostic bundles that get posted). Classic: Link Key
-/// Notification, Link Key Request Reply. LE: LE Long Term Key Request
-/// Reply, LE Enable Encryption, LE Encrypt and its result, LE Generate DHKey
-/// Complete, and the SMP key distribution on the ACL link (Encryption
-/// Information = LTK, Master Identification, Identity Information = IRK,
-/// Signing Information = CSRK), which is plain at the HCI layer. A manual
-/// capture keeps them.
-fn without_keys(packet_type: u8, p: &[u8]) -> std::borrow::Cow<'_, [u8]> {
-    // Offset and length of the secret
-    let key_at: Option<(usize, usize)> = match packet_type {
-        HCI_EVENT_PACKET => match p.first() {
-            // Link Key Notification: code, length, address (6), key
-            Some(0x18) => Some((8, 16)),
-            // LE Generate DHKey Complete: code, length, subevent 0x09, status, DHKey (32)
-            Some(0x3E) if p.get(2) == Some(&0x09) => Some((4, 32)),
-            // Command Complete of LE Encrypt: code, length, packets, opcode (2), status, data (16)
-            Some(0x0E) if p.len() >= 6 && le16(p, 3) == 0x2017 => Some((6, 16)),
-            _ => None,
-        },
-        HCI_COMMAND_DATA_PACKET if p.len() >= 3 => match le16(p, 0) {
-            // Opcode, length, address (6), key
-            0x040B => Some((9, 16)),
-            // LE Encrypt: opcode, length, key (16), plaintext (16)
-            0x2017 => Some((3, 16)),
-            // Opcode, length, handle (2), LTK
-            0x201A => Some((5, 16)),
-            // Opcode, length, handle (2), random (8), EDIV (2), LTK
-            0x2019 => Some((15, 16)),
-            _ => None,
-        },
-        // Handle (2), ACL length (2), L2CAP length (2), CID (2), SMP code,
-        // then the key (one fragment: an SMP PDU fits in an LE ACL packet)
-        HCI_ACL_DATA_PACKET if p.len() >= 9 && le16(p, 6) == CID_SMP && (p[1] >> 4) & 0x03 != 0x01 => match p[8] {
-            // Encryption Information: LTK
-            0x06 => Some((9, 16)),
-            // Master Identification: EDIV (2), Rand (8)
-            0x07 => Some((9, 10)),
-            // Identity Information: IRK
-            0x08 => Some((9, 16)),
-            // Signing Information: CSRK
-            0x09 => Some((9, 16)),
-            _ => None,
-        },
-        _ => None,
-    };
-    match key_at {
-        Some((at, len)) if p.len() > at => {
-            let mut v = p.to_vec();
-            let end = (at + len).min(v.len());
-            v[at..end].fill(0);
-            std::borrow::Cow::Owned(v)
-        }
-        _ => std::borrow::Cow::Borrowed(p),
-    }
-}
-
 /// Keeps the newest [`KEEP_RECORDINGS`] flight recorder files (their names
 /// sort by time)
 fn prune_recordings(dir: &Path) {
@@ -227,8 +218,18 @@ struct AvdtpChannel {
 struct State {
     file: Option<File>,
     path: PathBuf,
-    /// Connection setup records per ACL handle, with their number
-    setup: Vec<(u16, u64, Vec<u8>)>,
+    /// What the capture started by hand next keeps
+    keep: Keep,
+    /// What the running capture keeps
+    file_keep: Keep,
+    /// (handle, direction) whose L2CAP frame is a media packet that goes on
+    /// in the next fragments
+    media_frame: std::collections::HashSet<(u16, bool)>,
+    /// What the files do not hold
+    mask: mask::Masker,
+    /// Connection setup records per ACL handle, with their number: as they
+    /// were, and masked
+    setup: Vec<(u16, u64, Vec<u8>, Vec<u8>)>,
     /// Flight recorder: the last records
     recent: Recorder,
     /// Records so far (numbers the flight recorder's and the setup records)
@@ -245,20 +246,34 @@ struct State {
 impl State {
     fn forget_handle(&mut self, handle: u16) {
         self.avdtp.remove(&handle);
+        self.media_frame.retain(|k| k.0 != handle);
         self.pending.retain(|k, _| k.0 != handle);
-        self.setup.retain(|(h, _, _)| *h != handle);
+        self.setup.retain(|(h, _, _, _)| *h != handle);
     }
 
-    /// An ACL packet on an AVDTP media channel (not signaling)
-    fn is_media(&self, packet_type: u8, incoming: bool, p: &[u8]) -> bool {
-        if packet_type != HCI_ACL_DATA_PACKET || p.len() < 8 {
+    /// An ACL packet on an AVDTP media channel (not signaling), or a later
+    /// fragment of one
+    fn is_media(&mut self, packet_type: u8, incoming: bool, p: &[u8]) -> bool {
+        if packet_type != HCI_ACL_DATA_PACKET || p.len() < 4 {
             return false;
         }
         let handle = le16(p, 0) & 0x0FFF;
-        let cid = le16(p, 6);
-        self.avdtp.get(&handle).is_some_and(|chans| {
-            chans.iter().skip(1).any(|ch| cid == if incoming { ch.local_cid } else { ch.remote_cid })
-        })
+        let key = (handle, incoming);
+        if (p[1] >> 4) & 0x03 == 0x01 {
+            return self.media_frame.contains(&key);
+        }
+        let media = p.len() >= 8
+            && self.avdtp.get(&handle).is_some_and(|chans| {
+                let cid = le16(p, 6);
+                chans.iter().skip(1).any(|ch| cid == if incoming { ch.local_cid } else { ch.remote_cid })
+            });
+        // More of the frame follows
+        if media && 8 + usize::from(le16(p, 4)) > p.len() {
+            self.media_frame.insert(key);
+        } else {
+            self.media_frame.remove(&key);
+        }
+        media
     }
 
     /// Whether this packet belongs to a connection's setup (and its handle)
@@ -380,24 +395,40 @@ impl HciCapture {
         let setup = s.track(packet_type, incoming, packet);
         let bulky = matches!(packet_type, HCI_SCO_DATA_PACKET | HCI_ISO_DATA_PACKET)
             || s.is_media(packet_type, incoming, packet);
+        // Media, SCO and ISO: audio, of which the headers stay
+        let masked =
+            if bulky { std::borrow::Cow::Borrowed(packet) } else { s.mask.mask(packet_type, incoming, packet) };
         if bulky {
-            s.recent.push(seq, pl_type, &packet[..packet.len().min(RECORDER_PAYLOAD)]);
+            s.recent.push(seq, pl_type, &packet[..audio_headers(packet_type, packet)]);
         } else {
-            s.recent.push(seq, pl_type, &without_keys(packet_type, packet));
+            s.recent.push(seq, pl_type, &masked);
         }
         if setup.is_none() && s.file.is_none() {
             return;
         }
-        let rec = record(pl_type, packet);
+        let keep = s.file_keep;
+        let rec = if bulky && !keep.audio {
+            // The length stays: sizes and timing can be analysed
+            let mut rec = record(pl_type, packet);
+            rec[13 + audio_headers(packet_type, packet)..].fill(0);
+            rec
+        } else {
+            record(pl_type, if keep.private || bulky { packet } else { &masked })
+        };
         if let Some(f) = s.file.as_mut()
             && f.write_all(&rec).is_ok()
         {
             self.bytes.fetch_add(rec.len() as u64, Ordering::Relaxed);
         }
+        // Never a media packet
         if let Some(handle) = setup
             && s.setup.len() < MAX_SETUP_RECORDS
         {
-            s.setup.push((handle, seq, rec));
+            // The same time stamp in both
+            let mut other = rec[..13].to_vec();
+            other.extend_from_slice(if keep.private { &masked } else { packet });
+            let (as_it_was, hidden) = if keep.private { (rec, other) } else { (other, rec) };
+            s.setup.push((handle, seq, as_it_was, hidden));
         }
     }
 
@@ -437,7 +468,7 @@ impl HciCapture {
             let s = self.lock();
             let recent = s.recent.records();
             let first = recent.first().map_or(u64::MAX, |r| r.0);
-            let setup: Vec<Vec<u8>> = s.setup.iter().filter(|r| r.1 < first).map(|r| r.2.clone()).collect();
+            let setup: Vec<Vec<u8>> = s.setup.iter().filter(|r| r.1 < first).map(|r| r.3.clone()).collect();
             (setup, recent.into_iter().map(|r| r.1).collect::<Vec<_>>())
         };
         let mut out = std::io::BufWriter::new(File::create(path)?);
@@ -447,8 +478,9 @@ impl HciCapture {
             written += r.len() as u64;
             Ok(())
         };
+        put(&mut out, &record(0xFC, MASKED_NOTE.as_bytes()))?;
         let head = format!(
-            "BlueCaster flight recorder ({why}): the last {} packets; media, SCO and ISO payloads cut to {RECORDER_PAYLOAD} bytes",
+            "BlueCaster flight recorder ({why}): the last {} packets; media, SCO and ISO packets cut to their headers",
             recent.len()
         );
         put(&mut out, &record(0xFC, head.as_bytes()))?;
@@ -484,6 +516,47 @@ impl HciCapture {
         s.setup.clear();
         s.avdtp.clear();
         s.pending.clear();
+        s.media_frame.clear();
+        s.mask.reset_links();
+    }
+
+    /// What the capture started by hand next keeps (the flight recorder
+    /// never keeps any of it)
+    pub fn set_keep(&self, keep: Keep) {
+        self.lock().keep = keep;
+    }
+
+    /// The values of these ATT handles on the link `con` are not for a
+    /// capture: a keyboard's or mouse's reports, a key. Until the link
+    /// closes.
+    pub fn hide_att_values(&self, con: u16, handles: impl IntoIterator<Item = u16>) {
+        self.lock().mask.hide_att_values(con, handles);
+    }
+
+    /// The values of these ATT handles of the PC's own GATT server are not
+    /// for a capture either (the track title, a caller), on every link;
+    /// instead of those told before
+    pub fn hide_local_att_values(&self, handles: impl IntoIterator<Item = u16>) {
+        self.lock().mask.hide_local_att_values(handles);
+    }
+
+    /// Names to mask wherever they appear (the saved devices'), besides
+    /// those the packets name themselves
+    pub fn know_names<'a>(&self, names: impl IntoIterator<Item = &'a str>) {
+        let mut s = self.lock();
+        for n in names {
+            s.mask.know_name(n.as_bytes());
+        }
+    }
+
+    /// Whether the capture file is a masked one: its first record is a log
+    /// message that begins with [`MASKED_MARK`]
+    pub fn is_masked_file(path: &Path) -> bool {
+        use std::io::Read;
+        let mut head = vec![0u8; 13 + MASKED_MARK.len()];
+        File::open(path).and_then(|mut f| f.read_exact(&mut head)).is_ok()
+            && head[12] == 0xFC
+            && &head[13..] == MASKED_MARK.as_bytes()
     }
 
     pub fn start(&self, path: &Path) -> std::io::Result<()> {
@@ -493,6 +566,24 @@ impl HciCapture {
         }
         let mut f = File::create(path)?;
         let mut written = 0u64;
+        let keep = s.keep;
+        if keep == Keep::default() {
+            let rec = record(0xFC, MASKED_NOTE.as_bytes());
+            f.write_all(&rec)?;
+            written += rec.len() as u64;
+        } else {
+            let note = format!(
+                "BlueCaster: this capture keeps {}",
+                match (keep.audio, keep.private) {
+                    (true, true) => "everything: audio, Bluetooth addresses, device names, pairing keys and input",
+                    (true, false) => "the audio",
+                    _ => "Bluetooth addresses, device names, pairing keys and input",
+                }
+            );
+            let rec = record(0xFC, note.as_bytes());
+            f.write_all(&rec)?;
+            written += rec.len() as u64;
+        }
         if !s.setup.is_empty() {
             let note = format!(
                 "BlueCaster: capture started during a connection; {} connection setup packets recorded earlier follow",
@@ -501,7 +592,8 @@ impl HciCapture {
             let rec = record(0xFC, note.as_bytes());
             f.write_all(&rec)?;
             written += rec.len() as u64;
-            for (_, _, r) in &s.setup {
+            for (_, _, as_it_was, masked) in &s.setup {
+                let r = if keep.private { as_it_was } else { masked };
                 f.write_all(r)?;
                 written += r.len() as u64;
             }
@@ -511,8 +603,19 @@ impl HciCapture {
         written += rec.len() as u64;
         self.bytes.store(written, Ordering::Relaxed);
         s.file = Some(f);
+        s.file_keep = keep;
         s.path = path.to_path_buf();
-        tracing::info!("HCI capture: started -> {}", path.display());
+        tracing::info!(
+            "HCI capture: started ({}) -> {}",
+            if keep.all() {
+                "keeps everything"
+            } else if keep == Keep::default() {
+                "masked"
+            } else {
+                "partly masked"
+            },
+            path.display()
+        );
         Ok(())
     }
 
@@ -540,7 +643,11 @@ impl HciCapture {
 
 #[cfg(test)]
 mod tests {
+    use super::mask::without_keys;
     use super::*;
+
+    /// L2CAP's fixed channel of the Security Manager
+    const CID_SMP: u16 = 0x0006;
 
     #[test]
     fn setup_records_come_first() {
@@ -554,8 +661,10 @@ mod tests {
         cap.log_packet(HCI_COMMAND_DATA_PACKET, false, &[0x03, 0x0C, 0x00]);
         cap.stop();
         let data = std::fs::read(&path).unwrap();
+        let masked_file = HciCapture::is_masked_file(&path);
         std::fs::remove_file(&path).unwrap();
-        // note, Connection Complete, note, command, note
+        assert!(masked_file);
+        // masked note, note, Connection Complete, note, command, note
         let mut types = Vec::new();
         let mut off = 0;
         while off + 13 <= data.len() {
@@ -563,7 +672,7 @@ mod tests {
             types.push(data[off + 12]);
             off += 4 + len;
         }
-        assert_eq!(types, vec![0xFC, 0x01, 0xFC, 0x00, 0xFC]);
+        assert_eq!(types, vec![0xFC, 0xFC, 0x01, 0xFC, 0x00, 0xFC]);
         assert_eq!(off, data.len());
     }
 
@@ -610,11 +719,11 @@ mod tests {
         let data = std::fs::read(&path).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         let recs = records(&data);
-        // note, Connection Complete, 4 L2CAP signaling, media (cut), event
-        assert_eq!(recs.len(), 8, "{recs:?}");
-        assert_eq!(recs[0].0, 0xFC);
-        assert_eq!(recs[6], (0x02, RECORDER_PAYLOAD));
-        assert_eq!(recs[7], (0x01, 6));
+        // 2 notes, Connection Complete, 4 L2CAP signaling, media (cut), event
+        assert_eq!(recs.len(), 9, "{recs:?}");
+        assert_eq!((recs[0].0, recs[1].0), (0xFC, 0xFC));
+        assert_eq!(recs[7], (0x02, RECORDER_PAYLOAD));
+        assert_eq!(recs[8], (0x01, 6));
     }
 
     #[test]
@@ -637,8 +746,8 @@ mod tests {
         let data = std::fs::read(&path).unwrap();
         let _ = std::fs::remove_file(&path);
         let recs = records(&data);
-        // note, note, the Connection Complete again, note, ...
-        assert_eq!((recs[1].0, recs[2], recs[3].0), (0xFC, (0x01, 13), 0xFC));
+        // 3 notes, the Connection Complete again, note, ...
+        assert_eq!((recs[2].0, recs[3], recs[4].0), (0xFC, (0x01, 13), 0xFC));
     }
 
     #[test]
@@ -657,8 +766,8 @@ mod tests {
         for (_, r) in &recent {
             assert!(!r.windows(16).any(|w| w == [0x11; 16] || w == [0x22; 16]), "{r:02X?}");
         }
-        // The address stays
-        assert_eq!(&recent[0].1[13 + 2..13 + 8], &[1, 2, 3, 4, 5, 6]);
+        // The address: its stand-in
+        assert_eq!(&recent[0].1[13 + 2..13 + 8], &[1, 0, 0, 4, 5, 6]);
         assert_eq!(without_keys(HCI_EVENT_PACKET, &[0x0E, 1, 0]).len(), 3);
     }
 
@@ -672,14 +781,15 @@ mod tests {
             assert_eq!(&out[at + len..], &p[at + len..]);
         };
         // SMP over ACL: Encryption Information (LTK), Master Identification,
-        // Identity Information (IRK), Signing Information (CSRK)
+        // Identity Information (IRK), Signing Information (CSRK, 0x0A; 0x09
+        // is Identity Address Information: no key)
         let smp = |code: u8, body: &[u8]| acl(CID_SMP, &[&[code], body].concat());
         zeroed(HCI_ACL_DATA_PACKET, &smp(0x06, &[0x33; 16]), 9, 16);
         zeroed(HCI_ACL_DATA_PACKET, &smp(0x07, &[0x44; 10]), 9, 10);
         zeroed(HCI_ACL_DATA_PACKET, &smp(0x08, &[0x55; 16]), 9, 16);
-        zeroed(HCI_ACL_DATA_PACKET, &smp(0x09, &[0x66; 16]), 9, 16);
+        zeroed(HCI_ACL_DATA_PACKET, &smp(0x0A, &[0x66; 16]), 9, 16);
         // Pairing Request, Public Key: no secret in them
-        for code in [0x01, 0x03, 0x04, 0x0C] {
+        for code in [0x01, 0x03, 0x04, 0x09, 0x0C] {
             let p = smp(code, &[0x77; 16]);
             assert_eq!(without_keys(HCI_ACL_DATA_PACKET, &p), p);
         }
@@ -710,6 +820,92 @@ mod tests {
         let mut expected = short.clone();
         expected[9..].fill(0);
         assert_eq!(without_keys(HCI_ACL_DATA_PACKET, &short), expected);
+    }
+
+    /// The payloads of a .pklg file's records, by type
+    fn payloads(data: &[u8], pl_type: u8) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut off = 0;
+        while off + 13 <= data.len() {
+            let len = u32::from_be_bytes(data[off..off + 4].try_into().unwrap()) as usize;
+            if data[off + 12] == pl_type {
+                out.push(data[off + 13..off + 4 + len].to_vec());
+            }
+            off += 4 + len;
+        }
+        out
+    }
+
+    /// A capture started by hand, with a stream's media, a voice link's SCO
+    /// and an LE Audio stream's ISO packets -> the file
+    fn capture_with_audio(keep: Keep, name: &str) -> Vec<u8> {
+        let cap = HciCapture::new();
+        cap.set_keep(keep);
+        cap.log_packet(HCI_EVENT_PACKET, true, &[0x03, 11, 0, 0x01, 0x00, 0x13, 0x71, 0xDA, 0x7D, 0x1A, 0x00, 1, 0]);
+        for (id, local, remote) in [(1u8, 0x40u8, 0x50u8), (2, 0x41, 0x51)] {
+            cap.log_packet(HCI_ACL_DATA_PACKET, false, &acl(1, &[0x02, id, 4, 0, 0x19, 0, local, 0]));
+            cap.log_packet(HCI_ACL_DATA_PACKET, true, &acl(1, &[0x03, id, 8, 0, remote, 0, local, 0, 0, 0, 0, 0]));
+        }
+        let path = std::env::temp_dir().join(format!("bluecaster-{name}-{}.pklg", std::process::id()));
+        cap.start(&path).unwrap();
+        // A media packet in two fragments (600 of 700 bytes, then the rest)
+        let mut media = acl(0x51, &[0xAB; 600]);
+        media[4..6].copy_from_slice(&700u16.to_le_bytes());
+        cap.log_packet(HCI_ACL_DATA_PACKET, false, &media);
+        cap.log_packet(HCI_ACL_DATA_PACKET, false, &[&[0x01, 0x10, 100, 0][..], &[0xAB; 100]].concat());
+        // SCO, ISO (with a time stamp), and a later ISO fragment
+        cap.log_packet(HCI_SCO_DATA_PACKET, true, &[&[0x02, 0x00, 60][..], &[0xCD; 60]].concat());
+        cap.log_packet(HCI_ISO_DATA_PACKET, false, &[&[0x10, 0x40, 52, 0][..], &[1; 4], &[2; 4], &[0xEF; 44]].concat());
+        cap.log_packet(HCI_ISO_DATA_PACKET, false, &[&[0x10, 0x10, 40, 0][..], &[0xEF; 40]].concat());
+        cap.stop();
+        let data = std::fs::read(&path).unwrap();
+        assert_eq!(HciCapture::is_masked_file(&path), keep == Keep::default());
+        let _ = std::fs::remove_file(&path);
+        // The flight recorder holds no audio, whatever the capture keeps
+        for (_, r) in cap.lock().recent.records() {
+            assert!(!r[13..].windows(2).any(|w| w == [0xCD; 2] || w == [0xEF; 2]), "{r:02X?}");
+            assert!(r[13..].iter().filter(|&&b| b == 0xAB).count() <= RECORDER_PAYLOAD - 8, "{r:02X?}");
+        }
+        data
+    }
+
+    #[test]
+    fn a_capture_holds_no_audio_but_its_sizes() {
+        let data = capture_with_audio(Keep::default(), "noaudio");
+        let sent = payloads(&data, 0x02);
+        // The media packet: its length, the headers, zeros; so its fragment
+        let (media, next) = (&sent[sent.len() - 2], &sent[sent.len() - 1]);
+        assert_eq!((media.len(), next.len()), (608, 104));
+        assert_eq!(media[RECORDER_PAYLOAD - 1], 0xAB);
+        assert!(media[RECORDER_PAYLOAD..].iter().all(|&b| b == 0));
+        assert_eq!(&next[..4], &[0x01, 0x10, 100, 0]);
+        assert!(next[4..].iter().all(|&b| b == 0));
+        let sco = &payloads(&data, 0x09)[0];
+        assert_eq!((sco.len(), &sco[..3]), (63, &[0x02, 0x00, 60][..]));
+        assert!(sco[3..].iter().all(|&b| b == 0));
+        let iso = payloads(&data, 0x0C);
+        assert_eq!((iso[0].len(), iso[1].len()), (56, 44));
+        // Header, time stamp, SDU header; a later fragment: the header
+        assert_eq!(&iso[0][4..12], &[1, 1, 1, 1, 2, 2, 2, 2]);
+        assert!(iso[0][12..].iter().all(|&b| b == 0));
+        assert!(iso[1][4..].iter().all(|&b| b == 0));
+        // The address is a stand-in
+        assert_eq!(&payloads(&data, 0x01)[0][5..11], &[1, 0, 0, 0x7D, 0x1A, 0x00]);
+    }
+
+    #[test]
+    fn a_capture_keeps_what_it_is_told_to() {
+        let audio = capture_with_audio(Keep { audio: true, private: false }, "audio");
+        let sent = payloads(&audio, 0x02);
+        assert!(sent[sent.len() - 2][8..].iter().all(|&b| b == 0xAB));
+        assert!(sent[sent.len() - 1][4..].iter().all(|&b| b == 0xAB));
+        assert!(payloads(&audio, 0x09)[0][3..].iter().all(|&b| b == 0xCD));
+        assert!(payloads(&audio, 0x0C)[1][4..].iter().all(|&b| b == 0xEF));
+        assert_eq!(&payloads(&audio, 0x01)[0][5..11], &[1, 0, 0, 0x7D, 0x1A, 0x00]);
+        // The address as it is, in the setup packets written first too
+        let private = capture_with_audio(Keep { audio: false, private: true }, "private");
+        assert_eq!(&payloads(&private, 0x01)[0][5..11], &[0x13, 0x71, 0xDA, 0x7D, 0x1A, 0x00]);
+        assert!(payloads(&private, 0x09)[0][3..].iter().all(|&b| b == 0));
     }
 
     #[test]

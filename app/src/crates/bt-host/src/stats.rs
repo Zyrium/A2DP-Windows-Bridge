@@ -14,6 +14,26 @@ pub const MEDIA_QUEUE_PACKETS: usize = 64;
 /// Developer mode may set another ([`LinkStats::queue_max_wait_ms`]).
 pub const MEDIA_QUEUE_MAX_WAIT: Duration = Duration::from_millis(350);
 
+/// How long the controller keeps trying to deliver an A2DP media packet
+/// before it drops it (btstack-sys `Stack::enable_media_flush`). Audio a
+/// stall held back, delivered late in one go, stays in some headphones'
+/// buffer as extra delay while sound plays (Realme Buds Air 8 Pro: +450 ms
+/// after walking away from the PC with AAC, until reconnecting); dropped,
+/// it costs a short gap instead.
+pub const MEDIA_FLUSH_MS: u16 = 100;
+
+/// [`MEDIA_FLUSH_MS`], or the environment variable BLUECASTER_MEDIA_FLUSH_MS
+/// (ms, up to 1279; 0 turns media flush off), read once
+pub fn media_flush_ms() -> u16 {
+    static MS: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("BLUECASTER_MEDIA_FLUSH_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u16>().ok())
+            .map_or(MEDIA_FLUSH_MS, |ms| ms.min(1279))
+    })
+}
+
 #[derive(Debug, Default)]
 pub struct LinkStats {
     /// Media packets handed to L2CAP and their L2CAP payload bytes (RTP
@@ -23,6 +43,10 @@ pub struct LinkStats {
     /// Packets lost before the radio: waited too long in the send queue or
     /// found it full / L2CAP refused
     pub queue_drops: AtomicU64,
+    /// Media packets the controller dropped undelivered after the flush
+    /// timeout ([`media_flush_ms`]); counted in packets_sent too (BTstack
+    /// thread, about once a second)
+    pub controller_flushes: AtomicU64,
     pub send_errors: AtomicU64,
     /// PCM frames captured from Windows (real audio, not silence fill), and
     /// those dropped because the encoder fell behind
@@ -214,11 +238,19 @@ pub struct StreamTiming {
 }
 
 impl LinkStats {
+    /// Media packets that never reached the headphones: dropped in the send
+    /// queue, refused by L2CAP or dropped by the controller after the flush
+    /// timeout
+    pub fn dropped(&self) -> u64 {
+        let r = Ordering::Relaxed;
+        self.queue_drops.load(r) + self.send_errors.load(r) + self.controller_flushes.load(r)
+    }
+
     pub(crate) fn mark_stream_start(&self) {
         let r = Ordering::Relaxed;
         self.start_packets.store(self.packets_sent.load(r), r);
         self.start_bytes.store(self.bytes_sent.load(r), r);
-        self.start_dropped.store(self.queue_drops.load(r) + self.send_errors.load(r), r);
+        self.start_dropped.store(self.dropped(), r);
         self.start_capture_frames.store(self.capture_frames.load(r), r);
         self.start_capture_dropped.store(self.capture_dropped_frames.load(r), r);
         self.start_acl_packets.store(self.acl_packets_sent.load(r), r);
@@ -272,6 +304,12 @@ impl LinkStats {
         self.link.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// The A2DP link's piconet clock reading ([`LinkDetails::piconet_clock`])
+    /// alone: the encode thread asks every second
+    pub fn piconet_clock(&self) -> Option<(u32, std::time::Instant)> {
+        self.link.lock().unwrap_or_else(|e| e.into_inner()).piconet_clock
+    }
+
     pub(crate) fn set_link(&self, d: LinkDetails) {
         *self.link.lock().unwrap_or_else(|e| e.into_inner()) = d;
     }
@@ -306,6 +344,12 @@ pub struct LinkRadio {
 /// not answer that command (the reading is then skipped for the session).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LinkDetails {
+    /// The piconet clock in µs (Read Clock) and when it was read: a
+    /// source-timed aptX Adaptive stream's time base
+    pub piconet_clock: Option<(u32, std::time::Instant)>,
+    /// The controller does not have Read Clock (or left it unanswered):
+    /// there will be no [`LinkDetails::piconet_clock`]
+    pub piconet_clock_unavailable: bool,
     /// The remote device's controller (Read Remote Version Information)
     pub remote_version: Option<RemoteVersion>,
     /// What the remote device's controller supports (LMP features page 0,

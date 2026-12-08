@@ -2,6 +2,23 @@
 
 All notable changes in this fork (**Zyrium/A2DP-Windows-Bridge**) are documented in this file.
 
+## [v3.1.3] - 2026-12-08
+
+### Upstream Sync
+- Merged upstream **BlueCaster v3.1.3** (`SeiyaFunaokaJP/BlueCaster`), including the new pure-Rust **GPUI** desktop UI (`gpui-kit`, replacing Tauri + SolidJS/TypeScript), official `pt-BR` & `tr` translations, and core/BLE improvements.
+- Updated `.github/workflows/release.yml` to remove obsolete Node.js / pnpm setup steps.
+
+### Ported Fork Features (GPUI / Rust)
+- **QCY MeloBuds N70 (`Fones` screen in `app/src/ui/src/screens/fones.rs`)**:
+  - Rewrote the `Fones` screen in native Rust/GPUI with three tabs (`Principal`, `Equalizador e gestos`, `Ajustes`), wired into `RouteName::Fones`, `shell.rs`, and `ui-model::store::Store.qcy`.
+  - Preserved auto-refresh on connect, plain BLE GATT (`le_connect_plain`, `LeCore` with `le_keys`), and all QCY controls (noise control/scenes, game/sleep/wind modes, 10-band EQ + 8 presets, touch gestures, wear detection, LDAC & multipoint toggles, auto-off, read-only prompt volume).
+  - Kept the clean UI without "Teste de escrita" banner or "Verificado" / "Em teste" badges.
+- **Home screen bitrate picker**:
+  - Ported `bitrate_picker` to GPUI on the **Home** device card (`app/src/ui/src/screens/home.rs` + `choose_quality` in `codecs.rs`).
+  - Preserved `sq` and `mq` quality levels in `ui-model::codecs` for **SBC XQ** (`~552`/`~512`/`~385 kbps`), **SBC** (`~345`/`~229`/`~133 kbps`), and **AAC** (`256`/`192`/`128 kbps`).
+- **Localization**:
+  - Merged upstream `app/lang/pt-BR.json` with all `fones.*` strings (`1846` keys, `0` missing keys vs `en.json`).
+
 ## [v3.0.4] - 2026-11-26
 
 ### Upstream Sync

@@ -35,6 +35,9 @@ use crate::hid::{DeviceDecoder, KeptReport, SharedHid};
 const UUID_SERVICE_HID: u16 = 0x1812;
 const UUID_REPORT_MAP: u16 = 0x2A4B;
 const UUID_REPORT: u16 = 0x2A4D;
+/// Boot Keyboard Input Report, Boot Keyboard Output Report, Boot Mouse Input
+/// Report: not used, kept out of HCI captures like the reports
+const UUID_BOOT_REPORTS: [u16; 3] = [0x2A22, 0x2A32, 0x2A33];
 const UUID_REPORT_REFERENCE: u16 = 0x2908;
 /// Report Reference: report type of an input report
 const REPORT_TYPE_INPUT: u8 = 1;
@@ -359,8 +362,10 @@ impl LeModule for HogpModule {
         else {
             return;
         };
-        let kept: Vec<KeptReport> =
-            self.hid.borrow().kept_reports(&addr).into_iter().filter(|r| r.kind == REPORT_TYPE_INPUT).collect();
+        let kept = self.hid.borrow().kept_reports(&addr);
+        // Before the first report arrives
+        ctx.hide_values(con, kept.iter().map(|r| r.value_handle));
+        let kept: Vec<KeptReport> = kept.into_iter().filter(|r| r.kind == REPORT_TYPE_INPUT).collect();
         let Some(count) = kept.iter().map(|r| r.instance + 1).max() else { return };
         let mut instances: Vec<Instance> = (0..count)
             .map(|i| Instance { decoder: self.hid.borrow().stored(&addr, i), ..Instance::default() })
@@ -386,6 +391,16 @@ impl LeModule for HogpModule {
     }
 
     fn on_gatt_ready(&mut self, ctx: &mut LeCtx<'_>, dev: LeDeviceId) {
+        // What a keyboard or mouse sends stays out of HCI captures, whether
+        // or not its input is taken
+        if let Some(d) = ctx.device(dev).filter(|d| d.connected()) {
+            let reports = d.services.iter().filter(|s| s.uuid16 == UUID_SERVICE_HID).flat_map(|s| &s.chars);
+            let handles: Vec<u16> = reports
+                .filter(|c| c.uuid16 == UUID_REPORT || UUID_BOOT_REPORTS.contains(&c.uuid16))
+                .map(|c| c.value_handle)
+                .collect();
+            ctx.hide_values(d.acl, handles);
+        }
         let Some(d) = ctx.device(dev).filter(|d| d.hid && d.connected()) else { return };
         let con = d.acl;
         let Some(addr) = [d.addr.addr, d.peer_addr.addr].into_iter().find(|a| self.hid.borrow().le_listed(a).is_some())

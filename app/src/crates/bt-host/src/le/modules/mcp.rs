@@ -353,6 +353,8 @@ impl LeModule for McpModule {
             opcodes: chr(UUID_CHR_OPCODES_SUPPORTED, read_notify),
             ccid: chr(UUID_CHR_CCID, ATT_PROPERTY_READ),
         };
+        // What is playing, and in which player: not for an HCI capture
+        server.keep_out_of_captures([self.h.name, self.h.title]);
         server.end_service();
         tracing::info!(
             "MCP: GMCS on the PC (CCID {CCID_GMCS}){}",

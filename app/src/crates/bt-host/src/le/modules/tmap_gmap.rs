@@ -26,7 +26,13 @@
 //!   48_3_gr, contexts 0x0008", "has no Game context available (0x0006):
 //!   Media context instead"); plan_stream still takes only what the sink
 //!   PAC records allow and falls back to the media presets behind them.
-//!   Otherwise the request stays as it is (media presets, Media context).
+//!   Otherwise (a device without GMAP) the BAP low-latency presets ("_1",
+//!   [`low_latency_first`]) go ahead of the media presets, Media context.
+//!   With the microphone in the stream and Game available on every sink,
+//!   [`GAME_DUPLEX_PRESET_ORDER`] is offered as well: 48 kHz playback with
+//!   the Game context next to the Conversational microphone at 16 kHz,
+//!   which plan_stream takes only as a whole ([`DuplexSinks`]; not with
+//!   another rate chosen for the microphone).
 //!   A conversational request (the headset microphone) of a low-latency
 //!   group whose UGTs all have the Source feature puts the "_gs" presets
 //!   first for the microphone ([`GMAP_SOURCE_PRESET_ORDER`]), with the Game
@@ -44,6 +50,8 @@ use le_audio::defs::{
     UGT_FEATURE_SINK, UGT_FEATURE_SOURCE, UUID_CHR_GMAP_ROLE, UUID_CHR_TMAP_ROLE, UUID_CHR_UGG_FEATURES,
     UUID_CHR_UGT_FEATURES, UUID_SERVICE_GMAS, UUID_SERVICE_TMAS,
 };
+use le_audio::plan::DuplexSinks;
+use le_audio::presets::low_latency_first;
 
 use super::super::core::{LeCtx, LeDone};
 use super::super::gatt_server::{ATT_PROPERTY_READ, ATT_SECURITY_NONE, AttRead, AttUuid, GattServerBuilder};
@@ -59,6 +67,16 @@ pub const GMAP_PRESET_ORDER: [&str; 6] = ["48_3_gr", "48_4_gr", "48_1_gr", "48_2
 /// GMAP presets for a UGT's microphone, best first (plan_stream takes those
 /// with the sink preset's frame duration first)
 pub const GMAP_SOURCE_PRESET_ORDER: [&str; 4] = ["32_1_gs", "32_2_gs", "48_1_gs", "48_2_gs"];
+
+/// BAP low-latency presets a sink without a GMAP role plays next to its
+/// microphone at [`GAME_DUPLEX_SOURCE_HZ`], best first: 48 kHz stereo with
+/// 7.5 ms frames. plan_stream keeps the microphone's presets for the sinks
+/// when they take neither, or the microphone ends up at another rate.
+pub const GAME_DUPLEX_PRESET_ORDER: [&str; 2] = ["48_5_1", "48_3_1"];
+
+/// The microphone rate [`GAME_DUPLEX_PRESET_ORDER`] is offered with: 24 and
+/// 32 kHz ran into Receiver Start Ready timeouts next to a 48 kHz sink
+pub const GAME_DUPLEX_SOURCE_HZ: u32 = 16000;
 
 /// How long adjust_stream_request waits for role reads still queued
 const ROLE_READ_WAIT: Duration = Duration::from_millis(5000);
@@ -209,6 +227,19 @@ fn game_context(devices: &[(String, u16)]) -> (u16, Option<String>) {
     }
     let contexts = if !game && media { CONTEXT_MEDIA } else { CONTEXT_GAME };
     (contexts, note)
+}
+
+/// [`GAME_DUPLEX_PRESET_ORDER`] with the Game context for the sinks, from the
+/// Available Sink Contexts of every device with a sink ASE: only when each
+/// of them has Game available
+fn game_duplex_sinks(sinks: &[u16]) -> Option<DuplexSinks> {
+    let game = !sinks.is_empty() && sinks.iter().all(|available| available & CONTEXT_GAME != 0);
+    game.then(|| DuplexSinks {
+        presets: GAME_DUPLEX_PRESET_ORDER.iter().map(|s| s.to_string()).collect(),
+        contexts: CONTEXT_GAME,
+        source_rate: GAME_DUPLEX_SOURCE_HZ,
+        source_preset: None,
+    })
 }
 
 #[derive(Debug, Default)]
@@ -469,7 +500,39 @@ impl LeGroupHooks for TmapGmapHooks {
         let infos: Vec<_> = devices.iter().map(|&id| (id, info_of(&self.shared, id))).collect();
         tracing::debug!("LE Audio: GMAP: device roles {infos:?}");
         if let Some(why) = low_latency_refusal(&infos) {
-            tracing::info!("LE Audio: GMAP: low latency not used: {why}; media configuration");
+            // Still low latency, the BAP way: every BAP sink takes the "_1"
+            // presets (issue #86: EarFun earbuds have no GMAP role)
+            request.preset_order = low_latency_first(&request.preset_order);
+            // LC3 LL with the microphone can use Game playback on sinks
+            // that advertise the context without a GMAP role (issue #743:
+            // without a rate chosen for the microphone too, the Codecs
+            // page has none to choose with LC3 LL). Not after a stream
+            // with it failed.
+            if request.conversational && !request.duplex_refused {
+                // Available Sink Contexts of the devices with a sink ASE
+                let ids = devices.to_vec();
+                let sinks = host
+                    .le_run(RUN_TIMEOUT, move |ctx| {
+                        ids.iter()
+                            .filter_map(|&id| ctx.device(id))
+                            .filter(|d| d.ases.iter().any(|a| a.sink))
+                            .map(|d| d.available_sink_contexts)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                request.duplex_sinks = game_duplex_sinks(&sinks);
+                if request.duplex_sinks.is_some() {
+                    tracing::info!(
+                        "LE Audio: Game context available: {} first next to the {} Hz microphone",
+                        GAME_DUPLEX_PRESET_ORDER.join(", "),
+                        GAME_DUPLEX_SOURCE_HZ
+                    );
+                }
+            }
+            tracing::info!(
+                "LE Audio: GMAP: not used: {why}; BAP low latency first ({})",
+                request.preset_order.iter().take_while(|n| n.ends_with("_1")).cloned().collect::<Vec<_>>().join(", ")
+            );
             return;
         }
         request.preset_order = gmap_preset_order(&request.preset_order);
@@ -490,6 +553,10 @@ impl LeGroupHooks for TmapGmapHooks {
         }
         request.contexts = contexts;
         if request.conversational {
+            // Low latency is the user's choice: the sinks keep the GMAP
+            // presets next to the microphone (a UGT with the Source feature
+            // declares its 48 kHz sink together with one)
+            request.sinks_follow_microphone = false;
             if infos.iter().all(|(_, i)| i.is_some_and(|i| i.ugt_source())) {
                 if !request.source_preset_exact {
                     request.source_preset_order = gmap_source_preset_order(&request.source_preset_order);
@@ -627,6 +694,20 @@ mod tests {
         let (contexts, note) = game_context(&[d("A", CONTEXT_CONVERSATIONAL), d("B", CONTEXT_MEDIA)]);
         assert_eq!(contexts, CONTEXT_GAME);
         assert_eq!(note.as_deref(), Some("A has no Game context available (0x0002)"));
+    }
+
+    #[test]
+    fn game_duplex_needs_game_on_every_sink() {
+        let duplex = game_duplex_sinks(&[CONTEXT_GAME | CONTEXT_MEDIA, CONTEXT_GAME]).unwrap();
+        assert_eq!((duplex.presets, duplex.contexts), (vec!["48_5_1".to_string(), "48_3_1".to_string()], CONTEXT_GAME));
+        assert_eq!(duplex.source_rate, 16000);
+        assert_eq!(game_duplex_sinks(&[CONTEXT_GAME, CONTEXT_MEDIA | CONTEXT_CONVERSATIONAL]), None);
+        // No device with a sink ASE, or nothing reported
+        assert_eq!(game_duplex_sinks(&[]), None);
+        assert_eq!(game_duplex_sinks(&[0]), None);
+        // Every duplex preset exists in the built-in table, 7.5 ms frames
+        let table = le_audio::presets::PresetTable::new();
+        assert!(GAME_DUPLEX_PRESET_ORDER.iter().all(|n| table.find(n).is_some_and(|p| p.frame_us == 7500)));
     }
 
     #[test]

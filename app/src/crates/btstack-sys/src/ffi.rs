@@ -18,6 +18,7 @@ unsafe extern "C" {
     pub fn bluecaster_timer_start(id: u32, timeout_ms: u32) -> c_int;
     pub fn bluecaster_timer_stop(id: u32);
     pub fn bluecaster_timers_clear();
+    pub fn gap_encryption_key_size(con_handle: u16) -> u8;
 
     // ---- shim.c: transport, dump, link keys, handlers ----
     pub fn bluecaster_hci_init(kind: c_int);
@@ -35,6 +36,7 @@ unsafe extern "C" {
     pub fn bluecaster_hfp_ag_audio_connect(acl_handle: u16) -> u8;
     pub fn bluecaster_hfp_ag_audio_release(acl_handle: u16) -> u8;
     pub fn bluecaster_hfp_ag_remote_codecs(acl_handle: u16, out: *mut u8, max: u8) -> u8;
+    pub fn bluecaster_hfp_ag_send_state(acl_handle: u16, out: *mut u8, max: u8) -> u8;
     pub fn bluecaster_hfp_ag_set_codecs(acl_handle: u16, codecs: *const u8, codecs_nr: u8) -> u8;
     pub fn bluecaster_hfp_ag_set_speaker_gain(acl_handle: u16, gain: u8) -> u8;
     pub fn bluecaster_hfp_ag_set_microphone_gain(acl_handle: u16, gain: u8) -> u8;
@@ -104,12 +106,14 @@ unsafe extern "C" {
     // ---- shim.c: state queries, HCI commands ----
     pub fn bluecaster_acl_state(addr: *const u8, con_handle: *mut u16) -> c_int;
     pub fn bluecaster_cmd_create_connection_cancel(addr: *const u8) -> u8;
+    pub fn bluecaster_secure_next_sdp(addr: *const u8);
     pub fn bluecaster_avdtp_state_for_addr(addr: *const u8, avdtp_cid: *mut u16) -> c_int;
     pub fn bluecaster_avdtp_state_for_cid(avdtp_cid: u16) -> c_int;
     pub fn bluecaster_cmd_set_afh_classification(map: *const u8) -> u8;
     pub fn bluecaster_cmd_read_afh_channel_map(con_handle: u16) -> u8;
     pub fn bluecaster_cmd_read_rssi(con_handle: u16) -> u8;
     pub fn bluecaster_cmd_read_failed_contact_counter(con_handle: u16) -> u8;
+    pub fn bluecaster_cmd_read_clock(con_handle: u16) -> u8;
     pub fn bluecaster_cmd_read_link_quality(con_handle: u16) -> u8;
     pub fn bluecaster_cmd_read_remote_version(con_handle: u16) -> u8;
     pub fn bluecaster_cmd_read_link_supervision_timeout(con_handle: u16) -> u8;
@@ -120,6 +124,7 @@ unsafe extern "C" {
     pub fn bluecaster_acl_role(con_handle: u16) -> c_int;
     pub fn bluecaster_connection_address(con_handle: u16, addr: *mut u8) -> c_int;
     pub fn bluecaster_acl_encryption_key_size(con_handle: u16) -> c_int;
+    pub fn bluecaster_acl_link_known(con_handle: u16) -> c_int;
     pub fn bluecaster_remote_features_query(con_handle: u16);
     pub fn bluecaster_max_acl_data_packet_length() -> u16;
     pub fn bluecaster_cmd_read_bd_addr() -> u8;
@@ -142,6 +147,9 @@ unsafe extern "C" {
     pub fn hci_deinit();
     pub fn l2cap_init();
     pub fn l2cap_deinit();
+    /// build.rs patch_hci_media_flush
+    pub fn bluecaster_enable_media_flush(timeout_ms: u16);
+    pub fn bluecaster_flush_occurred_count() -> u32;
     pub fn sdp_init();
     pub fn sdp_deinit();
 
@@ -225,6 +233,7 @@ pub struct CisParamsC {
 
 // LE (experimental LE Audio)
 unsafe extern "C" {
+    pub fn bluecaster_le_rescan_bonds();
     // ---- shim.c: setup ----
     pub fn bluecaster_le_init() -> c_int;
     pub fn bluecaster_le_deinit(att_server_started: c_int);
@@ -237,6 +246,7 @@ unsafe extern "C" {
     pub fn bluecaster_gap_auto_connection_start(addr_type: u8, addr: *const u8) -> u8;
     pub fn bluecaster_gap_auto_connection_stop_all() -> u8;
     pub fn bluecaster_gap_connection_scan(interval: u16, window: u16);
+    pub fn bluecaster_gap_connection_link(min: u16, max: u16, latency: u16, supervision_timeout: u16);
     pub fn bluecaster_le_supported() -> c_int;
 
     // ---- shim.c: TLV ----
@@ -308,6 +318,7 @@ unsafe extern "C" {
         out_handle: *mut u8,
     ) -> u8;
     pub fn bluecaster_broadcast_advertise_stop(slot: u8) -> u8;
+    pub fn bluecaster_broadcast_set_pa_data(slot: u8, pa: *const u8, pa_len: u16) -> u8;
     #[allow(clippy::too_many_arguments)]
     pub fn bluecaster_big_create(
         big_handle: u8,
@@ -317,6 +328,7 @@ unsafe extern "C" {
         max_transport_latency_ms: u16,
         rtn: u8,
         phy: u8,
+        packing: u8,
         framing: u8,
         code: *const u8,
     ) -> u8;
@@ -339,6 +351,29 @@ unsafe extern "C" {
     pub fn gap_connect_cancel() -> u8;
     pub fn gap_cig_remove(cig_id: u8) -> u8;
     pub fn gap_cis_create(cig_id: u8, cis_con_handles: *mut u16, acl_con_handles: *mut u16) -> u8;
+
+    // ---- shim.c: LE credit based channels ----
+    pub fn bluecaster_cbm_connect(con_handle: u16, psm: u16, out_cid: *mut u16) -> u8;
+    pub fn bluecaster_cbm_send(cid: u16, sdu: *const u8, len: u16) -> u8;
+    pub fn bluecaster_cbm_reset();
+    pub fn bluecaster_le_update_connection(
+        con_handle: u16,
+        interval: u16,
+        latency: u16,
+        timeout: u16,
+        ce_length: u16,
+    ) -> u8;
+    pub fn bluecaster_le_prefer_2m_phy(con_handle: u16) -> u8;
+    pub fn bluecaster_le_set_data_length(con_handle: u16, tx_octets: u8) -> u8;
+    pub fn bluecaster_le_connection_interval(con_handle: u16) -> u16;
+    pub fn l2cap_disconnect(local_cid: u16) -> u8;
+    pub fn bluecaster_l2cap_create_channel(addr: *const u8, psm: u16, mtu: u16, out_cid: *mut u16) -> u8;
+    pub fn bluecaster_l2cap_register_service(psm: u16, mtu: u16) -> u8;
+    pub fn l2cap_unregister_service(psm: u16) -> u8;
+    pub fn l2cap_accept_connection(local_cid: u16);
+    pub fn l2cap_decline_connection(local_cid: u16);
+    pub fn l2cap_request_can_send_now_event(local_cid: u16) -> u8;
+    pub fn l2cap_send(local_cid: u16, data: *const u8, len: u16) -> u8;
 
     // ---- BTstack: HCI ISO ----
     pub fn hci_set_num_iso_packets_to_queue(num_packets: u8);

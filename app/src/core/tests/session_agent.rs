@@ -166,7 +166,7 @@ fn the_core_starts_its_agent_and_a_new_one_after_a_kill() {
     let host = RemoteHost::new(hub.clone());
     let info = hub.wait_agent(WAIT).expect("the hub starts an agent");
     // Two captures at once: the stream's and a microphone uplink's
-    let opts = |rate| CaptureOptions { preferred_rate: Some(rate), fill_silence: false };
+    let opts = |rate| CaptureOptions { preferred_rate: Some(rate), fill_silence: false, raw: false };
     let music = host.open_capture(&Source::TestTone, &opts(48_000)).unwrap();
     let voice = host.open_capture(&Source::TestTone, &opts(16_000)).unwrap();
     let (m, v) = (Arc::new(Mutex::new(Counted::default())), Arc::new(Mutex::new(Counted::default())));
@@ -249,9 +249,13 @@ fn the_headset_microphone_is_written_by_the_agent_and_reopened_after_a_kill() {
     let mut out = host.open_voice(&target, 16_000).unwrap();
     let mut p = out.producer().unwrap();
     let mut next = 1i16;
-    let mut push_for = |ms: u64| {
+    // For `ms`, and at least `samples` of the ramp: a sleep of 7 ms takes
+    // 15.6 ms on a CI runner, which pushes half as many samples in that time
+    let mut push_for = |ms: u64, samples: usize| {
         let until = Instant::now() + Duration::from_millis(ms);
-        while Instant::now() < until {
+        let mut pushed = 0;
+        while Instant::now() < until || pushed < samples {
+            pushed += 120;
             let block: Vec<i16> = (0..120).map(|i| next.wrapping_add(i)).collect();
             next = next.wrapping_add(120);
             // Never waits, agent or none
@@ -261,11 +265,13 @@ fn the_headset_microphone_is_written_by_the_agent_and_reopened_after_a_kill() {
             std::thread::sleep(Duration::from_millis(7));
         }
     };
-    push_for(500);
+    // More than the 60 blocks the new file must start after
+    push_for(500, 120 * 72);
     kill_pid(info.pid);
-    push_for(300);
+    push_for(300, 0);
     wait_for("the next agent", || hub.agent().is_some_and(|a| a.generation == info.generation + 1));
-    push_for(2000);
+    // Two seconds of samples for the new agent, of which the test wants one
+    push_for(2000, 32_000);
     assert_eq!(out.ended(), None);
     drop(out);
     // The new agent's file: at least a second of the ramp, in order

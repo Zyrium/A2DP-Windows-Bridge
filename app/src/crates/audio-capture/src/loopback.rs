@@ -1,5 +1,6 @@
-//! WASAPI loopback capture: a render device (the default one or a chosen
-//! one) or one application's process tree.
+//! WASAPI capture: loopback of a render device (the default one or a
+//! chosen one) or of one application's process tree, or a recording device
+//! (a microphone or line in) as it is.
 //!
 //! Every COM object of a stream lives on the capture thread. The thread is
 //! started by `open` (which waits for it to report the format), parks until
@@ -51,6 +52,8 @@ pub(crate) enum Target {
     Device(Option<String>),
     /// Process loopback of this process and its children
     Process(u32),
+    /// A capture endpoint (microphone, line in), recorded as it is
+    Input(String),
 }
 
 /// HRESULTs that mean the source went away rather than a fault of ours
@@ -82,9 +85,10 @@ impl Opened {
             }
         }
         tracing::debug!(
-            "audio capture: opening {target:?}, preferred rate {:?}, fill silence {}",
+            "audio capture: opening {target:?}, preferred rate {:?}, fill silence {}, raw {}",
             options.preferred_rate,
-            options.fill_silence
+            options.fill_silence,
+            options.raw
         );
         let shared = Arc::new(Shared::default());
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
@@ -177,7 +181,12 @@ fn thread_main(
     let stream = match open_stream(&target, &options) {
         Ok(s) => s,
         Err(e) => {
-            tracing::warn!("audio capture: {e}");
+            // Held exclusively: the caller tries again every second
+            if e.in_exclusive_use() {
+                tracing::debug!("audio capture: {e}");
+            } else {
+                tracing::warn!("audio capture: {e}");
+            }
             let _ = ready.send(Err(e));
             return;
         }
@@ -228,27 +237,34 @@ fn thread_main(
 
 fn open_stream(target: &Target, options: &CaptureOptions) -> Result<Stream, CaptureError> {
     match target {
-        Target::Device(id) => open_device(id.as_deref(), options),
+        Target::Device(id) => open_device(id.as_deref(), Direction::Render, options),
+        Target::Input(id) => open_device(Some(id), Direction::Capture, options),
         Target::Process(pid) => open_process(*pid, options),
     }
 }
 
-/// v1 WasapiCapture::init
-fn open_device(id: Option<&str>, options: &CaptureOptions) -> Result<Stream, CaptureError> {
+/// v1 WasapiCapture::init. `flow`: Render for the loopback of an output
+/// device, Capture for a recording device (recorded as it is, no loopback)
+fn open_device(id: Option<&str>, flow: Direction, options: &CaptureOptions) -> Result<Stream, CaptureError> {
     let enumerator = DeviceEnumerator::new().map_err(|e| CaptureError::from_wasapi("device enumerator", e))?;
     let device = match id {
         Some(id) => enumerator.get_device(id).map_err(|_| CaptureError::DeviceNotFound(id.to_owned()))?,
-        None => enumerator.get_default_device(&Direction::Render).map_err(|_| CaptureError::NoDevice)?,
+        None => enumerator.get_default_device(&flow).map_err(|_| CaptureError::NoDevice)?,
     };
-    if device.get_direction() != Direction::Render {
-        // A microphone's ID: loopback needs an output device
+    if device.get_direction() != flow {
+        // A microphone's ID for loopback, or an output's for recording
         return Err(CaptureError::DeviceNotFound(id.unwrap_or_default().to_owned()));
     }
+    let input = flow == Direction::Capture;
     let name = device.get_friendlyname().unwrap_or_default();
     tracing::debug!(
         "audio capture: device \"{name}\" id {} ({}), state {:?}",
         device.get_id().unwrap_or_default(),
-        if id.is_some() { "chosen" } else { "default render, console role" },
+        match (input, id.is_some()) {
+            (true, _) => "recording device",
+            (false, true) => "chosen",
+            (false, false) => "default render, console role",
+        },
         device.get_state().ok()
     );
 
@@ -276,29 +292,34 @@ fn open_device(id: Option<&str>, options: &CaptureOptions) -> Result<Stream, Cap
         plan.autoconvert,
         BUFFER_HNS / 10_000
     );
-    tracing::info!(
-        "audio capture: loopback of \u{201C}{name}\u{201D}: mix {} Hz {} ch {} bit, capturing {} Hz {:?}{}",
-        mix.get_samplespersec(),
-        mix.get_nchannels(),
-        mix.get_bitspersample(),
-        plan.format.sample_rate,
-        plan.format.sample_format,
-        if plan.autoconvert { " (converted by Windows)" } else { "" }
-    );
-
+    // A recording device as it is (measurements), set before Initialize; a
+    // device without raw processing records as before
+    let set_raw = |client: &wasapi::AudioClient| {
+        if input && options.raw {
+            let raw = wasapi::AudioClientProperties::new().set_option(wasapi::StreamOption::Raw);
+            match client.set_properties(raw) {
+                Ok(()) => tracing::info!("audio capture: raw stream, past Windows' processing"),
+                Err(e) => tracing::info!("audio capture: no raw stream ({e}): Windows' processing stays"),
+            }
+        }
+    };
+    set_raw(&client);
     let events = StreamMode::EventsShared { autoconvert: plan.autoconvert, buffer_duration_hns: BUFFER_HNS };
     let event = match client.initialize_client(&wave, &Direction::Capture, &events) {
         Ok(()) => Some(client.set_get_eventhandle().map_err(|e| CaptureError::from_wasapi("SetEventHandle", e))?),
         Err(e) => {
+            let e = CaptureError::from_wasapi("initializing the audio client", e);
+            // Another app holds the device exclusively: polling mode fails
+            // the same way
+            if e.in_exclusive_use() {
+                return Err(e);
+            }
             // Some drivers do not support event-driven loopback (v1). A
             // failed Initialize can leave the client unusable, so the
             // polling attempt uses a fresh one.
             tracing::warn!("audio capture: event-driven init failed ({e}), trying polling mode");
-            tracing::debug!(
-                "audio capture: event-driven Initialize: {}",
-                CaptureError::from_wasapi("IAudioClient::Initialize", e)
-            );
             client = device.get_iaudioclient().map_err(|e| CaptureError::activation(&e))?;
+            set_raw(&client);
             let polling = StreamMode::PollingShared { autoconvert: plan.autoconvert, buffer_duration_hns: BUFFER_HNS };
             client
                 .initialize_client(&wave, &Direction::Capture, &polling)
@@ -306,6 +327,16 @@ fn open_device(id: Option<&str>, options: &CaptureOptions) -> Result<Stream, Cap
             None
         }
     };
+    tracing::info!(
+        "audio capture: {} \u{201C}{name}\u{201D}: mix {} Hz {} ch {} bit, capturing {} Hz {:?}{}",
+        if input { "recording from" } else { "loopback of" },
+        mix.get_samplespersec(),
+        mix.get_nchannels(),
+        mix.get_bitspersample(),
+        plan.format.sample_rate,
+        plan.format.sample_format,
+        if plan.autoconvert { " (converted by Windows)" } else { "" }
+    );
     let device_period = client.get_device_period();
     tracing::debug!("audio capture: device period (default, min) in 100 ns: {device_period:?}");
     let period = device_period

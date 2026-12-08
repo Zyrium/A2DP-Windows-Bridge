@@ -8,9 +8,10 @@
 # check for that library; nothing then guarantees that it matches.
 #
 # name        commit                                    version
-btstack       51e11ce3692abfe31b4ee3d66cffdeb1ae1626f2  v1.8.3
+btstack       9edb5d82ea6ec4466a393415d65030929330acdf  v1.8.3-39-g9edb5d82e
 fdk-aac       a68a51aa45d86a43c7b228e3d45624af09dcdd8d  v3.0.0
 lhdcv5-enc    3f9d1980fa9c57cdfb78792f9455a7dbac50edda  main
 libldac       eeee1a3f5f8df1282e3a6d297085885fd886737b  android-15.0.0_r36-4-geeee1a3
 libopenaptx   2459ed4686eaef0a19dfa3f330a960813c5f60de  0.2.0
 opus          22244de5a79bd1d6d623c32e72bf1954b56235be  v1.6.1
+ssc-enc       94f1896f1b80830554b0cc8deec47ab04130e19f  main

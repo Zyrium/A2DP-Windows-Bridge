@@ -1,0 +1,311 @@
+//! A codec's own developer overrides, in a tab of its settings on Codecs
+//! (developer mode): AAC's encoder switches, LDAC's and LHDC V5's ABR, LE
+//! Audio's presets. Overrides every codec takes stay on Developer > Codecs.
+//! While one is set, the codec's settings button and its Developer tab
+//! show it in the warning colour.
+
+use gpui_kit::TestSupportExt as _;
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    AnyElement, App, Div, Entity, InteractiveElement as _, IntoElement as _, ParentElement as _, Styled as _, Window,
+    div, px,
+};
+use ipc::Settings;
+use ui_model::i18n::t;
+use ui_model::le_presets;
+use ui_model::t;
+use ui_model::view::developer::{CodecOverrides, MEDIA_PRESETS, MIC_PRESETS, codec_overridden, codec_overrides};
+
+use super::Choice;
+use crate::app;
+use crate::theme::{self, ActivePalette as _};
+
+/// The tabs of a codec's settings dialog
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsTab {
+    #[default]
+    Settings,
+    Developer,
+}
+
+/// The codec's settings have a Developer tab: developer mode, and the
+/// codec has overrides of its own
+pub fn has_tab(card: &str, s: &Settings) -> bool {
+    s.developer_mode && codec_overrides(card).is_some()
+}
+
+/// The tabs over the settings of `card` (None: no Developer tab). The
+/// Developer tab's name is in the warning colour, with a dot, while one of
+/// its overrides is set.
+pub fn tabs(
+    card: &str,
+    current: SettingsTab,
+    s: &Settings,
+    on_select: impl Fn(SettingsTab, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> Option<AnyElement> {
+    if !has_tab(card, s) {
+        return None;
+    }
+    let warn = cx.palette().warn_text;
+    let set = codec_overridden(card, s);
+    let name = t("ui.nav.developer");
+    let developer = if set {
+        Tab::new()
+            .aria_label(name.clone())
+            .child(div().text_color(warn).child(name))
+            .suffix(div().size(px(6.)).rounded_full().bg(warn).ml(theme::S1))
+    } else {
+        Tab::new().label(name)
+    };
+    let index = usize::from(current == SettingsTab::Developer);
+    let bar = TabBar::new("codec-tab-bar")
+        .underline()
+        .selected_index(index)
+        .child(Tab::new().label(t("ui.nav.settings")))
+        .child(developer)
+        .on_click(move |i: &usize, window, cx| {
+            on_select(if *i == 1 { SettingsTab::Developer } else { SettingsTab::Settings }, window, cx);
+        });
+    Some(div().id("codec-settings-tabs").test_support().child(bar).into_any_element())
+}
+
+/// An LC3 preset as a list shows it: "48 kHz · 10 ms · 96 kbps · music
+/// (48_4_1)"
+pub fn preset_label(name: &str) -> String {
+    match le_presets::find(name) {
+        Some(p) => format!("{} \u{b7} {} ({name})", p.label(), t(p.kind_key())),
+        None => name.to_owned(),
+    }
+}
+
+/// A switch saved straight into the settings
+fn toggle(id: &'static str, key: &str, hint: Option<&str>, value: bool, set: fn(&mut Settings, bool), cx: &App) -> Div {
+    super::toggle(
+        id,
+        t(key),
+        hint.map(|h| t(h).into()),
+        value,
+        false,
+        move |v, _, cx| {
+            let v = *v;
+            app::save_settings(move |s| set(s, v), cx);
+        },
+        cx,
+    )
+}
+
+/// The Developer tab of `card`'s settings. `aac_bitrate`: AAC's bit rate
+/// field, kept by the dialog so what is typed stays. `entry`: the LE Audio
+/// headphones the tab was opened for: LC3's tab then shows their own
+/// presets and the ones every device takes as two titled groups.
+pub fn panel(
+    card: &str,
+    s: &Settings,
+    aac_bitrate: Option<&Entity<InputState>>,
+    entry: Option<&ui_model::profile::AudioEntry>,
+    cx: &App,
+) -> Div {
+    let (o, d) = (&s.dev_overrides, &s.dev_debug);
+    let body = div().flex().flex_col().gap(theme::S3).child(super::hint(t("ui.codecs.dev_hint"), cx));
+    match codec_overrides(card) {
+        Some(CodecOverrides::Aac) => body
+            .child(toggle(
+                "dev-aac-latm-v0",
+                "ui.dev.aac_latm_v0",
+                Some("ui.dev.aac_latm_v0_hint"),
+                o.aac_latm_v0,
+                |s, v| s.dev_overrides.aac_latm_v0 = v,
+                cx,
+            ))
+            .child(toggle(
+                "dev-aac-config-bitrate0",
+                "ui.dev.aac_config_bitrate0",
+                Some("ui.dev.aac_config_bitrate0_hint"),
+                o.aac_config_bitrate0,
+                |s, v| s.dev_overrides.aac_config_bitrate0 = v,
+                cx,
+            ))
+            .when_some(aac_bitrate, |d, input| {
+                d.child(super::field(
+                    t("ui.dev.aac_bitrate"),
+                    Some(t("ui.dev.aac_bitrate_hint").into()),
+                    None,
+                    div().w(px(140.)).child(Input::new(input).aria_label(t("ui.dev.aac_bitrate"))),
+                    cx,
+                ))
+            })
+            .child(toggle(
+                "dev-aac-no-peak",
+                "ui.dev.aac_no_peak",
+                None,
+                o.aac_no_peak,
+                |s, v| s.dev_overrides.aac_no_peak = v,
+                cx,
+            ))
+            .child(toggle(
+                "dev-aac-no-afterburner",
+                "ui.dev.aac_no_afterburner",
+                None,
+                o.aac_no_afterburner,
+                |s, v| s.dev_overrides.aac_no_afterburner = v,
+                cx,
+            )),
+        Some(CodecOverrides::Abr) => body.child(toggle(
+            "dev-abr-extended",
+            "ui.dev.abr_extended",
+            Some("ui.dev.abr_extended_hint"),
+            o.abr_extended,
+            |s, v| s.dev_overrides.abr_extended = v,
+            cx,
+        )),
+        Some(CodecOverrides::Le) => {
+            let presets = |names: &[&str]| -> Vec<Choice<String>> {
+                std::iter::once(Choice::new(String::new(), t("codec.auto")))
+                    .chain(names.iter().map(|n| Choice::new((*n).to_owned(), preset_label(n))))
+                    .collect()
+            };
+            let select = |id: &'static str, key: &str, value: &str, names: &[&str], set: fn(&mut Settings, String)| {
+                super::field(
+                    t(key),
+                    None,
+                    None,
+                    super::select_labelled(
+                        id,
+                        t(key),
+                        &value.to_owned(),
+                        presets(names),
+                        false,
+                        move |v: &String, _, cx| {
+                            let v = v.clone();
+                            app::save_settings(move |s| set(s, v), cx);
+                        },
+                    ),
+                    cx,
+                )
+            };
+            let everyone = div()
+                .flex()
+                .flex_col()
+                .gap(theme::S3)
+                .child(select(
+                    "dev-le-media-preset",
+                    "ui.dev.le_media_preset",
+                    &d.le_media_preset,
+                    &MEDIA_PRESETS,
+                    |s, v| {
+                        s.dev_debug.le_media_preset = v;
+                    },
+                ))
+                .child(select("dev-le-mic-preset", "ui.dev.le_mic_preset", &d.le_mic_preset, &MIC_PRESETS, |s, v| {
+                    s.dev_debug.le_mic_preset = v;
+                }))
+                // Both presets: the media one with the Game context next to
+                // the microphone's (issue #743)
+                .child(super::toggle(
+                    "dev-le-game-context",
+                    t("ui.dev.le_game_context"),
+                    Some(t("ui.dev.le_game_context_hint").into()),
+                    d.le_game_context,
+                    d.le_media_preset.trim().is_empty() || d.le_mic_preset.trim().is_empty(),
+                    |v: &bool, _, cx| {
+                        let v = *v;
+                        app::save_settings(move |s| s.dev_debug.le_game_context = v, cx);
+                    },
+                    cx,
+                ));
+            let body = body.child(super::hint(t("ui.codecs.dev_le_hint"), cx));
+            match entry.filter(|e| e.le_audio) {
+                // Theirs, then everyone's: each group under its own title
+                Some(e) => body
+                    .child(
+                        super::section(t!("ui.codecs.dev_le_device_title", e.name.clone()), None, cx)
+                            .child(super::hint(t("ui.codecs.dev_le_device_hint"), cx))
+                            .child(device_le_rows(e, cx)),
+                    )
+                    .child(
+                        super::section(t("ui.codecs.dev_le_all_title"), None, cx)
+                            .child(super::hint(t("ui.codecs.dev_le_all_hint"), cx))
+                            .child(everyone),
+                    ),
+                None => body.child(everyone),
+            }
+        }
+        None => body,
+    }
+}
+
+/// The presets of the headphones of `entry` in LC3's Developer tab, kept in
+/// their profile and taken before the ones every device takes (music, music
+/// while the microphone runs, the microphone; the Game context next to the
+/// microphone). Offered: what the headphones allowed at their last stream,
+/// else every preset.
+fn device_le_rows(entry: &ui_model::profile::AudioEntry, cx: &App) -> Div {
+    // No profile yet: Auto everywhere (the first choice makes one)
+    let p = entry.profile.clone().unwrap_or_else(ui_model::profile::new_profile);
+    let (sinks, mics, _) = le_presets::choices(&entry.device);
+    let presets = |names: &[&str], value: &str| -> Vec<Choice<String>> {
+        let mut list: Vec<Choice<String>> = std::iter::once(Choice::new(String::new(), t("codec.auto")))
+            .chain(names.iter().map(|n| Choice::new((*n).to_owned(), preset_label(n))))
+            .collect();
+        // One saved that the headphones no longer list stays shown
+        if !value.is_empty() && !names.contains(&value) {
+            list.push(Choice::new(value.to_owned(), preset_label(value)));
+        }
+        list
+    };
+    let select = |id: &'static str, key: &str, value: &str, names: &[&str], set: fn(&mut ipc::Profile, String)| {
+        let entry = entry.clone();
+        super::field(
+            t(key),
+            None,
+            None,
+            super::select_labelled(
+                id,
+                t(key),
+                &value.to_owned(),
+                presets(names, value),
+                false,
+                move |v: &String, _, cx| {
+                    let v = v.clone();
+                    crate::screens::codecs::save_entry(&entry, move |p| set(p, v), cx).detach();
+                },
+            ),
+            cx,
+        )
+    };
+    // Greyed until both presets are set, as the switch every device takes
+    let game = {
+        let entry = entry.clone();
+        super::toggle(
+            "dev-le-device-call-game",
+            t("ui.dev.le_game_context"),
+            Some(t("ui.dev.le_game_context_hint").into()),
+            p.le_call_game,
+            p.le_call_preset.is_empty() || p.le_mic_preset.is_empty(),
+            move |v, _, cx| {
+                let v = *v;
+                crate::screens::codecs::save_entry(&entry, move |p| p.le_call_game = v, cx).detach();
+            },
+            cx,
+        )
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap(theme::S3)
+        .child(select("dev-le-device-preset", "ui.dev.le_media_preset", &p.le_preset, &sinks, |p, v| p.le_preset = v))
+        .child(select(
+            "dev-le-device-call-preset",
+            "ui.codecs.dev_le_device_call_preset",
+            &p.le_call_preset,
+            &sinks,
+            |p, v| p.le_call_preset = v,
+        ))
+        .child(select("dev-le-device-mic-preset", "ui.dev.le_mic_preset", &p.le_mic_preset, &mics, |p, v| {
+            p.le_mic_preset = v
+        }))
+        .child(game)
+}

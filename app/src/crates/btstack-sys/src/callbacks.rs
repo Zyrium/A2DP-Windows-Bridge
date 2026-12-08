@@ -151,6 +151,14 @@ extern "C" fn bluecaster_rs_on_timer(id: u32) {
     guard((), || {
         let stack = Stack::new();
         tracing::trace!(target: "btstack", "timer {id} fired");
+        if id == crate::consts::TIMER_ENCRYPTION_GATE {
+            crate::transport::gate_timeout();
+            return;
+        }
+        if id == crate::consts::TIMER_EARLY_ACL {
+            crate::transport::early_timeout();
+            return;
+        }
         if dispatch(&stack, Pending::Timer(id)) {
             drain_pending(&stack);
         }
@@ -271,7 +279,9 @@ extern "C" fn bluecaster_rs_log_message(level: c_int, message: *const c_char) {
             2 if is_sco_completion_noise(&text) => tracing::trace!(target: "btstack", "{text}"),
             2 => tracing::warn!(target: "btstack", "{text}"),
             3 => tracing::info!(target: "btstack", "{}", text.trim_end()),
-            1 if from_chipset_driver(&text) => tracing::info!(target: "btstack", "{text}"),
+            1 if from_chipset_driver(&text) || from_bluecaster_patch(&text) => {
+                tracing::info!(target: "btstack", "{text}")
+            }
             1 => tracing::debug!(target: "btstack", "{text}"),
             _ => tracing::trace!(target: "btstack", "{text}"),
         }
@@ -340,6 +350,13 @@ pub(crate) fn from_chipset_driver(msg: &str) -> bool {
         (Some(chip), Some(sep)) => chip < sep,
         _ => false,
     }
+}
+
+/// An info line that build.rs's patches of BTstack add ("hci.c.4680:
+/// BlueCaster: the controller dropped stale audio ..."): rare, and what
+/// tells whether media flush acted, so at the default level too
+pub(crate) fn from_bluecaster_patch(msg: &str) -> bool {
+    msg.split_once(": ").is_some_and(|(_, rest)| rest.starts_with("BlueCaster: "))
 }
 
 // ---- Link key store ----

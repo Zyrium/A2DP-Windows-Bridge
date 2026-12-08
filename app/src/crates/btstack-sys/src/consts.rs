@@ -74,6 +74,7 @@ pub const HCI_EVENT_A2DP_META: u8 = 0xF0;
 
 // ---- RFCOMM, SDP client ----
 /// Packet type of an RFCOMM channel's data
+pub const L2CAP_DATA_PACKET: u8 = 0x06;
 pub const RFCOMM_DATA_PACKET: u8 = 0x07;
 pub const RFCOMM_EVENT_CHANNEL_OPENED: u8 = 0x80;
 pub const RFCOMM_EVENT_CHANNEL_CLOSED: u8 = 0x81;
@@ -89,6 +90,7 @@ pub const HCI_OPCODE_READ_BD_ADDR: u16 = 0x1009;
 pub const HCI_OPCODE_READ_RSSI: u16 = 0x1405;
 pub const HCI_OPCODE_READ_AFH_CHANNEL_MAP: u16 = 0x1406;
 pub const HCI_OPCODE_READ_FAILED_CONTACT_COUNTER: u16 = 0x1401;
+pub const HCI_OPCODE_READ_CLOCK: u16 = 0x1407;
 pub const HCI_OPCODE_READ_LINK_QUALITY: u16 = 0x1403;
 pub const HCI_OPCODE_READ_LINK_SUPERVISION_TIMEOUT: u16 = 0x0C36;
 pub const HCI_OPCODE_READ_REMOTE_VERSION_INFORMATION: u16 = 0x041D;
@@ -208,6 +210,14 @@ pub const COMPANY_ID_REALTEK: u16 = 0x005D;
 /// bt-host's other ids: 1 AFH, 2 playback)
 pub const TIMER_LE: u32 = 3;
 
+/// Timer id btstack-sys keeps for itself: the time limit of a channel
+/// request held until its link is encrypted (never reaches the app)
+pub const TIMER_ENCRYPTION_GATE: u32 = 15;
+
+/// Timer id btstack-sys keeps for itself: the time limit of ACL data held
+/// until its connection is known (never reaches the app)
+pub const TIMER_EARLY_ACL: u32 = 14;
+
 /// The LE controller commands' OGF (opcode >> 10)
 pub const OGF_LE_CONTROLLER: u16 = 0x08;
 pub const HCI_OPCODE_READ_LOCAL_SUPPORTED_COMMANDS: u16 = 0x1002;
@@ -230,6 +240,26 @@ pub const HCI_EVENT_ENCRYPTION_CHANGE_V2: u8 = 0x59;
 /// handle (2), stream index, group complete
 pub const HCI_EVENT_CIS_CAN_SEND_NOW: u8 = 0x6C;
 pub const HCI_EVENT_BIS_CAN_SEND_NOW: u8 = 0x6B;
+
+/// Classic ([`crate::Source::L2capClassic`]): status, address, connection,
+/// PSM, local cid, remote cid, local MTU, remote MTU, flush timeout,
+/// incoming, mode, FCS
+pub const L2CAP_EVENT_CHANNEL_OPENED: u8 = 0x70;
+/// [`crate::Stack::l2cap_register_service`] of a PSM registered already
+pub const L2CAP_SERVICE_ALREADY_REGISTERED: u8 = 0x6B;
+/// To the channel's handler ([`crate::Source::L2capCbm`],
+/// [`crate::Source::L2capClassic`]): local cid
+pub const L2CAP_EVENT_CHANNEL_CLOSED: u8 = 0x71;
+/// A device opens a channel to a registered PSM: address, connection, PSM,
+/// local cid, remote cid
+pub const L2CAP_EVENT_INCOMING_CONNECTION: u8 = 0x72;
+/// After [`crate::Stack::l2cap_request_can_send_now`]: local cid
+pub const L2CAP_EVENT_CAN_SEND_NOW: u8 = 0x79;
+/// The SDU given to [`crate::Stack::cbm_send`] went out: local cid
+pub const L2CAP_EVENT_PACKET_SENT: u8 = 0x7A;
+/// Status, address type, address, connection, incoming, PSM, local cid,
+/// remote cid, local MTU, remote MTU
+pub const L2CAP_EVENT_CBM_CHANNEL_OPENED: u8 = 0x7D;
 
 pub const GATT_EVENT_QUERY_COMPLETE: u8 = 0xA0;
 pub const GATT_EVENT_SERVICE_QUERY_RESULT: u8 = 0xA1;
@@ -326,6 +356,7 @@ pub const ERROR_CODE_UNKNOWN_CONNECTION_IDENTIFIER: u8 = 0x02;
 pub const ERROR_CODE_MEMORY_CAPACITY_EXCEEDED: u8 = 0x07;
 pub const ERROR_CODE_ACL_CONNECTION_ALREADY_EXISTS: u8 = 0x0B;
 pub const ERROR_CODE_CONNECTION_TERMINATED_BY_LOCAL_HOST: u8 = 0x16;
+pub const ERROR_CODE_CONNECTION_FAILED_TO_BE_ESTABLISHED: u8 = 0x3E;
 pub const BTSTACK_BUSY: u8 = 0x55;
 pub const BTSTACK_MEMORY_ALLOC_FAILED: u8 = 0x56;
 pub const BTSTACK_ACL_BUFFERS_FULL: u8 = 0x57;

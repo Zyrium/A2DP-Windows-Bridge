@@ -8,6 +8,7 @@ members = [
     "app/src/crates/fdkaac-sys",
     "app/src/crates/lhdcv5-sys",
     "app/src/crates/opus-sys",
+    "app/src/crates/ssc-sys",
     "app/src/crates/lc3-sys",
     "app/src/crates/win-sys",
     "app/src/crates/hci-transport",
@@ -21,13 +22,17 @@ members = [
     "app/src/crates/ipc",
     "app/src/crates/voice-link",
     "app/src/crates/dsp",
+    "app/src/crates/test-signal",
     "app/src/crates/hid-input",
     "app/src/crates/input-helper",
     "app/src/crates/pcm-link",
     "app/src/crates/session-host",
     "app/src/core",
     "app/src/driver",
-    "app/src/ui/src-tauri",
+    "app/src/ui",
+    "app/src/crates/ui-model",
+    "app/src/crates/ui-host",
+    "tools/sign-update",
 ]
 # Vendored aptX Adaptive encoder: a path dependency of codec, kept out of the
 # workspace (its unit tests read upstream's reference vectors, not vendored).
@@ -35,7 +40,7 @@ members = [
 exclude = ["app/src/crates/aptx-adaptive", "app/src/crates/nusb"]
 
 [workspace.package]
-version = "3.0.4"
+version = "3.1.3"
 edition = "2024"
 rust-version = "1.90"
 license = "Apache-2.0 OR MIT"
@@ -61,10 +66,13 @@ lc3-sys = { path = "app/src/crates/lc3-sys" }
 aptx-adaptive = { path = "app/src/crates/aptx-adaptive" }
 voice-link = { path = "app/src/crates/voice-link" }
 dsp = { path = "app/src/crates/dsp" }
+test-signal = { path = "app/src/crates/test-signal" }
 hid-input = { path = "app/src/crates/hid-input" }
 input-helper = { path = "app/src/crates/input-helper" }
 pcm-link = { path = "app/src/crates/pcm-link" }
 session-host = { path = "app/src/crates/session-host" }
+ui-model = { path = "app/src/crates/ui-model" }
+ui-host = { path = "app/src/crates/ui-host" }
 
 cc = "1.2"
 tracing = "0.1"

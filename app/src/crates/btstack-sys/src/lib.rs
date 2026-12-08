@@ -31,6 +31,8 @@ mod att;
 mod callbacks;
 pub mod consts;
 mod ctkd;
+mod early_acl;
+mod encryption_gate;
 pub mod events;
 mod ffi;
 mod le;
@@ -48,7 +50,7 @@ pub use stack::{AclState, AvdtpState, HciState, Stack};
 pub use timer_resolution::HighTimerResolution;
 pub use transport::{
     ControlData, ControlKind, ControlRecipient, ControlRequest, HciBackend, LE_HIDDEN_COMMAND_BITS,
-    LE_SUPPORTED_FEATURE, Upstream, UsbDescriptors, expect_transport_loss, le_hidden_command_complete,
+    LE_SUPPORTED_FEATURE, Upstream, UpstreamTap, UsbDescriptors, expect_transport_loss, le_hidden_command_complete,
     le_hidden_intercept, le_hidden_patch_event,
 };
 
@@ -95,6 +97,13 @@ pub enum Source {
     /// HID host events (HCI_EVENT_HID_META: connections, descriptors and
     /// input reports), after [`Stack::hid_host_init`]
     Hid,
+    /// LE credit based channels ([`Stack::cbm_connect`]): channel opened,
+    /// SDU sent, channel closed (L2CAP_EVENT_*)
+    L2capCbm,
+    /// Classic L2CAP channels ([`Stack::l2cap_create_channel`],
+    /// [`Stack::l2cap_register_service`]): their events, and their data
+    /// (L2CAP_DATA_PACKET, channel = local cid)
+    L2capClassic,
 }
 
 impl Source {
@@ -115,6 +124,8 @@ impl Source {
             13 => Source::SdpServices,
             14 => Source::Sco,
             15 => Source::Hid,
+            16 => Source::L2capCbm,
+            17 => Source::L2capClassic,
             _ => Source::Hci,
         }
     }
@@ -158,6 +169,28 @@ pub trait LinkKeyStore {
     fn delete(&mut self, addr: &[u8; 6]);
     /// Entry `index` in storage order, for BTstack's iterator
     fn at(&self, index: usize) -> Option<([u8; 6], [u8; 16], i32)>;
+    /// Keeps the classic key an LE pairing just replaced
+    /// ([`crate::ctkd`]), for when the device turns out to still use it
+    fn keep_replaced(&mut self, _addr: &[u8; 6], _key: &[u8; 16], _key_type: i32) {}
+    /// The key [`keep_replaced`](Self::keep_replaced) kept for `addr`,
+    /// removed from where it was kept
+    fn take_replaced(&mut self, _addr: &[u8; 6]) -> Option<([u8; 16], i32)> {
+        None
+    }
+    /// Marks `addr`'s stored key as derived from an LE pairing
+    /// ([`crate::ctkd`]); a key [`put`](Self::put) later is not
+    fn mark_from_le(&mut self, _addr: &[u8; 6]) {}
+    /// Whether `addr`'s stored key is one an LE pairing derived
+    fn is_from_le(&mut self, _addr: &[u8; 6]) -> bool {
+        false
+    }
+    /// Remembers that `addr` turned down the key an LE pairing derived:
+    /// later LE pairings leave its classic key alone
+    fn refuse_from_le(&mut self, _addr: &[u8; 6]) {}
+    /// Whether `addr` turned down a key an LE pairing derived
+    fn refuses_from_le(&mut self, _addr: &[u8; 6]) -> bool {
+        false
+    }
 }
 
 /// Keeps BTstack's LE TLV (the LE bonds of le_device_db_tlv, the GATT

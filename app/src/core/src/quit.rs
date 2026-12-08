@@ -36,8 +36,8 @@ pub fn old_core_running() -> bool {
     win_sys::single_instance::is_held(&ipc::old_core_mutex_name())
 }
 
-/// Opens the first of `names` that exists
-async fn open_first(names: &[String]) -> std::io::Result<NamedPipeClient> {
+/// Opens the first of `names` that exists (also crate::resync)
+pub(crate) async fn open_first(names: &[String]) -> std::io::Result<NamedPipeClient> {
     let mut last = std::io::Error::from(std::io::ErrorKind::NotFound);
     for name in names {
         loop {

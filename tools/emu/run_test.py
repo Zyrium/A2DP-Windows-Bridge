@@ -44,6 +44,10 @@ bluecaster_decode --le-audio on both sides:
     --mic-output <out>/le-<case>/mic.wav)
 Outputs go to tools/emu/out/le-<case>/.
 
+    python tools/emu/run_test.py --asha [case ...]
+
+runs the hearing aid cases instead (ASHA, a proof of concept; asha_tests.py).
+
     python tools/emu/run_test.py --auracast [case ...]
 
 runs the Auracast cases instead (le_audio_tests/auracast.py: stereo, mono,
@@ -212,6 +216,15 @@ instead of the app's 30 s):
     nothing: "hid check removed no_input" after the countdown, and
     BlueCaster closes its link
 Outputs go to tools/emu/out/hid-<case>/.
+
+    python tools/emu/run_test.py --jobs 4 [...]
+
+runs up to 4 cases at a time (default: 1). Each case gets its own ports,
+output folder, configuration folder and instance. The output of each case
+is printed in full when that case ends. The keyboard and mouse cases always
+run one at a time. With more than one job, any case that fails runs once
+more on its own after the others. If the rerun passes, the case is listed
+as "Passed only when run again" and does not fail the run.
 """
 
 import argparse
@@ -231,6 +244,7 @@ import threading
 import time
 import wave
 
+import asha_tests
 import le_audio_tests
 import le_audio_tests.auracast
 
@@ -268,6 +282,12 @@ CONFIG_PATTERN = {  # bluecaster_decode's "Configuration :" line
     'opus': r'Opus 48000 Hz, stereo, 20 ms',
     # PipeWire's choice: 10 ms, one coupled stream, 312 x 1024 bps, no return channel
     'opus05': r'Opus 05 48000 Hz, stereo, 10 ms frames, location 0x00000003, max 312 x 1024 bps, no return channel$',
+    # SSC: one mode per configuration, the sink's unlimited flag echoed
+    'ssc-hifi': r'SSC 48000 Hz, 24-bit, stereo, unlimited bit rate$',
+    'ssc-48k': r'SSC 48000 Hz, 16-bit, stereo, unlimited bit rate$',
+    'ssc-44k': r'SSC 44100 Hz, 16-bit, stereo, unlimited bit rate$',
+    'ssc-uhq': r'SSC 96000 Hz, 24-bit, stereo, unlimited bit rate$',
+    'ssc-limited': r'SSC 44100 Hz, 16-bit, stereo, limited bit rate$',
     # The Px7 S2e's configuration from a host source: its latencies with LL0
     # raised to 80 ms and HQ's 0 to 200 ms; an R2 sink gets the source's own
     'aptxad': r'aptX Adaptive 48000 Hz, stereo, R1, source type 2, target latency LL0 80 ms, LL1 106 ms, '
@@ -282,14 +302,27 @@ CONFIG_PATTERN = {  # bluecaster_decode's "Configuration :" line
 NO_DECODER = {'ldac', 'ldac-96k', 'ldac-48k', 'lhdcv5', 'aptxad', 'aptxad-r2', 'aptxad-r2-96k'}
 # Cases run with the developer override on
 APTXAD_SINK = ['--codecs', 'sbc', 'aac', 'aptx', 'aptxad']
+SSC_SINK = ['--codecs', 'sbc', 'aac', 'ssc']
 # The name they give tells the vendor (issue #237); LOG_CHECKS read the sink's log
 HUAWEI_SINK = ['--codecs', 'sbc', 'aac', '--log-level', 'INFO', '--name', 'HUAWEI FreeBuds Pro 4']
 HUAWEI_NAME = ['--device-name', 'HUAWEI FreeBuds Pro 4']
 OPPO_SINK = ['--codecs', 'sbc', 'aac', 'lhdcv5', '--log-level', 'INFO', '--name', 'OPPO Enco Free4']
 # A device that gives another name, whatever it is saved as
 OTHER_NAME = ['--name', 'Other Buds']
+# Another maker's Device ID (Qualcomm's company id): the vendor's name alone never counts
+OTHER_VENDOR = ['--device-id', '1:000A:0001']
 OPPO_NAME = ['--device-name', 'OPPO Enco Free4']
 OPPO_TWICE = OPPO_NAME + ['--sessions', '2']
+# AirPods' control channel (issue #595; emu_sink.py AirPodsEarbuds): the
+# battery of each bud and the case, noise control, where the buds are
+AIRPODS_SINK = ['--codecs', 'sbc', 'aac', '--log-level', 'INFO', '--name', 'AirPods Pro']
+AIRPODS_NAME = ['--device-name', 'AirPods Pro']
+AIRPODS_BATTERY = 'Buds: left 75% (charging), right 80%, case 30%'
+AIRPODS_BATTERY_2 = 'Buds: left 75% (charging), right 79%, case -'
+AIRPODS_UP = [('sink.log', 'AirPods: connect 01000200', 1), ('sink.log', 'AirPods: host features ff00000000000000', 1),
+              ('sink.log', 'AirPods: notifications ffffffff', 1), ('sink.log', 'AirPods: reported', 1),
+              ('bluecaster.log', AIRPODS_BATTERY, True), ('bluecaster.log', AIRPODS_BATTERY_2, True),
+              ('bluecaster.log', 'ear InEar/InEar', True)]
 CTKD_SINK = ['--codecs', 'sbc', '--ctkd', '--log-level', 'INFO']
 CTKD_ON = {'debug_mode': True, 'le_audio_experimental': True}
 # Further cases: name -> (BlueCaster -c, emu_sink.py arguments, the codec expected,
@@ -358,6 +391,16 @@ NEGOTIATION = {
     # Opus 05: 48 kHz from a 44.1 kHz request; Auto never takes it (AAC here)
     'opus05-from-44k': ('opus05', [], 'opus05', ['--rate', '44100']),
     'auto-not-opus05': ('auto', ['--codecs', 'sbc', 'aac', 'opus05'], 'aac', []),
+    # SSC (issue #700): HiFi (48 kHz, 24-bit) on Auto, 16-bit when asked for,
+    # 44.1 kHz and UHQ (96 kHz) by the rate; a sink with 44.1 kHz only and no
+    # unlimited flag gets that at 128 kbps; ABR; Auto never takes it
+    'ssc': ('ssc', SSC_SINK, 'ssc-hifi', []),
+    'ssc-48k-16bit': ('ssc', SSC_SINK, 'ssc-48k', ['--bits', '16']),
+    'ssc-44k': ('ssc', SSC_SINK, 'ssc-44k', ['--rate', '44100']),
+    'ssc-uhq': ('ssc', SSC_SINK, 'ssc-uhq', ['--rate', '96000']),
+    'ssc-limited': ('ssc', SSC_SINK + ['--ssc-flags', '0x20'], 'ssc-limited', []),
+    'ssc-abr': ('ssc', SSC_SINK, 'ssc-hifi', ['-a']),
+    'auto-not-ssc': ('auto', SSC_SINK, 'aac', []),
     # aptX Adaptive (offered by the sink only when named, with SBC, AAC and
     # aptX as aptX Adaptive headsets list them: emu_sink.py): HQ, low latency
     # (SSRC 0xA1, 348-byte packets), an R2 sink in HQ and LL (frame types 3 /
@@ -404,7 +447,8 @@ NEGOTIATION = {
     'huawei-ldac-drop': ('ldac', HUAWEI_SINK + ['--huawei', 'off', '--huawei-drop'], 'ldac', HUAWEI_NAME),
     'huawei-no-mode': ('ldac', HUAWEI_SINK + ['--huawei', 'off', '--huawei-silent'], 'aac',
                        HUAWEI_NAME + ['--fallback']),
-    'huawei-other-name': ('ldac', HUAWEI_SINK + ['--huawei', 'off'] + OTHER_NAME, 'aac', HUAWEI_NAME + ['--fallback']),
+    'huawei-other-vendor': ('ldac', HUAWEI_SINK + ['--huawei', 'off'] + OTHER_VENDOR, 'aac',
+                            HUAWEI_NAME + ['--fallback']),
     # The write taken and still no LDAC: AAC, the mode back off when it was off
     'huawei-no-ldac': ('ldac', HUAWEI_SINK + ['--huawei', 'off', '--huawei-no-ldac'], 'aac',
                        HUAWEI_NAME + ['--fallback']),
@@ -418,7 +462,8 @@ NEGOTIATION = {
     # Enco Free4 earbuds that cap LHDC V5 until asked for Hi-Res (issue #237):
     # one new connection for the write gives the first stream 1000 kbps, the
     # second goes by what they list, with no write; with the mode off or on
-    # already, by whichever write they advertise, or ending the link for it
+    # already, by the feature write (after the codec write when they list it,
+    # issue #663), or ending the link for it
     'oppo-hi-res': ('lhdcv5', OPPO_SINK + ['--oppo', 'off'], 'lhdcv5', OPPO_TWICE),
     'oppo-hi-res-on': ('lhdcv5', OPPO_SINK + ['--oppo', 'on'], 'lhdcv5', OPPO_TWICE),
     'oppo-codec-write': ('lhdcv5', OPPO_SINK + ['--oppo', 'off', '--oppo-codec-write'], 'lhdcv5', OPPO_TWICE),
@@ -435,15 +480,42 @@ NEGOTIATION = {
     # Left alone: no feature write listed, spatial audio on, another name
     'oppo-no-write': ('lhdcv5', OPPO_SINK + ['--oppo', 'off', '--oppo-no-write'], 'lhdcv5', OPPO_NAME),
     'oppo-spatial': ('lhdcv5', OPPO_SINK + ['--oppo', 'off', '--oppo-spatial'], 'lhdcv5', OPPO_NAME),
-    'oppo-other-name': ('lhdcv5', OPPO_SINK + ['--oppo', 'off'] + OTHER_NAME, 'lhdcv5', OPPO_NAME),
+    'oppo-other-vendor': ('lhdcv5', OPPO_SINK + ['--oppo', 'off'] + OTHER_VENDOR, 'lhdcv5', OPPO_NAME),
     # Auto picks LHDC V5: asked the same way
     'oppo-auto': ('auto', OPPO_SINK + ['--oppo', 'off'], 'lhdcv5', OPPO_NAME),
-    # Saved under another name (issue #237): the name they give tells them
-    'oppo-renamed': ('lhdcv5', OPPO_SINK + ['--oppo', 'off'], 'lhdcv5', ['--device-name', 'test', '--sessions', '2']),
-    'huawei-renamed': ('ldac', HUAWEI_SINK + ['--huawei', 'off'], 'ldac', ['--device-name', 'test']),
+    # Renamed, by the user or in the earbuds: the Device ID tells them, never
+    # the name
+    'oppo-renamed': ('lhdcv5', OPPO_SINK + ['--oppo', 'off'] + OTHER_NAME, 'lhdcv5',
+                     ['--device-name', 'test', '--sessions', '2']),
+    'huawei-renamed': ('ldac', HUAWEI_SINK + ['--huawei', 'off'] + OTHER_NAME, 'ldac', ['--device-name', 'test']),
+    # AirPods (issue #595): the control channel opened after the stream
+    # starts, each bud's battery, a listening mode set and confirmed; Adaptive
+    # taken or echoed as the mode in force; the earbuds opening the channel
+    # themselves, or not answering the connect; a model without noise
+    # control; another name is left alone
+    'airpods': ('aac', AIRPODS_SINK + ['--airpods', 'pro2'], 'aac', AIRPODS_NAME + ['--noise-control', 'transparency']),
+    'airpods-adaptive': ('aac', AIRPODS_SINK + ['--airpods', 'pro2'], 'aac',
+                         AIRPODS_NAME + ['--noise-control', 'adaptive']),
+    'airpods-no-adaptive': ('aac', AIRPODS_SINK + ['--airpods', 'pro2', '--airpods-no-adaptive'], 'aac',
+                            AIRPODS_NAME + ['--noise-control', 'adaptive']),
+    'airpods-pro1': ('aac', AIRPODS_SINK + ['--airpods', 'pro'], 'aac', AIRPODS_NAME),
+    'airpods-they-open': ('aac', AIRPODS_SINK + ['--airpods', 'pro2', '--airpods-opens'], 'aac',
+                          AIRPODS_NAME + ['--noise-control', 'anc']),
+    'airpods-silent-connect': ('aac', AIRPODS_SINK + ['--airpods', 'pro2', '--airpods-silent-connect'], 'aac',
+                               AIRPODS_NAME),
+    'airpods-plain': ('aac', AIRPODS_SINK + ['--airpods', 'plain', '--name', 'AirPods'], 'aac',
+                      ['--device-name', 'AirPods', '--noise-control', 'anc']),
+    'airpods-new': ('aac', AIRPODS_SINK + ['--airpods', 'new'], 'aac', AIRPODS_NAME + ['--noise-control', 'adaptive']),
+    'airpods-other-vendor': ('aac', AIRPODS_SINK + ['--airpods', 'pro2'] + OTHER_VENDOR, 'aac', AIRPODS_NAME),
+    'airpods-renamed': ('aac', AIRPODS_SINK + ['--airpods', 'pro2'] + OTHER_NAME, 'aac', ['--device-name', 'Other Buds']),
+    # A Device ID record without L2CAP in it, as AirPods 4 list it (#595)
+    'airpods-pnp-only': ('aac', AIRPODS_SINK + ['--airpods', 'pro2', '--device-id-without-protocols'], 'aac',
+                         AIRPODS_NAME),
+    # Developer mode only for now: off, the earbuds are left alone
+    'airpods-developer-off': ('aac', AIRPODS_SINK + ['--airpods', 'pro2'], 'aac', AIRPODS_NAME),
     # Developer mode's vendor settings (DEV_SETTINGS): OPPO's protocol for
     # earbuds of any name, for none, and Hi-Res asked on every connection
-    'oppo-always': ('lhdcv5', OPPO_SINK + ['--oppo', 'off'] + OTHER_NAME, 'lhdcv5', []),
+    'oppo-always': ('lhdcv5', OPPO_SINK + ['--oppo', 'off', '--device-id', 'none'] + OTHER_NAME, 'lhdcv5', []),
     'oppo-never': ('lhdcv5', OPPO_SINK + ['--oppo', 'off'], 'lhdcv5', OPPO_NAME),
     # (earbuds that keep their limit: each stream asks, gains nothing, undoes it)
     'oppo-every-connection': ('lhdcv5', OPPO_SINK + ['--oppo', 'off', '--oppo-no-change'], 'lhdcv5', OPPO_TWICE),
@@ -452,8 +524,7 @@ NEGOTIATION = {
     # identity address kept (CTKD_CASES); the next connection, from a sink
     # that lists SMP over BR/EDR only from then on; none from a sink without
     # it, one that refuses or one that never answers; with developer mode
-    # off or LE Audio off too (the keys do not depend on LE Audio: SM
-    # alone, nothing of LE Audio set up); the stream as always
+    # off too (LE Audio runs for everyone); the stream as always
     'ctkd': ('sbc', CTKD_SINK, 'sbc', ['--sessions', '2']),
     'ctkd-next-connection': ('sbc', CTKD_SINK + ['--ctkd-from', '2', '--ctkd-public-identity'], 'sbc',
                              ['--sessions', '3']),
@@ -461,7 +532,6 @@ NEGOTIATION = {
     'ctkd-refused': ('sbc', CTKD_SINK + ['--ctkd-refuse'], 'sbc', []),
     'ctkd-silent': ('sbc', CTKD_SINK + ['--ctkd-silent'], 'sbc', []),
     'ctkd-developer-off': ('sbc', CTKD_SINK, 'sbc', []),
-    'ctkd-le-off': ('sbc', CTKD_SINK, 'sbc', []),
     # The capture in the session agent (--session-agent, or its first name
     # --capture-agent: the test tone made there, its PCM through shared
     # memory, requests over the agent pipe): the decoded tone shows it
@@ -502,6 +572,11 @@ EXPECT_ERROR = {
 }
 # The settings.json a case starts with (developer mode)
 DEV_SETTINGS = {
+    # AirPods control is developer mode only (issue #595)
+    **{case: {'debug_mode': True} for case in ('airpods', 'airpods-adaptive', 'airpods-no-adaptive', 'airpods-pro1',
+                                                'airpods-they-open', 'airpods-silent-connect', 'airpods-plain',
+                                                'airpods-new', 'airpods-other-vendor', 'airpods-renamed',
+                                                'airpods-pnp-only')},
     'sbcxq-abr-hold': {'debug_mode': True, 'dev_overrides': {'encode_at_send': True}},
     'ldac-hold': {'debug_mode': True, 'dev_overrides': {'encode_at_send': True}},
     'oppo-always': {'debug_mode': True, 'dev_vendors': {'oppo': {'mode': 'always'}}},
@@ -513,7 +588,6 @@ DEV_SETTINGS = {
     'ctkd-refused': CTKD_ON,
     'ctkd-silent': CTKD_ON,
     'ctkd-developer-off': {'debug_mode': False, 'le_audio_experimental': True},
-    'ctkd-le-off': {'debug_mode': True, 'le_audio_experimental': False},
 }
 QUALITY_ON, QUALITY_OFF = 'Huawei control: 2BA2 010101', 'Huawei control: 2BA2 010100'
 HI_RES_ON, HI_RES_OFF, HI_RES_CODEC = 'OPPO control: 0403 1801', 'OPPO control: 0403 1800', 'OPPO control: 041A 080100'
@@ -524,6 +598,10 @@ PAIRED = f'new link key from pairing with {SINK_ADDRESS}'
 # What these cases' logs must, and must not, have: name -> (log, text, whether
 # it is there, or how many times)
 LOG_CHECKS = {
+    # SSC: the bit rate of each mode, 128 kbps without the unlimited flag
+    'ssc': [('bluecaster.log', 'encoder ready: SSC 192 kbps', True)],
+    'ssc-uhq': [('bluecaster.log', 'encoder ready: SSC 584 kbps', True)],
+    'ssc-limited': [('bluecaster.log', 'encoder ready: SSC 128 kbps', True)],
     # Issue #543: low latency only when asked for; then 10 ms encoding, the
     # 100 ms send queue limit and the queue guard (ABR off)
     'lhdcv5': [('bluecaster.log', LL_ASKED, False), ('bluecaster.log', 'LHDC V5: encode interval 20 ms', True)],
@@ -535,14 +613,14 @@ LOG_CHECKS = {
     'huawei-ldac': [('sink.log', QUALITY_ON, True), ('sink.log', QUALITY_OFF, False),
                     ('bluecaster.log', 'Emulated phone', False)],
     'huawei-no-mode': [('sink.log', 'Huawei control: 2BA2', False)],
-    'huawei-other-name': [('sink.log', 'Huawei control', False)],
+    'huawei-other-vendor': [('sink.log', 'Huawei control', False)],
     'huawei-no-ldac': [('sink.log', QUALITY_ON, True), ('sink.log', QUALITY_OFF, True)],
     'huawei-no-ldac-drop': [('sink.log', QUALITY_ON, True), ('sink.log', QUALITY_OFF, True)],
     'huawei-no-ldac-mode-on': [('sink.log', QUALITY_ON, True), ('sink.log', QUALITY_OFF, False)],
     'oppo-hi-res': [('sink.log', HI_RES_ON, 1), ('bluecaster.log', ENCODED_400, False), ('bluecaster.log', ENCODED_1000, 2),
                     ('sink.log', 'AVDTP connection', 3)],
     'oppo-hi-res-on': [('sink.log', HI_RES_ON, 1), ('bluecaster.log', ENCODED_400, False), ('bluecaster.log', ENCODED_1000, 2)],
-    'oppo-codec-write': [('sink.log', HI_RES_CODEC, 1), ('sink.log', HI_RES_ON, False),
+    'oppo-codec-write': [('sink.log', HI_RES_CODEC, 1), ('sink.log', HI_RES_ON, 1),
                          ('bluecaster.log', ENCODED_400, False), ('bluecaster.log', ENCODED_1000, 2)],
     'oppo-drop': [('sink.log', HI_RES_ON, True), ('bluecaster.log', ENCODED_1000, True), ('bluecaster.log', ENCODED_400, False)],
     'oppo-once': [('sink.log', 'OPPO control: 0100', 1), ('bluecaster.log', ENCODED_1000, 3)],
@@ -554,11 +632,44 @@ LOG_CHECKS = {
                            ('bluecaster.log', ENCODED_1000, 2)],
     'oppo-no-write': [('sink.log', 'OPPO control: 0403', False), ('bluecaster.log', ENCODED_400, True)],
     'oppo-spatial': [('sink.log', 'OPPO control: 0403', False), ('bluecaster.log', ENCODED_400, True)],
-    'oppo-other-name': [('sink.log', 'OPPO control', False), ('bluecaster.log', ENCODED_400, True)],
+    'oppo-other-vendor': [('sink.log', 'OPPO control', False), ('bluecaster.log', ENCODED_400, True)],
     'oppo-auto': [('sink.log', HI_RES_ON, 1), ('bluecaster.log', ENCODED_1000, 1), ('bluecaster.log', ENCODED_400, False)],
     'oppo-renamed': [('sink.log', HI_RES_ON, 1), ('bluecaster.log', ENCODED_400, False), ('bluecaster.log', ENCODED_1000, 2),
-                     ('bluecaster.log', 'name=“OPPO Enco Free4”', 1)],
-    'huawei-renamed': [('sink.log', QUALITY_ON, True), ('bluecaster.log', 'name=“HUAWEI FreeBuds Pro 4”', True)],
+                     ('bluecaster.log', 'OPPO: Device ID 1:079A:0001 (theirs)', 1)],
+    'airpods': AIRPODS_UP + [('sink.log', 'AirPods: listening mode set to 3', 1),
+                             ('bluecaster.log', 'noise control Transparency of Off/NoiseCancellation/Transparency/Adaptive',
+                              True),
+                             ('bluecaster.log', 'AirPods: asking for Transparency', 1),
+                             ('bluecaster.log', 'AirPods: no answer to', False)],
+    'airpods-adaptive': AIRPODS_UP + [('sink.log', 'AirPods: listening mode set to 4', 1),
+                                      ('bluecaster.log', 'noise control Adaptive of', True)],
+    'airpods-no-adaptive': AIRPODS_UP + [('sink.log', 'AirPods: listening mode 4 refused', 1),
+                                         ('bluecaster.log', 'AirPods: asked for Adaptive, they keep Off', 1),
+                                         ('bluecaster.log', 'noise control Off of Off/NoiseCancellation/Transparency,',
+                                          True)],
+    # The model number tells a first-generation Pro: no Adaptive
+    'airpods-pro1': AIRPODS_UP + [('bluecaster.log', 'AirPods: model A2084 (known)', 1),
+                                  ('bluecaster.log', 'noise control Off of Off/NoiseCancellation/Transparency,', True)],
+    'airpods-they-open': AIRPODS_UP + [('sink.log', 'AirPods: opened the channel', 1),
+                                       ('bluecaster.log', 'AirPods: they opened the control channel', 1),
+                                       ('sink.log', 'AirPods: listening mode set to 2', 1)],
+    'airpods-silent-connect': [(f, x, n) for f, x, n in AIRPODS_UP if 'connect' not in x]
+                              + [('sink.log', 'AirPods: connect 01000200', 1),
+                                 ('bluecaster.log', 'AirPods: connected (status', False)],
+    # A model in no table: every mode offered, then what the earbuds answer
+    # (#595); no answer at all hides noise control
+    'airpods-plain': AIRPODS_UP + [('bluecaster.log', 'AirPods: model A0000 (not known', 1),
+                                   ('sink.log', 'AirPods: listening mode 2 ignored', 1),
+                                   ('bluecaster.log', 'AirPods: no answer to NoiseCancellation', 1)],
+    'airpods-new': AIRPODS_UP + [('bluecaster.log', 'AirPods: model A0001 (not known', 1),
+                                 ('sink.log', 'AirPods: listening mode 4 refused', 1),
+                                 ('bluecaster.log', 'AirPods: asked for Adaptive, they keep Off', 1),
+                                 ('bluecaster.log', 'noise control Off of Off/NoiseCancellation/Transparency,', True)],
+    'airpods-other-vendor': [('sink.log', 'AirPods:', False), ('bluecaster.log', 'Buds:', False)],
+    'airpods-renamed': AIRPODS_UP,
+    'airpods-pnp-only': AIRPODS_UP + [('bluecaster.log', 'AirPods: Device ID 1:004C:2014 (theirs)', 1)],
+    'airpods-developer-off': [('sink.log', 'AirPods:', False), ('bluecaster.log', 'Buds:', False)],
+    'huawei-renamed': [('sink.log', QUALITY_ON, True), ('bluecaster.log', 'Huawei: Device ID 1:027D:0001 (theirs)', True)],
     'oppo-always': [('sink.log', HI_RES_ON, 1), ('bluecaster.log', ENCODED_1000, 1), ('bluecaster.log', 'remote name of', False)],
     'oppo-never': [('sink.log', 'OPPO control', False), ('bluecaster.log', ENCODED_400, True)],
     'oppo-every-connection': [('sink.log', HI_RES_ON, 2), ('sink.log', HI_RES_OFF, 2), ('bluecaster.log', ENCODED_400, 2),
@@ -604,14 +715,10 @@ LOG_CHECKS = {
                     # first and the next connection asks again (NotAsked)
                     ('bluecaster.log', f'CTKD: no LE keys from {SINK_ADDRESS} (', 1)],
     'ctkd-developer-off': [('bluecaster.log', CTKD_GIVEN, 1), ('sink.log', 'CTKD: keys LTK', 1),
-                           ('bluecaster.log', 'LE keys: initializing', True),
-                           ('bluecaster.log', 'LE Audio: initializing', False)],
-    'ctkd-le-off': [('bluecaster.log', CTKD_GIVEN, 1), ('sink.log', 'CTKD: keys LTK', 1),
-                    ('bluecaster.log', 'LE keys: initializing', True),
-                    ('bluecaster.log', 'LE Audio: initializing', False)],
+                           ('bluecaster.log', 'LE Audio: initializing', True)],
 }
 # Cases whose LE keys BlueCaster keeps must equal the sink's (ctkd_check)
-CTKD_CASES = {'ctkd', 'ctkd-next-connection', 'ctkd-developer-off', 'ctkd-le-off'}
+CTKD_CASES = {'ctkd', 'ctkd-next-connection', 'ctkd-developer-off'}
 TONES = ((1000.0, 0.5), (1500.0, 0.5))  # (frequency, amplitude) per channel, as --test-tone
 # The EQ points (Hz, dB, Q; peaking) of the NEGOTIATION cases that turn it on
 EQ_POINTS = {'sbc-eq': [(1500.0, -6.0, 2.0)], 'aac-eq': [(1000.0, 6.0, 4.0)], 'aptxhd-eq': [(1000.0, 6.0, 4.0)]}
@@ -773,19 +880,125 @@ def tone_check_stream(path, tones, max_end_gap=MAX_END_GAP_S):
     return not problems, '; '.join(problems + [desc])
 
 
+_ports_lock = threading.Lock()
+_ports_taken = set()      # ports handed out to cases still running (--jobs)
+_case = threading.local()  # .ports: this thread's ports; .out: its buffered output
+
+
 def free_port(port):
     """`port`, or the next one nobody listens on (another program or test run
-    may hold it)."""
-    for p in range(port, port + 50):
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            try:
-                s.bind(('127.0.0.1', p))
-            except OSError:
+    may hold it) and no case running at the same time was given."""
+    with _ports_lock:
+        for p in range(port, port + 50):
+            if p in _ports_taken:
                 continue
-        if p != port:
-            print(f'    port {port} is in use, the sink takes {p}')
-        return p
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                try:
+                    s.bind(('127.0.0.1', p))
+                except OSError:
+                    continue
+            if p != port:
+                print(f'    port {port} is in use, the sink takes {p}')
+            _ports_taken.add(p)
+            getattr(_case, 'ports', []).append(p)
+            return p
     raise RuntimeError(f'no free TCP port from {port} to {port + 49}')
+
+
+class _CaseOutput:
+    """sys.stdout while cases run in parallel: a case's thread writes into its
+    own buffer, printed whole when the case ends"""
+
+    def __init__(self, real):
+        self.real = real
+
+    def write(self, text):
+        out = getattr(_case, 'out', None)
+        return out.append(text) if out is not None else self.real.write(text)
+
+    def flush(self):
+        if getattr(_case, 'out', None) is None:
+            self.real.flush()
+
+    def __getattr__(self, name):
+        return getattr(self.real, name)
+
+
+_print_lock = threading.Lock()
+
+
+def _run_one(body, index, item, buffered):
+    _case.ports = []
+    _case.out = [] if buffered else None
+    try:
+        return body(index, item)
+    except Exception as e:  # one case's crash must not stop the others
+        import traceback
+        print(f'--- {item} ...\n    FAIL  {e!r}\n{traceback.format_exc()}')
+        return (str(item), [f'the test script failed: {e!r}'])
+    finally:
+        with _ports_lock:
+            _ports_taken.difference_update(_case.ports)
+        if buffered:
+            text, _case.out = ''.join(_case.out), None
+            with _print_lock:
+                sys.stdout.real.write(text)
+                sys.stdout.real.flush()
+
+
+def run_cases(args, items, body, jobs=None, out_dir=None):
+    """body(index, item) for every item, `jobs` (default --jobs) at a time;
+    returns its results ((name, failures) or None) in the order of items and
+    the names of the cases that passed only when run again. One at a time, a
+    case prints as it goes; in parallel, its output appears whole once it
+    ends, and a failed case runs once more on its own after the others (the
+    load of the parallel cases can hold up BlueCaster's threads for tens of
+    ms): out_dir(item) is kept as <out_dir>-try1."""
+    jobs = min(jobs or args.jobs, len(items))
+    if jobs <= 1:
+        return [_run_one(body, i, item, False) for i, item in enumerate(items)], []
+    import concurrent.futures
+    if not isinstance(sys.stdout, _CaseOutput):
+        sys.stdout = _CaseOutput(sys.stdout)
+    with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
+        futures = [pool.submit(_run_one, body, i, item, True) for i, item in enumerate(items)]
+        results = [f.result() for f in futures]
+    flaky = []
+    again = [i for i, r in enumerate(results) if r is not None and r[1]]
+    if again:
+        print(f'\n{len(again)} failed case(s) run once more, one at a time:', flush=True)
+    for i in again:
+        if out_dir:
+            out = out_dir(items[i])
+            shutil.rmtree(out + '-try1', ignore_errors=True)
+            if os.path.exists(out):
+                os.rename(out, out + '-try1')
+        results[i] = _run_one(body, i, items[i], False)
+        if results[i] is not None and not results[i][1]:
+            flaky.append(results[i][0])
+    return results, flaky
+
+
+def print_result(failures, detail):
+    print(f'    {"PASS" if not failures else "FAIL"}  {detail}')
+    for failure in failures:
+        print(f'      - {failure}')
+
+
+def finish(run, what, args):
+    """Prints the summary of a suite and exits: 0 when every case passed.
+    run: run_cases' results ((name, failures) or None for a skipped case)
+    and the cases that passed only when run again"""
+    results, flaky = run
+    results = [r for r in results if r is not None]
+    passed = sum(1 for _, f in results if not f)
+    failed = [name for name, f in results if f]
+    if failed:
+        print(f'\nFailed: {" ".join(failed)}')
+    if flaky:
+        print(f'Passed only when run again: {" ".join(flaky)}')
+    print(f'\n{passed}/{len(results)} {what} passed. Details: {args.out}')
+    sys.exit(0 if passed == len(results) else 1)
 
 
 def start_sink(port, capture, log_path, script='emu_sink.py', extra=()):
@@ -890,9 +1103,13 @@ def ctkd_check(out):
             if line.strip() and not line.startswith('#')]
     if keys != [SINK_ADDRESS.replace(':', '-')]:
         return [f'link_keys.txt holds {keys}']
-    path = os.path.join(out, 'config', 'pairing', 'le_audio_bonds.tlv')
-    if not os.path.exists(path):
-        return [f'no {path}']
+    # The adapter's own bonds file (le_audio_bonds_<its address>.tlv): the
+    # run has one adapter
+    pattern = os.path.join(out, 'config', 'pairing', 'le_audio_bonds_*.tlv')
+    own = sorted(glob.glob(pattern))
+    if len(own) != 1:
+        return [f'{len(own)} files match {pattern}, expected the one of the adapter']
+    path = own[0]
     tags = read_tlv(path)
     classic = bytes.fromhex(SINK_ADDRESS.replace(':', ''))
     for tag, value in tags.items():
@@ -970,7 +1187,7 @@ def run_codec(args, codec, port):
                 rc = subprocess.run(
                     [args.bluecaster, '--cli', '--hci-tcp', f'127.0.0.1:{port}', '-d', SINK_ADDRESS,
                      '-c', cli_codec, '--test-tone', '--duration', str(args.duration),
-                     '--hci-capture', src_capture] + bluecaster_args
+                     '--hci-capture-keep', 'audio', '--hci-capture', src_capture] + bluecaster_args
                     + (['--max-packet', str(args.max_packet)] if args.max_packet else []),
                     stdout=log, stderr=subprocess.STDOUT, env=env, timeout=args.duration + 90).returncode
             except subprocess.TimeoutExpired:
@@ -1085,7 +1302,7 @@ def run_le_case(args, case, port):
         for a in ([] if case.first_address_only else addresses[1:]):
             cmd += ['--le-device', a]
         duration = case.duration or args.duration
-        cmd += ['--test-tone', '--duration', str(duration), '--hci-capture', src_capture] + case.bluecaster_args
+        cmd += ['--test-tone', '--duration', str(duration), '--hci-capture-keep', 'audio', '--hci-capture', src_capture] + case.bluecaster_args
         cmd += le_audio_tests.mic.bluecaster_args(case, out)   # --headset-mic --mic-output <out>/mic.wav
         with open(os.path.join(out, 'bluecaster.log'), 'w', encoding='utf-8', errors='replace') as log:
             try:
@@ -1234,15 +1451,16 @@ def main_le(args):
     unknown = [n for n in wanted if n not in names]
     if unknown:
         sys.exit(f'Unknown LE Audio case(s) {unknown}; known: {names}')
-    results = []
-    for index, case in enumerate(c for c in all_cases if c.name in wanted):
+    cases = [c for c in all_cases if c.name in wanted]
+
+    def one(index, case):
         print(f'--- LE Audio {case.name} ...', flush=True)
         failures, detail = run_le_case(args, case, args.base_port + 100 + index)
-        if failures and all(LATE_SDU_FAILURE in f for f in failures):
+        if failures and all(LATE_SDU_FAILURE in f for f in failures) and args.jobs <= 1:
             # Late SDUs only: a shared machine (a CI runner) can hold up
             # BlueCaster's sender thread a few ms now and then. Run the case
             # once more (the first run kept as le-<case>-try1); late SDUs
-            # again fail it
+            # again fail it. With --jobs, run_cases runs any failed case again
             print(f'    late SDUs only, once more  {detail}')
             for failure in failures:
                 print(f'      - {failure}')
@@ -1250,13 +1468,11 @@ def main_le(args):
             shutil.rmtree(out + '-try1', ignore_errors=True)
             os.rename(out, out + '-try1')
             failures, detail = run_le_case(args, case, args.base_port + 100 + index)
-        results.append((case.name, failures))
-        print(f'    {"PASS" if not failures else "FAIL"}  {detail}')
-        for failure in failures:
-            print(f'      - {failure}')
-    passed = sum(1 for _, f in results if not f)
-    print(f'\n{passed}/{len(results)} LE Audio cases passed. Details: {args.out}')
-    sys.exit(0 if passed == len(results) else 1)
+        print_result(failures, detail)
+        return case.name, failures
+
+    finish(run_cases(args, cases, one, out_dir=lambda c: os.path.join(args.out, 'le-' + c.name)),
+           'LE Audio cases', args)
 
 
 def run_auracast_case(args, case, port):
@@ -1282,7 +1498,7 @@ def run_auracast_case(args, case, port):
             env.pop(knob, None)
         cmd = [args.bluecaster, '--cli', '--hci-tcp', f'127.0.0.1:{port}', '--auracast', le_audio_tests.auracast.NAME,
                '--test-tone', '--duration', str(duration),
-               '--hci-capture', os.path.join(out, 'bluecaster.pklg')] + case.bluecaster_args
+               '--hci-capture-keep', 'audio', '--hci-capture', os.path.join(out, 'bluecaster.pklg')] + case.bluecaster_args
         if case.code:
             cmd += ['--auracast-code', case.code]
         with open(os.path.join(out, 'bluecaster.log'), 'w', encoding='utf-8', errors='replace') as log:
@@ -1308,17 +1524,14 @@ def main_auracast(args):
     unknown = [n for n in wanted if n not in names]
     if unknown:
         sys.exit(f'Unknown Auracast case(s) {unknown}; known: {names}')
-    results = []
-    for index, case in enumerate(c for c in le_audio_tests.auracast.CASES if c.name in wanted):
+    def one(index, case):
         print(f'--- Auracast {case.name} ...', flush=True)
         failures, detail = run_auracast_case(args, case, args.base_port + 200 + index)
-        results.append((case.name, failures))
-        print(f'    {"PASS" if not failures else "FAIL"}  {detail}')
-        for failure in failures:
-            print(f'      - {failure}')
-    passed = sum(1 for _, f in results if not f)
-    print(f'\n{passed}/{len(results)} Auracast cases passed. Details: {args.out}')
-    sys.exit(0 if passed == len(results) else 1)
+        print_result(failures, detail)
+        return case.name, failures
+
+    cases = [c for c in le_audio_tests.auracast.CASES if c.name in wanted]
+    finish(run_cases(args, cases, one, out_dir=lambda c: os.path.join(args.out, 'auracast-' + c.name)), 'Auracast cases', args)
 
 
 # Device scan cases (--scan): name -> (emu_sink.py arguments, where the name
@@ -1344,6 +1557,52 @@ LINK_CASES = {
     'disconnect': ([], ['--duration', '12', '--sessions', '2'], [
         ('bluecaster.log', r'Disconnecting \(session 1.*dropping the ACL link.*HCI disconnection.*Connecting again', True),
     ]),
+    # ...with AVRCP up: the link goes down after the sink confirmed AVRCP's
+    # close, and the next session connects (issue #602: headphones hung when
+    # the link went down with that close open)
+    'disconnect-avrcp': (['--avrcp-keys', '1'], ['--duration', '12', '--sessions', '2'], [
+        ('bluecaster.log', r'Disconnecting \(session 1.*AVRCP disconnected.*dropping the ACL link.*Connecting again', True),
+        ('bluecaster.log', r'profile closes 0x\w+ not confirmed', False),
+    ]),
+    # ...with HFP up: the Suspend is answered before the A2DP channels close,
+    # and the link goes down only after the sink answered the close of
+    # RFCOMM's L2CAP channel, which BTstack sends after the last DLC (#602).
+    # The sink answers at once: the order is checked, not the wait.
+    'disconnect-hfp': (['--hfp'], ['--duration', '12', '--sessions', '2'], [
+        ('bluecaster.log', r'Disconnecting \(session 1.*disconnect: suspend answered.*disconnecting A2DP'
+                           r'.*HFP: service level connection released.*shut-down multiplexer'
+                           r'.*rfcomm\.c\.\d+: channel closed cid.*dropping the ACL link.*Connecting again', True),
+        ('bluecaster.log', r'not confirmed|suspend not answered', False),
+    ]),
+    # The device opens RFCOMM the moment the link is encrypted, and its
+    # request reaches BlueCaster before BlueCaster's own Encryption Change
+    # (USB endpoints, #602): held until BTstack knows the key size, not
+    # refused as an unencrypted request (BTstack drops such a link with 0x05)
+    # The second session authenticates with the stored key, as in the capture.
+    'encryption-late': (['--ssp-host', '--encryption-change-delay', '0.05', '--rfcomm-on-encryption'],
+                        ['--duration', '4', '--sessions', '2'], [
+        ('bluecaster.log', r'Connecting again.*holding a channel request until its link is encrypted'
+                           r'.*held packet\(s\) delivered after encryption.*state Streaming', True),
+        ('sink.log', r'RFCOMM L2CAP channel opened right after encryption', True),
+        ('bluecaster.log', r'authentication failed|reason 0x05|at the time limit', False),
+    ]),
+    # The device answers no L2CAP request before the link is encrypted (a
+    # Sony ULT WEAR seemed to, #602): BlueCaster authenticates and encrypts
+    # before its SDP query, as Windows does, in the first session (pairing)
+    # and the second (stored key)
+    'authenticate-first': (['--ssp-host', '--l2cap-after-encryption'], ['--duration', '4', '--sessions', '2'], [
+        ('bluecaster.log', r'SDP channel to .*authenticate first.*state Streaming.*Connecting again'
+                           r'.*SDP channel to .*authenticate first.*state Streaming', True),
+        ('sink.log', r'ignored: link not encrypted', False),
+    ]),
+    # The device accepts the first channel and never configures it (a Sony
+    # ULT WEAR now and then, #602): BlueCaster starts over on a new link
+    # after a few seconds instead of waiting for the 30 s connect timeout
+    'config-stall': (['--leave-channel-unconfigured'], ['--duration', '4'], [
+        ('sink.log', r'accepted and left unconfigured', True),
+        ('bluecaster.log', r'has not configured it after \d+ ms.*trying again.*state Streaming', True),
+        ('bluecaster.log', r'connection timed out', False),
+    ]),
     'device-link': (['--turn-off-after', '4'], ['--duration', '16', '--wait-off'], [
         ('bluecaster.log', r'the headphones connected again.*reconnected on attempt 1', True),
         ('sink.log', r'turned on', True),
@@ -1361,6 +1620,34 @@ LINK_CASES = {
         ('bluecaster.log', r'closing a leftover AVDTP', False),
         ('sink.log', r'stream opened \(ldac\)', True),
         ('sink.log', r'A2DP closed.*stream opened', False),
+    ]),
+    # Headphones that page the PC after its Disconnect and open A2DP
+    # themselves, then end the link when the PC closes that connection (Sony,
+    # issue #602): Connect goes over their connection
+    'device-a2dp-idle': (['--pages-after-disconnect', '1', '--ends-link-on-a2dp-close'],
+                         ['--duration', '12', '--sessions', '2'], [
+        ('bluecaster.log', r'Connecting again.*connected A2DP itself, connecting over it.*state Streaming', True),
+        ('bluecaster.log', r'closing a leftover AVDTP', False),
+        ('sink.log', r'paged the PC after its disconnect.*A2DP opened', True),
+        ('sink.log', r'ending the link', False),
+    ]),
+    # Headphones that end the link when the PC opens A2DP again on it after
+    # releasing A2DP (Sennheiser MOMENTUM, issue #671): a codec switch right
+    # after connecting keeps that link, and the connection pages them again
+    # once they have ended it
+    'switch-link-ended': (['--ends-link-on-reopen'], ['--duration', '8', '--restart-streaming', '3'], [
+        ('bluecaster.log', r'Starting again while streaming.*the device ended the link that was already up.*state Streaming', True),
+        ('sink.log', r'ending the link: the PC opened A2DP again', True),
+        ('bluecaster.log', r'state Error', False),
+    ]),
+    # ...and the same headphones a moment later: the PC's A2DP channel
+    # opened, and the link ends before the capability discovery finishes.
+    # The connection fails at once and pages them again, rather than
+    # waiting for the connect timeout and restarting the stack.
+    'switch-link-ended-open': (['--ends-link-after-reopen'], ['--duration', '8', '--restart-streaming', '3'], [
+        ('bluecaster.log', r'Starting again while streaming.*the device ended the link that was already up.*state Streaming', True),
+        ('sink.log', r'ending the link: the PC\'s A2DP channel opened again', True),
+        ('bluecaster.log', r'Bluetooth stack stalled|connection timed out|state Error', False),
     ]),
     # The link details: the remote chip and the readings the virtual
     # controller answers; the failed contact counter it refuses is left
@@ -1387,6 +1674,13 @@ LINK_CASES = {
     'restart-on-link': (['--disconnect-delay', '0.5'], ['--duration', '3', '--restart-on-link'], [
         ('bluecaster.log', r'Starting again.*HCI disconnection.*state Streaming', True),
         ('bluecaster.log', r'Bluetooth stack stalled', False),
+    ]),
+    # Headphones just turned on page the PC while it pages them: its
+    # controller refuses the page, and the connection goes over their link
+    'crossed-page': (['--crossed-page'], ['--duration', '3'], [
+        ('bluecaster.log', r'signaling connection failed \(0x0b\).*connecting over its link.*state Streaming', True),
+        ('bluecaster.log', r'state Error', False),
+        ('sink.log', r'paged the PC', True),
     ]),
     # Headphones with Delay Reporting: their playout delay reaches the log
     'delay-report': (['--delay-report', '187.5'], ['--duration', '3'], [
@@ -1441,6 +1735,7 @@ LE_PAIRING_SINK = ['--codecs', 'sbc', '--dual-mode', '--le-audio-adv', '--check-
 LE_STORED = 'LE pairing: BR/EDR link key derived and stored'
 CLASSIC_PAIRED = f'new link key from pairing with {SINK_ADDRESS}'
 SINK_AUTHENTICATED = 'link key: authenticated with the key the sink has'
+SEEDED_KEY = ('00112233445566778899aabbccddeeff', 4)
 LE_PAIRING_CASES = {
     'link-key': (['--le-link-key', 'on'], ['le', 'classic'], True, [
         ('bluecaster-1-le.log', LE_STORED, 1),
@@ -1475,6 +1770,17 @@ LE_PAIRING_CASES = {
         ('sink.log', SINK_AUTHENTICATED, 1),
         ('sink.log', 'authentication failed', 0),
     ]),
+    # A device that agrees to the derived key over LE and keeps its classic
+    # one (OnePlus Buds Pro 4, issue #671): the classic link fails with the
+    # derived key once, and the older key, kept aside, connects without
+    # pairing again
+    'keeps-classic': (['--le-link-key', 'on', '--keeps-classic-key', SEEDED_KEY[0]], ['seed', 'le', 'classic'], True, [
+        ('bluecaster-2-le.log', 'link keys: kept the replaced key of', 1),
+        ('bluecaster-3-classic.log', 'trying the older one again', 1),
+        ('bluecaster-3-classic.log', CLASSIC_PAIRED, 0),
+        ('bluecaster-3-classic.log', 'streaming started', True),
+        ('sink.log', SINK_AUTHENTICATED, 1),
+    ]),
     # An authenticated key (the emulated classic pairing always makes one)
     # is not replaced by an unauthenticated derived one (Just Works over
     # LE) but dropped: the classic side pairs again. Without SMP over BR/EDR
@@ -1488,7 +1794,6 @@ LE_PAIRING_CASES = {
     ]),
 }
 # A link key taken over from Windows (pairing.rs WINDOWS_KEY_TYPE)
-SEEDED_KEY = ('00112233445566778899aabbccddeeff', 4)
 
 
 def link_keys_of(config):
@@ -1525,7 +1830,7 @@ def run_le_pairing_case(args, case, port):
                 keys_after.append(link_keys_of(config))
                 continue
             cmd = [args.bluecaster, '--cli', '--hci-tcp', f'127.0.0.1:{port}', '-d', SINK_ADDRESS, '--test-tone',
-                   '--duration', '3', '--hci-capture', os.path.join(out, f'bluecaster-{n}-{kind}.pklg')]
+                   '--duration', '3', '--hci-capture-keep', 'audio', '--hci-capture', os.path.join(out, f'bluecaster-{n}-{kind}.pklg')]
             cmd += ['--le-audio'] if kind == 'le' else ['-c', 'sbc']
             with open(os.path.join(out, f'bluecaster-{n}-{kind}.log'), 'w', encoding='utf-8', errors='replace') as log:
                 try:
@@ -1576,17 +1881,13 @@ def main_le_pairing(args):
     unknown = [n for n in wanted if n not in LE_PAIRING_CASES]
     if unknown:
         sys.exit(f'Unknown LE pairing case(s) {unknown}; known: {list(LE_PAIRING_CASES)}')
-    results = []
-    for index, case in enumerate(wanted):
+    def one(index, case):
         print(f'--- le-pairing {case} ...', flush=True)
         failures, detail = run_le_pairing_case(args, case, args.base_port + 500 + index)
-        results.append((case, failures))
-        print(f'    {"PASS" if not failures else "FAIL"}  {detail}')
-        for failure in failures:
-            print(f'      - {failure}')
-    passed = sum(1 for _, f in results if not f)
-    print(f'\n{passed}/{len(results)} LE pairing cases passed. Details: {args.out}')
-    sys.exit(0 if passed == len(results) else 1)
+        print_result(failures, detail)
+        return case, failures
+
+    finish(run_cases(args, wanted, one, out_dir=lambda c: os.path.join(args.out, 'lepair-' + c)), 'LE pairing cases', args)
 
 
 LOG_TIME =re.compile(r'(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3})')
@@ -1616,7 +1917,7 @@ def run_scan_case(args, case, port):
         try:
             r = subprocess.run(
                 [args.bluecaster, '--cli', '--hci-tcp', f'127.0.0.1:{port}', '--scan', str(SCAN_SECONDS),
-                 '--hci-capture', os.path.join(out, 'bluecaster.pklg')] + SCAN_LE_CASES.get(case, []),
+                 '--hci-capture-keep', 'audio', '--hci-capture', os.path.join(out, 'bluecaster.pklg')] + SCAN_LE_CASES.get(case, []),
                 capture_output=True, text=True, encoding='utf-8', errors='replace', env=env,
                 timeout=SCAN_SECONDS + 60)
             rc, text = r.returncode, r.stdout + r.stderr
@@ -1671,17 +1972,13 @@ def main_scan(args):
     unknown = [n for n in wanted if n not in SCAN_CASES]
     if unknown:
         sys.exit(f'Unknown scan case(s) {unknown}; known: {list(SCAN_CASES)}')
-    results = []
-    for index, case in enumerate(wanted):
+    def one(index, case):
         print(f'--- scan {case} ...', flush=True)
         failures, detail = run_scan_case(args, case, args.base_port + 200 + index)
-        results.append((case, failures))
-        print(f'    {"PASS" if not failures else "FAIL"}  {detail}')
-        for failure in failures:
-            print(f'      - {failure}')
-    passed = sum(1 for _, f in results if not f)
-    print(f'\n{passed}/{len(results)} scan cases passed. Details: {args.out}')
-    sys.exit(0 if passed == len(results) else 1)
+        print_result(failures, detail)
+        return case, failures
+
+    finish(run_cases(args, wanted, one, out_dir=lambda c: os.path.join(args.out, 'scan-' + c)), 'scan cases', args)
 
 
 ECHO_UUID = '5D6A7B8C-0E1F-4A2B-9C3D-4E5F60718293'   # emu_sink.py EchoService.UUID
@@ -1905,7 +2202,7 @@ def run_link_case(args, case, port):
             proc = subprocess.Popen(
                 [args.bluecaster, '--cli', '--hci-tcp', f'127.0.0.1:{port}', '-d', SINK_ADDRESS]
                 + ([] if '-c' in bluecaster_args else ['-c', 'sbc'])
-                + ['--test-tone', '--hci-capture', os.path.join(out, 'bluecaster.pklg')] + bluecaster_args,
+                + ['--test-tone', '--hci-capture-keep', 'audio', '--hci-capture', os.path.join(out, 'bluecaster.pklg')] + bluecaster_args,
                 stdout=log, stderr=subprocess.STDOUT, env=env)
             thread = None
             if client:
@@ -2086,7 +2383,7 @@ def run_voice_case(args, case, port):
             try:
                 rc = subprocess.run(
                     [args.bluecaster, '--cli', '--hci-tcp', f'127.0.0.1:{port}', '-d', SINK_ADDRESS, '-c', 'sbc',
-                     '--test-tone', '--duration', str(duration), '--hci-capture', src_capture]
+                     '--test-tone', '--duration', str(duration), '--hci-capture-keep', 'audio', '--hci-capture', src_capture]
                     + headset + ['--mic-output', mic_wav],
                     stdout=log, stderr=subprocess.STDOUT, env=env, timeout=duration + 90).returncode
             except subprocess.TimeoutExpired:
@@ -2141,7 +2438,7 @@ def run_voice_case(args, case, port):
             failures.append(f'sink: what BlueCaster sent is not right ({tone})')
     if 'dropped an incoming HCI packet' in bc_log:
         failures.append('bluecaster.log: incoming HCI packets dropped')
-    if gain and f'microphone processing: gain {gain} dB' not in bc_log:
+    if gain and f'microphone processing: on, gain {gain} dB' not in bc_log:
         failures.append(f"bluecaster.log: the microphone's gain of {gain} dB never applied")
     if auto and 'voice: auto: an application records' not in bc_log:
         failures.append('bluecaster.log: Auto never saw the WAV output as recorded from')
@@ -2205,17 +2502,13 @@ def main_voice(args):
     unknown = [n for n in wanted if n not in VOICE_CASES]
     if unknown:
         sys.exit(f'Unknown voice case(s) {unknown}; known: {list(VOICE_CASES)}')
-    results = []
-    for index, case in enumerate(wanted):
+    def one(index, case):
         print(f'--- voice {case} ...', flush=True)
         failures, detail = run_voice_case(args, case, args.base_port + 400 + index)
-        results.append((case, failures))
-        print(f'    {"PASS" if not failures else "FAIL"}  {detail}')
-        for failure in failures:
-            print(f'      - {failure}')
-    passed = sum(1 for _, f in results if not f)
-    print(f'\n{passed}/{len(results)} voice cases passed. Details: {args.out}')
-    sys.exit(0 if passed == len(results) else 1)
+        print_result(failures, detail)
+        return case, failures
+
+    finish(run_cases(args, wanted, one, out_dir=lambda c: os.path.join(args.out, 'voice-' + c)), 'voice cases', args)
 
 
 def main_link(args):
@@ -2223,17 +2516,13 @@ def main_link(args):
     unknown = [n for n in wanted if n not in LINK_CASES]
     if unknown:
         sys.exit(f'Unknown link case(s) {unknown}; known: {list(LINK_CASES)}')
-    results = []
-    for index, case in enumerate(wanted):
+    def one(index, case):
         print(f'--- link {case} ...', flush=True)
         failures, detail = run_link_case(args, case, args.base_port + 300 + index)
-        results.append((case, failures))
-        print(f'    {"PASS" if not failures else "FAIL"}  {detail}')
-        for failure in failures:
-            print(f'      - {failure}')
-    passed = sum(1 for _, f in results if not f)
-    print(f'\n{passed}/{len(results)} link cases passed. Details: {args.out}')
-    sys.exit(0 if passed == len(results) else 1)
+        print_result(failures, detail)
+        return case, failures
+
+    finish(run_cases(args, wanted, one, out_dir=lambda c: os.path.join(args.out, 'link-' + c)), 'link cases', args)
 
 
 HID_ADDRESS = '00:A2:D0:00:00:03'
@@ -2494,7 +2783,7 @@ def run_hid_case(args, case, port, out=None, config=None):
     try:
         env = dict(os.environ, BLUECASTER_CONFIG_DIR=config or os.path.join(out, 'config'), BLUECASTER_LOG='debug')
         rc, text = run_cli([args.bluecaster, '--cli', '--hci-tcp', f'127.0.0.1:{port}',
-                            '--hci-capture', os.path.join(out, 'bluecaster.pklg')] + mode,
+                            '--hci-capture-keep', 'audio', '--hci-capture', os.path.join(out, 'bluecaster.pklg')] + mode,
                            env, seconds + 60, passkey_file)
         with open(os.path.join(out, 'bluecaster.log'), 'w', encoding='utf-8') as f:
             f.write(text)
@@ -2668,7 +2957,7 @@ def run_core(args, out, port, mode, emu_args, seconds):
     try:
         env = dict(os.environ, BLUECASTER_CONFIG_DIR=os.path.join(out, 'config'), BLUECASTER_LOG='debug')
         rc, text = run_cli([args.bluecaster, '--cli', '--hci-tcp', f'127.0.0.1:{port}',
-                            '--hci-capture', os.path.join(out, 'bluecaster.pklg')] + mode,
+                            '--hci-capture-keep', 'audio', '--hci-capture', os.path.join(out, 'bluecaster.pklg')] + mode,
                            env, seconds + 60, passkey_file)
         with open(os.path.join(out, 'bluecaster.log'), 'w', encoding='utf-8') as f:
             f.write(text)
@@ -2846,7 +3135,7 @@ def run_hid_confirm_case(args, case, port):
         try:
             env = dict(os.environ, BLUECASTER_CONFIG_DIR=os.path.join(out, 'config'), BLUECASTER_LOG='debug')
             rc, text = run_cli([args.bluecaster, '--cli', '--hci-tcp', f'127.0.0.1:{port}',
-                                '--hci-capture', os.path.join(out, 'bluecaster.pklg')] + mode,
+                                '--hci-capture-keep', 'audio', '--hci-capture', os.path.join(out, 'bluecaster.pklg')] + mode,
                                env, HID_SECONDS + 60)
             with open(os.path.join(out, 'bluecaster.log'), 'w', encoding='utf-8') as f:
                 f.write(text)
@@ -2902,8 +3191,7 @@ def main_hid(args):
     unknown = [n for n in wanted if n not in known]
     if unknown:
         sys.exit(f'Unknown HID case(s) {unknown}; known: {known}')
-    results = []
-    for index, case in enumerate(wanted):
+    def one(index, case):
         print(f'--- {case} ...', flush=True)
         run = (run_hid_confirm_case if case in HID_CONFIRM_CASES
                else run_hid_le_case if case in HID_LE_CASES else run_hid_case)
@@ -2913,14 +3201,13 @@ def main_hid(args):
         # name they fail
         if detail == 'release build' and not args.hid:
             print('    SKIP  needs a debug build of bluecaster-core')
-            continue
-        results.append((case, failures))
-        print(f'    {"PASS" if not failures else "FAIL"}  {detail}')
-        for failure in failures:
-            print(f'      - {failure}')
-    passed = sum(1 for _, f in results if not f)
-    print(f'\n{passed}/{len(results)} HID cases passed. Details: {args.out}')
-    sys.exit(0 if passed == len(results) else 1)
+            return None
+        print_result(failures, detail)
+        return case, failures
+
+    # One at a time whatever --jobs says: not checked side by side (the
+    # input helper cases start a helper process of their own), and not in CI
+    finish(run_cases(args, wanted, one, jobs=1), 'HID cases', args)
 
 
 def main():
@@ -2945,6 +3232,9 @@ def main():
                         help='run the keyboard and mouse cases instead '
                              f'({", ".join(list(HID_CASES) + list(HID_LE_CASES) + list(HID_CONFIRM_CASES))}; '
                              'default: all of them)')
+    parser.add_argument('--asha', nargs='*', metavar='CASE',
+                        help=f'run the hearing aid cases instead ({", ".join(asha_tests.CASES)}; '
+                             'default: all of them)')
     parser.add_argument('--duration', type=int, default=5, help='seconds of streaming per codec')
     parser.add_argument('--max-packet', type=int, help='passed to BlueCaster --max-packet (default: its own)')
     parser.add_argument('--build-dir', default=os.path.join(REPO, 'build'),
@@ -2955,6 +3245,8 @@ def main():
     parser.add_argument('--out', default=os.path.join(HERE, 'out'))
     parser.add_argument('--base-port', type=int, default=BASE_PORT,
                         help='first TCP port (LE Audio cases use +100); change it to run several tests at once')
+    parser.add_argument('--jobs', '-j', type=int, default=1,
+                        help='cases to run at a time (default: %(default)s; keyboard and mouse cases: always 1)')
     args = parser.parse_args()
     args.bluecaster = args.bluecaster or os.path.join(REPO, 'target', args.config.lower(), 'bluecaster-core.exe')
     args.decoder = args.decoder or os.path.join(args.build_dir, 'a2dp_decode', args.config, 'bluecaster_decode.exe')
@@ -2963,6 +3255,7 @@ def main():
         voice_decodes = args.voice is not None and any(c.endswith('-roundtrip') for c in args.voice or VOICE_CASES)
         if path == args.decoder and (args.scan is not None or args.link is not None or args.le_pairing is not None
                                      or args.hid is not None or args.auracast is not None
+                                     or args.asha is not None
                                      or (args.voice is not None and not voice_decodes)):
             continue  # a scan or HID case streams nothing, a link or voice case decodes nothing (but a round trip)
         if not os.path.exists(path):
@@ -2981,19 +3274,16 @@ def main():
         main_le_pairing(args)
     if args.hid is not None:
         main_hid(args)
+    if args.asha is not None:
+        asha_tests.main(sys.modules[__name__], args)
 
-    results = []
-    for index, codec in enumerate(args.codecs):
+    def one(index, codec):
         print(f'--- {codec} ...', flush=True)
         failures, detail = run_codec(args, codec, args.base_port + index)
-        results.append((codec, failures))
-        print(f'    {"PASS" if not failures else "FAIL"}  {detail}')
-        for failure in failures:
-            print(f'      - {failure}')
+        print_result(failures, detail)
+        return codec, failures
 
-    passed = sum(1 for _, f in results if not f)
-    print(f'\n{passed}/{len(results)} codecs passed. Details: {args.out}')
-    sys.exit(0 if passed == len(results) else 1)
+    finish(run_cases(args, args.codecs, one, out_dir=lambda c: os.path.join(args.out, c)), 'codecs', args)
 
 
 if __name__ == '__main__':

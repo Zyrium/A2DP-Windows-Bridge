@@ -97,8 +97,8 @@ use std::thread::{JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
 use btstack_sys::consts::{
-    HCI_ACL_DATA_PACKET, HCI_COMMAND_DATA_PACKET, HCI_EVENT_PACKET, HCI_EVENT_SCO_CAN_SEND_NOW, HCI_ISO_DATA_PACKET,
-    HCI_SCO_DATA_PACKET,
+    HCI_ACL_DATA_PACKET, HCI_COMMAND_DATA_PACKET, HCI_EVENT_NUMBER_OF_COMPLETED_PACKETS, HCI_EVENT_PACKET,
+    HCI_EVENT_SCO_CAN_SEND_NOW, HCI_ISO_DATA_PACKET, HCI_SCO_DATA_PACKET,
 };
 use btstack_sys::{ControlData, ControlKind, ControlRecipient, ControlRequest, HciBackend, Upstream, UsbDescriptors};
 use nusb::descriptors::TransferType;
@@ -371,6 +371,10 @@ pub struct UsbSelector {
     /// Instance ID of the adapter tried first when several are on WinUSB:
     /// the one the chipset setup (Realtek firmware) was made for
     pub preferred: Option<String>,
+    /// VID:PID of MediaTek controllers under another maker's VID (laptop
+    /// modules, e.g. Foxconn 0489:E0D8, #674); MediaTek's own VID needs no
+    /// entry
+    pub mediatek: Vec<(u16, u16)>,
 }
 
 impl UsbSelector {
@@ -1089,6 +1093,11 @@ impl UsbTransport {
 
 const MEDIATEK_VID: u16 = 0x0E8D;
 
+/// A MediaTek controller: MediaTek's VID, or a module the selector lists
+fn is_mediatek(selector: &UsbSelector, vid: u16, pid: u16) -> bool {
+    vid == MEDIATEK_VID || selector.mediatek.contains(&(vid, pid))
+}
+
 /// GET_STATUS of an endpoint: halted, or no answer
 fn halted(interface: &Interface, addr: u8) -> bool {
     let status = interface
@@ -1319,7 +1328,8 @@ impl HciBackend for UsbTransport {
         // A MediaTek controller seems to keep its data toggle on a clear: a
         // clear of a running pipe cost the first event after a restart
         // (#86). Its pipes are cleared only when halted.
-        let keep = |addr: u8| vid == MEDIATEK_VID && !halted(&interface, addr);
+        let mediatek = is_mediatek(&self.selector, vid, pid);
+        let keep = |addr: u8| mediatek && !halted(&interface, addr);
         for (name, r) in [
             ("event", (!keep(event_addr)).then(|| event_in.clear_halt().wait())),
             ("ACL in", (!keep(acl_in_addr)).then(|| acl_in.clear_halt().wait())),
@@ -1336,7 +1346,7 @@ impl HciBackend for UsbTransport {
         }
         // Interface 1 only when the stack offers voice
         let sco = if self.sco { Sco::claim(&device) } else { None };
-        let iso = crate::iso_intr::IsoInterface::open(&device, vid, &upstream);
+        let iso = crate::iso_intr::IsoInterface::open(&device, mediatek, &upstream);
         STATS.take();
         tracing::info!(
             target: "hci",
@@ -1909,6 +1919,7 @@ fn acl_writer_loop(
             continue;
         };
         let len = c.actual_len;
+        let handle = acl_handle(&c.buffer);
         let _ = recycle.send(c.buffer);
         if let Some(at) = submitted.pop_front() {
             ACL_OUT_LATENCY_US.fetch_max(at.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -1928,12 +1939,13 @@ fn acl_writer_loop(
             upstream.fail(&format!("ACL write: {e}"));
             break;
         }
+        let mut dropped = vec![handle];
         if matches!(e, TransferError::Stall) {
             // The writes behind it fail as well, and every later one until
             // the pipe is cleared
-            let behind = cancel_out(ep, &recycle);
+            dropped.extend(cancel_out(ep, &recycle));
             submitted.clear();
-            tracing::warn!(target: "hci", "USB: ACL write failed ({e}), {} packet(s) dropped", 1 + behind);
+            tracing::warn!(target: "hci", "USB: ACL write failed ({e}), {} packet(s) dropped", dropped.len());
             if let Err(e) = ep.clear_halt().wait() {
                 tracing::warn!(target: "hci", "USB: clearing the ACL out pipe failed: {e}");
             } else {
@@ -1942,19 +1954,28 @@ fn acl_writer_loop(
         } else {
             tracing::warn!(target: "hci", "USB: ACL write failed ({e}), packet dropped");
         }
+        // BTstack counted these as held by the controller, which never got
+        // them and so never reports them completed: without this, each one
+        // takes a controller buffer for as long as the link lasts (#616)
+        if let Some(event) = completed_packets_event(&dropped) {
+            upstream.deliver(HCI_EVENT_PACKET, &event);
+        }
     }
     let cancelled = cancel_out(ep, &recycle);
-    tracing::debug!("USB: ACL writer stopped ({cancelled} write(s) cancelled)");
+    tracing::debug!("USB: ACL writer stopped ({} write(s) cancelled)", cancelled.len());
 }
 
-/// Cancels the pending OUT transfers and waits for them; returns how many
-/// were pending
-fn cancel_out(ep: &mut Endpoint<Bulk, Out>, recycle: &mpsc::Sender<Buffer>) -> usize {
-    let pending = ep.pending();
+/// Cancels the pending OUT transfers and waits for them; returns the
+/// handles of those that failed (the controller did not get them)
+fn cancel_out(ep: &mut Endpoint<Bulk, Out>, recycle: &mpsc::Sender<Buffer>) -> Vec<u16> {
+    let mut failed = Vec::new();
     ep.cancel_all();
     while ep.pending() > 0 {
         match ep.wait_next_complete(Duration::from_secs(1)) {
             Some(c) => {
+                if c.status.is_err() {
+                    failed.push(acl_handle(&c.buffer));
+                }
                 let _ = recycle.send(c.buffer);
             }
             None => {
@@ -1963,7 +1984,34 @@ fn cancel_out(ep: &mut Endpoint<Bulk, Out>, recycle: &mpsc::Sender<Buffer>) -> u
             }
         }
     }
-    pending
+    failed
+}
+
+/// The connection handle of an ACL / ISO packet (without its flags)
+fn acl_handle(packet: &[u8]) -> u16 {
+    le16(packet) & 0x0FFF
+}
+
+/// A Number Of Completed Packets event for packets the controller never got,
+/// one entry per handle; None without any
+fn completed_packets_event(handles: &[u16]) -> Option<Vec<u8>> {
+    let mut counts: Vec<(u16, u16)> = Vec::new();
+    for &h in handles {
+        match counts.iter_mut().find(|(c, _)| *c == h) {
+            Some((_, n)) => *n += 1,
+            None => counts.push((h, 1)),
+        }
+    }
+    if counts.is_empty() {
+        return None;
+    }
+    let mut event = vec![HCI_EVENT_NUMBER_OF_COMPLETED_PACKETS, 0, counts.len() as u8];
+    for (h, n) in counts {
+        event.extend_from_slice(&h.to_le_bytes());
+        event.extend_from_slice(&n.to_le_bytes());
+    }
+    event[1] = (event.len() - 2) as u8;
+    Some(event)
 }
 
 /// Sends the commands in the order BTstack hands them over and reports each
@@ -2032,6 +2080,19 @@ fn writer_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropped_writes_free_their_slots() {
+        assert_eq!(completed_packets_event(&[]), None);
+        // Flags (packet boundary) are not part of the handle
+        assert_eq!(acl_handle(&[0x81, 0x20, 0x0A, 0x00]), 0x081);
+        assert_eq!(completed_packets_event(&[0x081]), Some(vec![0x13, 5, 1, 0x81, 0x00, 1, 0]));
+        // One entry per handle, counted
+        assert_eq!(
+            completed_packets_event(&[0x081, 0x040, 0x081]),
+            Some(vec![0x13, 9, 2, 0x81, 0x00, 2, 0, 0x40, 0x00, 1, 0])
+        );
+    }
 
     #[test]
     fn iso_goes_through_the_acl_slot() {
@@ -2197,6 +2258,17 @@ mod tests {
         let id = UsbSelector::from_arg(r"usb\vid_0bda&pid_8771\1").unwrap();
         assert!(id.takes(&usb_candidate(0x0BDA, 0x8771, true, false)));
         assert!(!id.takes(&usb_candidate(0x0BDA, 0x8772, true, false)));
+    }
+
+    #[test]
+    fn mediatek_by_vid_or_listed_module() {
+        let sel = UsbSelector { mediatek: vec![(0x0489, 0xE0D8)], ..Default::default() };
+        assert!(is_mediatek(&sel, 0x0E8D, 0x7925));
+        // MT7922 under Foxconn's VID (#674)
+        assert!(is_mediatek(&sel, 0x0489, 0xE0D8));
+        // Foxconn's VID is on other makers' chips too
+        assert!(!is_mediatek(&sel, 0x0489, 0xE0C7));
+        assert!(!is_mediatek(&UsbSelector::default(), 0x0489, 0xE0D8));
     }
 
     #[test]

@@ -9,7 +9,9 @@
 //! own. FastStream packets are always three padded SBC frames (PipeWire), so
 //! a round does not flush a partly filled one ([`Packetizer::end_round`]).
 //! aptX Adaptive's encoder outputs whole media packets, its own RTP header
-//! included: each goes out as is.
+//! included: each goes out as is. SSC has no media payload header either: its
+//! encoder outputs whole payloads of one or two frames, and its RTP timestamp
+//! counts packets (1, 2, 3, ...) as a Galaxy phone's does, not samples.
 
 use bt_host::media::{MAX_MEDIA_PACKET_SIZE, MediaPacket, RTP_HEADER_SIZE};
 use codec::CodecKind;
@@ -20,9 +22,18 @@ use codec::CodecKind;
 /// PipeWire's decoder takes no other). AAC: one LATM AudioMuxElement per
 /// packet; concatenated ones (small frames of quiet audio) are not
 /// decodable, and sinks such as the JBL Tune 510BT stay silent (issue #87).
-/// aptX Adaptive: one RTP packet per output.
+/// aptX Adaptive: one RTP packet per output. SSC: one or two frames per
+/// packet as a Galaxy phone sends them, which its encoder outputs together.
 fn one_output_per_packet(kind: CodecKind) -> bool {
-    matches!(kind, CodecKind::Ldac | CodecKind::Opus | CodecKind::Opus05 | CodecKind::Aac | CodecKind::AptxAdaptive)
+    matches!(
+        kind,
+        CodecKind::Ldac
+            | CodecKind::Opus
+            | CodecKind::Opus05
+            | CodecKind::Aac
+            | CodecKind::AptxAdaptive
+            | CodecKind::Ssc
+    )
 }
 
 pub struct Packetizer {
@@ -34,6 +45,8 @@ pub struct Packetizer {
     frames: u32,
     first_ts: u32,
     lhdc_seq: u8,
+    /// SSC: packets sent in this stream, the RTP timestamp of the last
+    ssc_packets: u32,
 }
 
 /// Codec data that fits one media payload of `mtu` bytes (RTP header
@@ -83,6 +96,7 @@ impl Packetizer {
             frames: 0,
             first_ts: 0,
             lhdc_seq: 0,
+            ssc_packets: 0,
         }
     }
 
@@ -90,6 +104,7 @@ impl Packetizer {
         self.packet.len = self.header as u16;
         self.frames = 0;
         self.lhdc_seq = 0;
+        self.ssc_packets = 0;
     }
 
     fn raw_len(&self) -> usize {
@@ -154,7 +169,14 @@ impl Packetizer {
             }
             _ => {}
         }
-        self.packet.timestamp = self.first_ts;
+        self.packet.timestamp = if self.kind == CodecKind::Ssc {
+            // A Galaxy phone numbers the packets of a stream from 1; the
+            // frames carry their own sequence number
+            self.ssc_packets = self.ssc_packets.wrapping_add(1);
+            self.ssc_packets
+        } else {
+            self.first_ts
+        };
         self.packet.marker = self.packet.rtp && codec::dev::overrides().rtp_marker;
         tracing::trace!(
             "packetizer: packet timestamp {}, {} frames, {} bytes, header {:02x?}",
@@ -286,6 +308,26 @@ mod tests {
         p.flush(&mut |pk| out.push(pk.payload().to_vec()));
         assert_eq!(out[0], vec![3 << 2, 0, 1, 2, 3]);
         assert_eq!(out[1], vec![1 << 2, 1, 4]);
+    }
+
+    #[test]
+    fn ssc_payloads_go_out_as_encoded() {
+        // No media payload header; small frames are not merged
+        let mut p = Packetizer::new(CodecKind::Ssc, 660, 44100);
+        let mut out = Vec::new();
+        p.push(&[0xFF, 0xF0, 1], 1, 0, &mut |pk| out.push((pk.payload().to_vec(), pk.timestamp, pk.rtp)));
+        p.push(&[0xFF, 0xE6, 2, 0xFF, 0xE6, 3], 2, 864, &mut |pk| {
+            out.push((pk.payload().to_vec(), pk.timestamp, pk.rtp))
+        });
+        assert_eq!(p.flush(&mut |_| unreachable!()), 0);
+        // The timestamp counts packets from 1, whatever their frames
+        assert_eq!(out, vec![(vec![0xFF, 0xF0, 1], 1, true), (vec![0xFF, 0xE6, 2, 0xFF, 0xE6, 3], 2, true)]);
+        // ... and starts over with the stream
+        p.reset();
+        out.clear();
+        p.push(&[0xFF, 0xF0, 4], 1, 2592, &mut |pk| out.push((pk.payload().to_vec(), pk.timestamp, pk.rtp)));
+        assert_eq!(out, vec![(vec![0xFF, 0xF0, 4], 1, true)]);
+        assert_eq!(max_raw(CodecKind::Ssc, 660, 44100), 660);
     }
 
     #[test]

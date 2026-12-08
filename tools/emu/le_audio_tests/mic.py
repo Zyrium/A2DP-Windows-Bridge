@@ -19,15 +19,26 @@ cases tagged 'mic'. The playback direction is checked as in every case
   - the 1 kHz tone (amplitude 0.5) in every 100 ms block of mic.wav but a
     short gap at the start and the end
 
-  mic-stereo     stereo headset with a microphone: 48_6_2 to it, 32_2_2 from
-                 it (high reliability as well), both on the one CIS
+  mic-stereo     stereo headset with a microphone: 32_2_2 to it and from it
+                 (the sinks follow the microphone, issue #641; high
+                 reliability both ways), both on the one CIS
   mic-earbuds    two earbuds, only the left one with a microphone: its CIS
                  carries both directions, the right one plays only
   mic-mono-16k   mono headset, 16_2_1 both ways (its microphone takes 16 kHz
                  only)
   mic-rate-16k   stereo headset whose microphone takes 16 and 32 kHz, 16 kHz
                  chosen (--mic-rate 16000, the rate chosen with Auto-select
-                 off): 16_2_2 from it instead of 32_2_2
+                 off): 16_2_2 from it and to it instead of 32_2_2
+  mic-ll-game    stereo headset without a GMAP role, LC3 LL (--le-low-latency)
+                 and no rate chosen for the microphone: 48 kHz to it with
+                 the Game context, 16 kHz from it (issue #743)
+  mic-ll-game-refused  mic-ll-game with a headset that rejects Enable with
+                 the Game context (--reject-game-enable): the stream is set
+                 up again on a new link with the usual configuration, the
+                 microphone stays (issue #743)
+  mic-manual-game  LC3 manual's Game context (--le-preset 48_3_1 --le-game-mic
+                 16_2_1): that preset to the headset with the Game context,
+                 exactly that microphone preset from it (Conversational)
   mic-stereo-agent  mic-stereo with the session agent (--session-agent):
                  the microphone decoded in the core, written to mic.wav by
                  the agent; the same checks, the frame count exact
@@ -41,16 +52,26 @@ import wave
 
 from .case import MONO_TONES, Case
 
-STEREO = r'LC3 48000 Hz 10 ms 155 octets, 2 channel\(s\) over 1 CIS'
-EARBUDS = r'LC3 48000 Hz 10 ms 155 octets, 2 channel\(s\) over 2 CIS'
+# The sinks take the microphone's preset (plan.rs sinks_follow_microphone)
+STEREO = r'LC3 32000 Hz 10 ms 80 octets, 2 channel\(s\) over 1 CIS'
+EARBUDS = r'LC3 32000 Hz 10 ms 80 octets, 2 channel\(s\) over 2 CIS'
+STEREO_16K = r'LC3 16000 Hz 10 ms 40 octets, 2 channel\(s\) over 1 CIS'
+GAME_DUPLEX = r'LC3 48000 Hz 7\.5 ms 117 octets, 2 channel\(s\) over 1 CIS'
+FOLLOW = 'LE Audio plan: sinks follow the microphone: '
 
 CASES = [
     Case('mic-stereo', 'stereo', STEREO, sink_args=['--mic'], tags=('mic',)),
     Case('mic-earbuds', 'earbuds', EARBUDS, sink_args=['--mic', '1'], tags=('mic',)),
     Case('mic-mono-16k', 'mono', r'LC3 16000 Hz 10 ms 40 octets, 1 channel\(s\) over 1 CIS', tones=MONO_TONES,
          sink_args=['--mic', '--mic-rates', '16000'], bluecaster_args=['--le-preset', '16_2_1'], tags=('mic',)),
-    Case('mic-rate-16k', 'stereo', STEREO, sink_args=['--mic'], bluecaster_args=['--mic-rate', '16000'],
+    Case('mic-rate-16k', 'stereo', STEREO_16K, sink_args=['--mic'], bluecaster_args=['--mic-rate', '16000'],
          tags=('mic',)),
+    Case('mic-ll-game', 'stereo', GAME_DUPLEX, sink_args=['--mic'], bluecaster_args=['--le-low-latency'],
+         tags=('mic',)),
+    Case('mic-ll-game-refused', 'stereo', STEREO, sink_args=['--mic', '--reject-game-enable'],
+         bluecaster_args=['--le-low-latency'], tags=('mic',)),
+    Case('mic-manual-game', 'stereo', r'LC3 48000 Hz 7\.5 ms 90 octets, 2 channel\(s\) over 1 CIS',
+         sink_args=['--mic'], bluecaster_args=['--le-preset', '48_3_1', '--le-game-mic', '16_2_1'], tags=('mic',)),
     Case('mic-stereo-agent', 'stereo', STEREO, sink_args=['--mic'], bluecaster_args=['--session-agent'],
          tags=('mic',)),
 ]
@@ -61,6 +82,9 @@ EXPECTED = {
     'mic-earbuds': ('32_2_2', 32000, 1),
     'mic-mono-16k': ('16_2_1', 16000, 1),
     'mic-rate-16k': ('16_2_2', 16000, 1),
+    'mic-ll-game': ('16_2_1', 16000, 1),
+    'mic-ll-game-refused': ('32_2_2', 32000, 1),
+    'mic-manual-game': ('16_2_1', 16000, 1),
     'mic-stereo-agent': ('32_2_2', 32000, 1),
 }
 # The microphone output in the session agent: the core's and the agent's lines
@@ -158,12 +182,31 @@ def check(case, ctx):
     log = ctx['bluecaster_log']
     sink_log = ctx['sink_log']
     preset, rate, mic_cis = EXPECTED[case.name]
-    m = re.search(r'LE Audio: microphone: LC3 (\d+) kHz 10 ms (\d+) octets \(\d+ kbps\), (\d+) ch over (\d+) CIS, '
-                  r'(\S+)', log)
+    # (the last one: a stream set up again plans it again)
+    planned = list(re.finditer(r'LE Audio: microphone: LC3 (\d+) kHz 10 ms (\d+) octets \(\d+ kbps\), (\d+) ch over '
+                               r'(\d+) CIS, (\S+)', log))
+    m = planned[-1] if planned else None
     if not m:
         failures.append('BlueCaster did not plan the microphone ("LE Audio: microphone: LC3 ...")')
     elif (int(m.group(1)) * 1000, m.group(5), int(m.group(4))) != (rate, preset, mic_cis):
         failures.append(f'microphone planned as {m.group(0)} (expected {preset}, {rate} Hz, {mic_cis} CIS)')
+    # Without an explicit preset, the sinks take the microphone's one;
+    # not next to the Game context's presets
+    apart = '--le-preset' in case.bluecaster_args or case.name == 'mic-ll-game'
+    if apart == (FOLLOW in log):
+        failures.append(f'bluecaster.log: "{FOLLOW}..." ' + ('missing' if FOLLOW not in log else 'although apart'))
+    if case.name == 'mic-ll-game-refused':
+        for line in ('Game context available: 48_5_1, 48_3_1 first', 'trying the usual configuration'):
+            if line not in log:
+                failures.append(f'bluecaster.log: no "{line}"')
+        if 'trying without it' in log:
+            failures.append('bluecaster.log: the microphone was given up')
+    if case.name in ('mic-ll-game', 'mic-manual-game'):
+        for line in ('Enable metadata: contexts 0x0008', 'Enable metadata (microphone): contexts 0x0002'):
+            if line not in log:
+                failures.append(f'bluecaster.log: no "{line}" (Game to the headset, Conversational from it)')
+    if case.name == 'mic-ll-game' and 'Game context available: 48_5_1, 48_3_1 first' not in log:
+        failures.append('bluecaster.log: no "Game context available: 48_5_1, 48_3_1 first ..."')
     if '--session-agent' in case.bluecaster_args:
         failures += [f'bluecaster.log: "{line}" missing' for line in AGENT_LINES if line not in log]
     elif 'voice render:' in log:

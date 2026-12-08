@@ -63,7 +63,7 @@ impl RenderError {
         }
     }
 
-    fn from_wasapi(context: &'static str, e: wasapi::WasapiError) -> RenderError {
+    pub(crate) fn from_wasapi(context: &'static str, e: wasapi::WasapiError) -> RenderError {
         match e {
             wasapi::WasapiError::Windows(w) => {
                 RenderError::Windows { context, hresult: w.code().0 as u32, message: w.message() }

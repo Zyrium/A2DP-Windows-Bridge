@@ -1,6 +1,7 @@
 //! Group `migration` in the agent: the files of the fixed list read from
 //! the signed-in user's folder ([`set_user_folder`]), the secret ones
-//! decrypted for the user. Nothing outside the list is read, links are
+//! decrypted for the user, and each adapter's LE bonds file beside the
+//! list's one. Nothing outside the list is read, links are
 //! not followed, and nothing in the folder is changed: the user's files
 //! stay as they are (the installed app, or a return to it, still has them).
 
@@ -9,7 +10,9 @@ use std::sync::OnceLock;
 
 use serde_json::Value;
 
-use crate::host::migration::{Entry, Found, Item, Request, to_hex};
+use crate::host::migration::{
+    AdapterLeBonds, Entry, Found, Item, MAX_ADAPTER_LE_BONDS, Request, adapter_of_le_bonds_file, to_hex,
+};
 use crate::wire::{ErrorCode, WireError, decode, reply};
 use crate::{AgentContext, Handler};
 
@@ -38,7 +41,13 @@ struct Migration {
 /// One item of the folder `dir`
 pub(crate) fn read_item(dir: &Path, item: Item) -> Found {
     let path = item.relative_path().split('/').fold(dir.to_path_buf(), |p, part| p.join(part));
-    let meta = match std::fs::symlink_metadata(&path) {
+    read_file(&path, item)
+}
+
+/// The file `path`, within the limits of `item` (its own file, or one of
+/// its kind)
+fn read_file(path: &Path, item: Item) -> Found {
+    let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Found::Missing,
         Err(_) => return Found::Unreadable,
@@ -52,13 +61,13 @@ pub(crate) fn read_item(dir: &Path, item: Item) -> Found {
         return Found::TooLarge;
     }
     let data = if item.secret() {
-        match win_sys::dpapi::read_user_secret(&path) {
+        match win_sys::dpapi::read_user_secret(path) {
             Ok(Some(d)) => d,
             Ok(None) => return Found::Unreadable,
             Err(_) => return Found::Unreadable,
         }
     } else {
-        match std::fs::read(&path) {
+        match std::fs::read(path) {
             Ok(d) => d,
             Err(_) => return Found::Unreadable,
         }
@@ -74,17 +83,55 @@ pub(crate) fn collect(dir: &Path) -> Vec<Entry> {
     Item::ALL.iter().map(|&item| Entry { item, found: read_item(dir, item) }).collect()
 }
 
+/// The LE bonds file of each adapter in the folder `dir`
+/// (`pairing/le_audio_bonds_<12 hex digits>.tlv` and no other name), by
+/// name, [`MAX_ADAPTER_LE_BONDS`] at most
+pub(crate) fn collect_adapter_le_bonds(dir: &Path) -> Vec<AdapterLeBonds> {
+    let pairing = dir.join("pairing");
+    let Ok(read) = std::fs::read_dir(&pairing) else { return Vec::new() };
+    let mut adapters: Vec<String> = read
+        .filter_map(|e| e.ok())
+        .filter_map(|e| adapter_of_le_bonds_file(e.file_name().to_str()?))
+        .collect();
+    adapters.sort();
+    adapters.dedup();
+    if adapters.len() > MAX_ADAPTER_LE_BONDS {
+        tracing::warn!(
+            "migration: {} adapters have LE bonds, only {MAX_ADAPTER_LE_BONDS} are sent",
+            adapters.len()
+        );
+        adapters.truncate(MAX_ADAPTER_LE_BONDS);
+    }
+    adapters
+        .into_iter()
+        .map(|adapter| {
+            let found = read_file(&pairing.join(format!("le_audio_bonds_{adapter}.tlv")), Item::LeBonds);
+            AdapterLeBonds { adapter, found }
+        })
+        .collect()
+}
+
 impl Handler for Migration {
     fn request(&mut self, body: Value) -> Result<Value, WireError> {
-        let Request::Collect = decode(body)?;
+        let request: Request = decode(body)?;
         let Some(dir) = &self.folder else {
             tracing::warn!("migration: this agent knows no user folder");
             return Err(WireError::new(ErrorCode::Failed, "no user folder"));
         };
-        let entries = collect(dir);
-        let sent = entries.iter().filter(|e| matches!(e.found, Found::Data { .. })).count();
-        tracing::info!("migration: {sent} of {} files sent to the core", entries.len());
-        reply(entries)
+        match request {
+            Request::Collect => {
+                let entries = collect(dir);
+                let sent = entries.iter().filter(|e| matches!(e.found, Found::Data { .. })).count();
+                tracing::info!("migration: {sent} of {} files sent to the core", entries.len());
+                reply(entries)
+            }
+            Request::CollectAdapterLeBonds => {
+                let bonds = collect_adapter_le_bonds(dir);
+                let sent = bonds.iter().filter(|b| matches!(b.found, Found::Data { .. })).count();
+                tracing::info!("migration: {sent} of {} adapters' LE bonds sent to the core", bonds.len());
+                reply(bonds)
+            }
+        }
     }
 }
 
@@ -139,6 +186,38 @@ mod tests {
         assert_eq!(read_item(&d, Item::Settings), Found::Unreadable);
         // The undecryptable file is not renamed or rewritten
         assert_eq!(std::fs::read(d.join("pairing").join("link_keys.txt")).unwrap(), foreign);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn each_adapters_bonds_are_read_and_nothing_else_of_the_folder() {
+        let d = temp("adapters");
+        let pairing = d.join("pairing");
+        win_sys::dpapi::write_secret(&pairing.join("le_audio_bonds.tlv"), b"shared").unwrap();
+        win_sys::dpapi::write_secret(&pairing.join("le_audio_bonds_A1B2C3D4E5F6.tlv"), b"first").unwrap();
+        win_sys::dpapi::write_secret(&pairing.join("le_audio_bonds_0011223344FF.tlv"), b"second").unwrap();
+        for other in ["le_audio_bonds_A1B2C3D4E5F6.tmp", "le_audio_bonds_A1B2.tlv", "le_audio_bonds_A1B2C3D4E5FX.tlv"] {
+            std::fs::write(pairing.join(other), "x").unwrap();
+        }
+        // A folder of that name is not a bonds file
+        std::fs::create_dir_all(pairing.join("le_audio_bonds_0A0B0C0D0E0F.tlv")).unwrap();
+        let bonds = collect_adapter_le_bonds(&d);
+        let adapters: Vec<&str> = bonds.iter().map(|b| b.adapter.as_str()).collect();
+        assert_eq!(adapters, ["0011223344FF", "0A0B0C0D0E0F", "A1B2C3D4E5F6"]);
+        assert_eq!(data(&bonds[0].found), b"second");
+        assert_eq!(bonds[1].found, Found::Unreadable);
+        assert_eq!(data(&bonds[2].found), b"first");
+        // More adapters than the move takes: the first ones by name
+        for i in 0..MAX_ADAPTER_LE_BONDS {
+            win_sys::dpapi::write_secret(&pairing.join(format!("le_audio_bonds_FF00000000{i:02X}.tlv")), b"more").unwrap();
+        }
+        assert_eq!(collect_adapter_le_bonds(&d).len(), MAX_ADAPTER_LE_BONDS);
+        // Without a pairing folder there are none
+        assert!(collect_adapter_le_bonds(&d.join("devices")).is_empty());
+        let mut h = Migration { folder: Some(d.clone()) };
+        let got: Vec<AdapterLeBonds> =
+            serde_json::from_value(h.request(serde_json::json!({"op": "collect_adapter_le_bonds"})).unwrap()).unwrap();
+        assert_eq!(got.len(), MAX_ADAPTER_LE_BONDS);
         let _ = std::fs::remove_dir_all(&d);
     }
 

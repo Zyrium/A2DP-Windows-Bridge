@@ -12,7 +12,8 @@ GMAS only with --gmap-role. The cases:
   gmap-earbuds           the same for two UGT earbuds (2 CIS on 2 links)
   gmap-off               UGT without --le-low-latency: the media preset
   gmap-not-ugt           GMAS with only Broadcast Game Receiver and
-                         --le-low-latency: the media preset
+                         --le-low-latency: BAP low latency (48_6_1: the media
+                         preset's LC3 setting, 20 ms on the radio)
   gmap-media-context     a UGT whose PACS has Media but not Game available:
                          48_3_gr with the Media context (not Unspecified)
 """
@@ -44,6 +45,8 @@ CASES = [
 GMAP_QOS = re.compile(r'Config QoS: CIG \d+ CIS \d+, SDU interval 7500 us, max SDU \d+, RTN 1, latency 15 ms, '
                       r'presentation delay 10000 us')
 ANY_QOS = re.compile(r'Config QoS: .*')
+# BAP's low-latency presets: at most 20 ms (the sink's preference may cap it)
+BAP_LL_LATENCY = re.compile(r'latency (1?\d|20) ms')
 
 
 def read(path):
@@ -91,6 +94,17 @@ def check(case, ctx):
                 failures.append(f'{side}: no Config QoS in the report')
             elif not all(GMAP_QOS.search(q) for q in qos):
                 failures.append(f'{side}: Config QoS is not GMAP 48_3_gr: {qos[0]}')
+    elif case.name == 'gmap-not-ugt':
+        # Low latency without GMAP: BAP 48_6_1 (10 ms frames, at most 20 ms)
+        qos = ANY_QOS.findall(sent_report)
+        if not qos:
+            failures.append('sent: no Config QoS in the report')
+        elif not all('SDU interval 10000 us' in q and BAP_LL_LATENCY.search(q) for q in qos):
+            failures.append(f'sent: Config QoS is not BAP low latency (10 ms frames, 20 ms at most): {qos[0]}')
+        if 'GMAP: BGR' not in log:
+            failures.append('BlueCaster did not log the sink\'s GMAP Role ("GMAP: BGR")')
+        if 'not a Unicast Game Terminal' not in log or 'BAP low latency first (48_6_1' not in log:
+            failures.append('no "not a Unicast Game Terminal ... BAP low latency first (48_6_1" in the log')
     elif 'gmap' in case.tags:
         # Not low latency: a media (high reliability) QoS
         if any('SDU interval 7500 us' in q or 'RTN 1,' in q for q in ANY_QOS.findall(sent_report)):
@@ -100,9 +114,4 @@ def check(case, ctx):
                 failures.append('BlueCaster did not log the sink\'s GMAP Role ("GMAP: UGT")')
             if 'GMAP: low latency off' not in log:
                 failures.append('no "GMAP: low latency off" in the log')
-        if case.name == 'gmap-not-ugt':
-            if 'GMAP: BGR' not in log:
-                failures.append('BlueCaster did not log the sink\'s GMAP Role ("GMAP: BGR")')
-            if 'not a Unicast Game Terminal' not in log:
-                failures.append('no "not a Unicast Game Terminal" in the log')
     return failures

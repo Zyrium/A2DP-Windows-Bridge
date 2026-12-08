@@ -135,6 +135,26 @@ impl Default for PresetTable {
 /// StreamRequest::preset_order)
 pub const DEFAULT_PRESET_ORDER: [&str; 6] = ["48_6_2", "48_4_2", "48_2_2", "32_2_2", "24_2_2", "16_2_2"];
 
+/// `order` with the BAP low-latency twin ("_1": 20 ms at most on the
+/// radio) of each high-reliability preset ("_2") ahead of the whole list,
+/// in the same order; the rest stays behind them as the fallback (issue
+/// #86: a MediaTek controller took 48_6_2's 100 ms as a 30 ms ISO interval
+/// with three SDUs per burst, which stalled most streams and added ~100 ms)
+pub fn low_latency_first(order: &[String]) -> Vec<String> {
+    let table = PresetTable::new();
+    let mut out: Vec<String> = order
+        .iter()
+        .filter_map(|n| n.strip_suffix("_2").map(|base| format!("{base}_1")))
+        .filter(|n| table.find(n).is_some())
+        .collect();
+    for n in order {
+        if !out.contains(n) {
+            out.push(n.clone());
+        }
+    }
+    out
+}
+
 /// The microphone of a conversational stream, best first: low latency, at
 /// most 32 kHz (plan_stream tries those with the sink preset's frame
 /// duration first)
@@ -170,6 +190,28 @@ fn make_gs(name: &str, hz: u32, frame_us: u16, octets: u16, latency_ms: u16) -> 
 mod tests {
     use super::*;
     use crate::defs::TARGET_LATENCY_BALANCED;
+
+    #[test]
+    fn low_latency_first_puts_the_bap_twins_ahead() {
+        let default: Vec<String> = DEFAULT_PRESET_ORDER.iter().map(|s| s.to_string()).collect();
+        let order = low_latency_first(&default);
+        assert_eq!(
+            order,
+            [
+                "48_6_1", "48_4_1", "48_2_1", "32_2_1", "24_2_1", "16_2_1", "48_6_2", "48_4_2", "48_2_2", "32_2_2",
+                "24_2_2", "16_2_2"
+            ]
+        );
+        let table = PresetTable::new();
+        for n in &order[..6] {
+            let p = table.find(n).unwrap();
+            assert!(p.max_transport_latency_ms <= 20, "{n}");
+        }
+        // Applied twice: the same; names without a twin stay where they are
+        assert_eq!(low_latency_first(&order), order);
+        let gr = vec!["48_3_gr".to_string(), "48_2_2".to_string()];
+        assert_eq!(low_latency_first(&gr), ["48_2_1", "48_3_gr", "48_2_2"]);
+    }
 
     /// v1's table (le_audio_presets.cpp at b819893), written out field by
     /// field: name, Hz, frame us, octets, target latency, framing, RTN,

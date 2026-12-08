@@ -3,6 +3,8 @@
 //! - [`usb::UsbTransport`]: a USB Bluetooth controller bound to WinUSB,
 //!   driven through `nusb` (HCI over USB, "H2")
 //! - [`tcp::TcpH4`]: H4 over TCP to a virtual controller (tools/emu)
+//! - [`shared::SharedRadio`]: a WinUSB controller shared with Windows'
+//!   BLE peripherals (experimental), wrapping [`usb::UsbTransport`]
 //!
 //! Both deliver whole HCI packets: they reassemble events and ACL packets
 //! that arrive split over several transfers or reads.
@@ -11,6 +13,7 @@
 
 pub mod iso_intr;
 pub mod reassembly;
+pub mod shared;
 pub mod tcp;
 pub mod usb;
 

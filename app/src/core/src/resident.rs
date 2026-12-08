@@ -53,6 +53,45 @@ fn tr(lang: &str, key: &str, default: &str) -> String {
     bluecaster_core::messages::translate(lang, key, default)
 }
 
+/// The tray menu's noise control (AirPods, #595): a heading that cannot be
+/// chosen, then each listening mode
+pub(crate) struct NoiseMenu {
+    pub title: String,
+    pub modes: Vec<NoiseItem>,
+}
+
+/// A listening mode in the tray menu: "noise:<i>" of `TrayView::noise_modes`,
+/// checked when in force
+pub(crate) struct NoiseItem {
+    pub id: String,
+    pub label: String,
+    pub checked: bool,
+}
+
+/// None when the earbuds offer no listening modes
+pub(crate) fn noise_menu(view: &TrayView) -> Option<NoiseMenu> {
+    if view.noise_modes.is_empty() {
+        return None;
+    }
+    let lang = view.language.as_str();
+    let modes = view.noise_modes.iter().enumerate().map(|(i, &m)| {
+        let (key, default) = match m {
+            ipc::NoiseMode::Off => ("ui.home.noise_off", "Off"),
+            ipc::NoiseMode::NoiseCancellation => ("ui.home.noise_cancellation", "Noise cancellation"),
+            ipc::NoiseMode::Transparency => ("ui.home.noise_transparency", "Transparency"),
+            ipc::NoiseMode::Adaptive => ("ui.home.noise_adaptive", "Adaptive"),
+        };
+        NoiseItem { id: format!("noise:{i}"), label: tr(lang, key, default), checked: view.noise == Some(m) }
+    });
+    Some(NoiseMenu { title: tr(lang, "ui.home.noise_control", "Noise control"), modes: modes.collect() })
+}
+
+/// The listening mode a "noise:<i>" menu item stands for
+pub(crate) fn noise_mode_of(view: &TrayView, id: &str) -> Option<ipc::NoiseMode> {
+    let i = id.strip_prefix("noise:")?.parse::<usize>().ok()?;
+    view.noise_modes.get(i).copied()
+}
+
 fn build_menu(view: &TrayView) -> Menu {
     let lang = view.language.as_str();
     let menu = Menu::new();
@@ -64,6 +103,13 @@ fn build_menu(view: &TrayView) -> Menu {
         let _ = menu.append(&CheckMenuItem::with_id(format!("profile:{i}"), label, true, active, None));
     }
     if !view.profiles.is_empty() {
+        let _ = menu.append(&PredefinedMenuItem::separator());
+    }
+    if let Some(noise) = noise_menu(view) {
+        let _ = menu.append(&MenuItem::with_id("noise", noise.title, false, None));
+        for m in noise.modes {
+            let _ = menu.append(&CheckMenuItem::with_id(m.id, m.label, true, m.checked, None));
+        }
         let _ = menu.append(&PredefinedMenuItem::separator());
     }
     let _ =
@@ -89,6 +135,7 @@ fn iso_counters(cis: u32, s: &bt_host::LeStreamStats) -> IsoCounters {
         underruns: s.underruns,
         dropped: s.overflows,
         prefill: s.prefill,
+        transport_latency_us: (s.transport_latency_us > 0).then_some(s.transport_latency_us),
     }
 }
 
@@ -440,6 +487,16 @@ pub(crate) fn service_hosts_core(state: &ipc::service_state::ServiceState, test_
     !test_instance && matches!(state, ipc::service_state::ServiceState::Installed { .. })
 }
 
+/// Windows does not throttle the core (win_sys::qos): as a service it
+/// would otherwise get too little CPU time for its USB traffic, and audio
+/// would drop out
+pub(crate) fn run_at_full_speed() {
+    match win_sys::qos::run_at_full_speed() {
+        Ok(()) => tracing::info!("power throttling: off for this process"),
+        Err(e) => tracing::warn!("power throttling: could not be turned off: {e}"),
+    }
+}
+
 pub fn run(args: &[String]) -> i32 {
     let background = args.iter().any(|a| a == "--background" || a == "--minimized");
     // The service and a per-user core never share the adapter. The Run
@@ -450,6 +507,7 @@ pub fn run(args: &[String]) -> i32 {
         tracing::info!("the service is installed: this core does not start");
         return EXIT_SERVICE_HOSTS;
     }
+    run_at_full_speed();
     let _instance = match win_sys::single_instance::SingleInstance::acquire(&ipc::core_mutex_name()) {
         Ok(Some(g)) => g,
         Ok(None) => {
@@ -479,6 +537,7 @@ pub fn run(args: &[String]) -> i32 {
 
     let (tx, rx) = mpsc::channel();
     let capture = HciCapture::new();
+    crate::know_saved_names(&capture, &bluecaster_core::paths::config_dir());
     // Now that the 2.0.x core and v1 have been stopped: moves their folder
     // if the first call (main, before the log) had to leave it. This
     // process holds their mutexes itself now, which the check would take
@@ -517,6 +576,8 @@ pub fn run(args: &[String]) -> i32 {
     };
     // A missing Run value, v1's, or one naming a copy of the core that is gone
     state.refresh_autostart(replaces_v1);
+    // Settings > Shortcut keys
+    state.apply_resync_hotkey();
     {
         let state = state.clone();
         std::thread::Builder::new()
@@ -603,6 +664,8 @@ pub fn run(args: &[String]) -> i32 {
                     labels: Vec::new(),
                     active_profile: None,
                     language: "en".into(),
+                    noise_modes: Vec::new(),
+                    noise: None,
                 });
                 // At the tray's own size: its image from the .ico, not the
                 // large one shrunk (issue #86)
@@ -653,7 +716,11 @@ pub fn run(args: &[String]) -> i32 {
                 "disconnect" => state.stop(),
                 "exit" => state.quit(),
                 other => {
-                    if let Some(i) = other.strip_prefix("profile:").and_then(|i| i.parse::<usize>().ok()) {
+                    if let Some(mode) = view.as_ref().and_then(|v| noise_mode_of(v, other)) {
+                        if !state.service.set_noise_control(mode) {
+                            tracing::info!("tray: the earbuds take no {mode:?} now");
+                        }
+                    } else if let Some(i) = other.strip_prefix("profile:").and_then(|i| i.parse::<usize>().ok()) {
                         let name = view.as_ref().and_then(|v| v.profiles.get(i).cloned());
                         if let Some(name) = name
                             && let Err(e) = state.start_profile(&name)
@@ -760,6 +827,7 @@ mod tests {
             overflows: 3,
             send_errors: 1,
             prefill: 6,
+            transport_latency_us: 4200,
             ..Default::default()
         };
         let earlier = bt_host::LeStreamStats { sdus_sent: 1800, bytes_sent: 279000, ..le };
@@ -770,7 +838,15 @@ mod tests {
         let (s, _) = link_sample(1000, &stats, Some(total), t0 + Duration::from_secs(1), 48000, Some((2, le)), false);
         assert_eq!(
             s.iso,
-            Some(IsoCounters { cis: 2, sdu_sets: 1000, silence: 12, underruns: 1, dropped: 3, prefill: 6 })
+            Some(IsoCounters {
+                cis: 2,
+                sdu_sets: 1000,
+                silence: 12,
+                underruns: 1,
+                dropped: 3,
+                prefill: 6,
+                transport_latency_us: Some(4200),
+            })
         );
         // The rates are the SDUs' (not the A2DP counters'), drops its own
         assert_eq!((s.bytes_per_second, s.packets_per_second), (31000.0, 200.0));

@@ -110,10 +110,16 @@ pub(crate) fn wants_admin(call: &Method, state: &dyn RuleState) -> Result<bool, 
                 if profile.mic_device_id.trim().to_ascii_lowercase().ends_with(".wav") {
                     return Err(not_in_service());
                 }
-                // The names go into the device list, one line per device
-                if [&profile.device_name, &profile.name]
-                    .iter()
-                    .any(|n| n.contains(|c: char| c == '|' || c.is_control()))
+                // The device's name goes into the device list, one
+                // "address|name" line per device: no line breaks, and no
+                // "|le" ending, which marks an LE Audio entry. The
+                // profile's own name is JSON, where "|" is fine: the UI
+                // names profiles "<device> | <codec>" (issue #616: every
+                // such save was refused in service mode).
+                let line_break = |n: &str| n.contains(char::is_control);
+                if line_break(&profile.device_name)
+                    || line_break(&profile.name)
+                    || profile.device_name.ends_with(bluecaster_core::devices::LEGACY_LE_SUFFIX)
                 {
                     return Err(err("profile.invalid", "error.invalid_address_format"));
                 }
@@ -345,18 +351,67 @@ mod tests {
         let admin_only: Vec<(&str, Method)> = vec![
             ("developer mode", settings_call(|x| x.developer_mode = true)),
             ("dev_debug", settings_call(|x| x.dev_debug.mtk_command = "01 02".into())),
-            ("dev_overrides", settings_call(|x| x.dev_overrides.rtp_marker = !x.dev_overrides.rtp_marker)),
+            ("dev_debug register", settings_call(|x| x.dev_debug.mtk_register = "40 02 1 2".into())),
+            ("LE keys to Windows", settings_call(|x| x.dev_debug.le_keys_to_windows = true)),
+            ("peripherals", settings_call(|x| x.dev_features.peripherals = true)),
+            ("pairing keys", settings_call(|x| x.dev_features.pairing_keys = true)),
+            ("chip tools", settings_call(|x| x.dev_features.chip_tools = true)),
             ("dev_log", settings_call(|x| x.dev_log.keep_days += 1)),
             ("custom firmware", settings_call(|x| x.realtek_custom_firmware = !x.realtek_custom_firmware)),
             ("chip", settings_call(|x| x.bt_chip_pid = 0x1234)),
             ("firmware stem", settings_call(|x| x.bt_chip_fw_stem = "x".into())),
             ("afh", settings_call(|x| x.afh = "other".into())),
             ("receiver", settings_call(|x| x.remote_sink = "10.0.0.1".into())),
+            ("shared radio", settings_call(|x| x.shared_radio_enabled = true)),
+            ("shared radio adapter", settings_call(|x| x.shared_radio_adapter = "8087:0033".into())),
+            (
+                "shared radio peers",
+                settings_call(|x| {
+                    x.shared_radio_peers =
+                        vec![ipc::SharedRadioPeer { address: "AC:8E:BD:28:83:A3".into(), name: String::new() }]
+                }),
+            ),
         ];
         for (what, call) in &admin_only {
             assert_eq!(code(check(&PLAIN, call, &s)).as_deref(), Some(NEEDS_ADMIN), "{what}");
             assert_eq!(check(&ADMIN, call, &s), Ok(()), "{what}");
         }
+        // Developer mode's overrides of the codec and the stream: they
+        // change only what BlueCaster plays, so no prompt each time
+        let stream_only: Vec<(&str, Method)> = vec![
+            ("dev_overrides", settings_call(|x| x.dev_overrides.rtp_marker = !x.dev_overrides.rtp_marker)),
+            ("ABR", settings_call(|x| x.dev_overrides.abr_extended = true)),
+            ("AAC bit rate", settings_call(|x| x.dev_overrides.aac_bitrate_kbps = 256)),
+            (
+                "LE presets and Game",
+                settings_call(|x| {
+                    x.dev_debug.le_media_preset = "48_5_1".into();
+                    x.dev_debug.le_mic_preset = "16_1_1".into();
+                    x.dev_debug.le_game_context = true;
+                }),
+            ),
+            ("CIG", settings_call(|x| x.dev_debug.le_latency_c_to_p_ms = 20)),
+            ("LE buffer", settings_call(|x| x.dev_debug.le_buffer_margin = Some(2))),
+            (
+                "sound and screens",
+                settings_call(|x| {
+                    x.dev_features.crossfeed = true;
+                    x.dev_features.developer_codecs = true;
+                    x.dev_features.tws = true;
+                    x.dev_features.measure = true;
+                    x.dev_features.services = true;
+                }),
+            ),
+        ];
+        for (what, call) in &stream_only {
+            assert_eq!(check(&PLAIN, call, &s), Ok(()), "{what}");
+        }
+        // One of them next to one that needs an administrator: the prompt
+        let both = settings_call(|x| {
+            x.dev_debug.le_media_preset = "48_5_1".into();
+            x.dev_debug.mtk_command = "01 02".into();
+        });
+        assert_eq!(code(check(&PLAIN, &both, &s)).as_deref(), Some(NEEDS_ADMIN));
         // Developer mode on already: the same settings sent again pass
         let on = Fake { settings: CoreSettings { debug_mode: true, ..CoreSettings::default() }, listed: Vec::new() };
         assert_eq!(check(&PLAIN, &settings_call(|x| x.developer_mode = true), &on), Ok(()));
@@ -384,8 +439,59 @@ mod tests {
         for mic in [r"C:\Windows\x.wav", "out.WAV ", "mic.wav"] {
             assert_eq!(code(check(&ADMIN, &profile(mic, "Buds"), &s)).as_deref(), Some(NOT_IN_SERVICE), "{mic}");
         }
-        for name in ["a|b", "a\nAA:BB:CC:DD:EE:04|x"] {
+        for name in ["a\nAA:BB:CC:DD:EE:04|x", "a\r", "Buds|le"] {
             assert_eq!(code(check(&PLAIN, &profile("", name), &s)).as_deref(), Some("profile.invalid"), "{name:?}");
+        }
+        // A "|" inside a device's name stays in its line
+        assert_eq!(check(&PLAIN, &profile("", "JBL | Tune"), &s), Ok(()));
+    }
+
+    /// Issue #616: the UI names a device's profile "<device> | <codec>",
+    /// and every such save (a codec chosen, a new device) was refused in
+    /// service mode
+    #[test]
+    fn the_uis_profile_names_are_saved() {
+        let s = fake();
+        let named = |name: &str| {
+            let mut p = crate::state::test_ipc_profile();
+            p.name = name.into();
+            p.device_address = "AA:BB:CC:DD:EE:03".into();
+            p.device_name = "Buds".into();
+            Method::ProfileSave { profile: Box::new(p), original_name: Some("Buds | Auto".into()) }
+        };
+        for name in ["Buds | Auto", "Buds | LDAC (2)", "Buds LE Audio", "My | own | name"] {
+            assert_eq!(check(&PLAIN, &named(name), &s), Ok(()), "{name:?}");
+        }
+        assert_eq!(code(check(&PLAIN, &named("Buds\n| LDAC"), &s)).as_deref(), Some("profile.invalid"));
+    }
+
+    /// Every call a normal client is refused with ipc.needs_admin is one
+    /// the session agent hands to the elevated helper (app.run_as_admin).
+    /// Issue #616: the agent took only the Admin class, so turning
+    /// developer mode off failed with ipc.admin_failed.
+    #[test]
+    fn every_call_that_needs_an_administrator_reaches_the_helper() {
+        let s = fake();
+        let on = Fake { settings: CoreSettings { debug_mode: true, ..CoreSettings::default() }, listed: Vec::new() };
+        let calls: Vec<(&Fake, Method)> = vec![
+            (&s, Method::DiagCaptureStart),
+            (&s, Method::HidRemove { address: "AA:BB:CC:DD:EE:01".into() }),
+            (&s, settings_call(|x| x.developer_mode = true)),
+            (&on, settings_call(|x| x.developer_mode = false)),
+            (&s, settings_call(|x| x.dev_log.keep_days += 1)),
+            (&s, Method::HidConnect { address: "AA:BB:CC:DD:EE:02".into() }),
+            (&s, Method::DiagInfo(Some(ipc::DiagInfoParams { mask: Some(false) }))),
+        ];
+        for (state, call) in &calls {
+            assert_eq!(code(check(&PLAIN, call, *state)).as_deref(), Some(NEEDS_ADMIN), "{call:?}");
+            let request = serde_json::to_string(call).unwrap();
+            assert!(session_host::elevation::core_request_ok(&request, "ab12"), "{call:?}");
+            // The helper's call is the one the ticket was made for
+            let back: Method = serde_json::from_str(&request).unwrap();
+            assert_eq!(serde_json::to_value(&back).unwrap(), serde_json::to_value(call).unwrap(), "{call:?}");
+            // It goes on the helper's command line (32767 characters)
+            let line = win_sys::elevation::join_args(&["--request", request.as_str(), "--ticket", "ab12"]);
+            assert!(line.len() < 16 * 1024, "{call:?}: {} characters", line.len());
         }
     }
 

@@ -55,12 +55,17 @@ pub const REQUEST_ARG: &str = "--request";
 /// Its ticket: `--ticket <hex>`
 pub const TICKET_ARG: &str = "--ticket";
 
-/// A request the agent may hand to the elevated helper: a call that needs
-/// an administrator (ipc::access), with a ticket of hex digits
+/// A request the agent may hand to the elevated helper: a call that can
+/// need an administrator (ipc::access), with a ticket of hex digits. A
+/// call whose parameters decide (Depends: developer mode turned off, a
+/// keyboard not on the list yet) counts too: the service decides whether it
+/// needs one (its request rules) and made the ticket for it. Issue #616:
+/// refusing those left developer mode on for good.
 pub fn core_request_ok(request: &str, ticket: &str) -> bool {
+    use ipc::access::Access;
     let ticket_ok = !ticket.is_empty() && ticket.len() <= 64 && ticket.bytes().all(|b| b.is_ascii_hexdigit());
     let call_ok = serde_json::from_str::<ipc::Method>(request)
-        .is_ok_and(|m| ipc::access::access(&m) == ipc::access::Access::Admin);
+        .is_ok_and(|m| matches!(ipc::access::access(&m), Access::Admin | Access::Depends));
     ticket_ok && call_ok
 }
 
@@ -207,6 +212,10 @@ mod tests {
     fn only_calls_that_need_an_administrator_go_to_the_helper() {
         assert!(core_request_ok(r#"{"method":"diag.capture_start"}"#, "ab12"));
         assert!(!core_request_ok(r#"{"method":"state.snapshot"}"#, "ab12"));
+        // The parameters decide: the service asks only when they need one
+        assert!(core_request_ok(r#"{"method":"hid.connect","params":{"address":"AA:BB:CC:DD:EE:01"}}"#, "ab12"));
+        // Never in service mode, so never for the helper
+        assert!(!core_request_ok(r#"{"method":"app.quit"}"#, "ab12"));
         assert!(!core_request_ok(r#"{"method":"diag.capture_start"}"#, ""));
         assert!(!core_request_ok(r#"{"method":"diag.capture_start"}"#, "a b"));
         assert!(!core_request_ok("not json", "ab12"));

@@ -12,20 +12,20 @@
 //! With `HostConfig::le_audio` None every call fails at once (`le_ready`
 //! false, empty results, errors).
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use le_audio::plan::StreamPlan;
 use le_audio::sdu_queue::{SduQueue, SduSet};
 
-use super::core::{ConnectResult, LeCtx, LeDone};
+use super::core::{ConnectOptions, ConnectResult, LeCtx, LeDone, LeLinkParams};
 use super::gatt_client::{GattChar, GattService, PROPERTY_INDICATE, PROPERTY_NOTIFY};
 use super::iso_recv::{LeRxHandle, LeRxStats, LeRxStream, RX_RING_SDUS};
 use super::iso_send::queue_depth;
 use super::{
-    LeAddr, LeDeviceId, LeDeviceInfo, LeScanResult, LeSduSink, LeStreamRequest, LeStreamStarted, LeStreamStats,
-    LeStreamStatus,
+    HearingAidAdvert, LeAddr, LeDeviceId, LeDeviceInfo, LeReconfigureError, LeScanResult, LeSduSink, LeStreamRequest,
+    LeStreamStarted, LeStreamStats, LeStreamStatus,
 };
 use crate::BtHost;
 
@@ -37,6 +37,9 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(8);
 const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// [`BtHost::le_connect_within`]: the link did not come up
 pub const LE_NO_LINK: &str = "no answer at that address";
+/// [`BtHost::le_read`]: the device is gone or gave no answer (not an ATT
+/// error)
+pub const LE_NO_ANSWER: u8 = 0xFF;
 /// Waits look at the cancel this often
 const POLL: Duration = Duration::from_millis(50);
 const FIND_POLL: Duration = Duration::from_millis(100);
@@ -74,6 +77,18 @@ impl BtHost {
         self.le_on && self.le_core_ready()
     }
 
+    /// Hearing aids usable: configured (HostConfig::asha), the LE core
+    /// initialized and HCI working; with or without LE Audio
+    pub fn asha_ready(&self) -> bool {
+        self.asha_on && self.le_core_ready()
+    }
+
+    /// LE devices may be scanned for, connected and disconnected with LE
+    /// Audio's connection code: LE Audio or hearing aids
+    fn le_links_ready(&self) -> bool {
+        (self.le_on || self.asha_on) && self.le_core_ready()
+    }
+
     /// The LE core runs and HCI works: LE Audio, or keyboards and mice
     /// without it (an LE scan for them works then)
     pub fn le_core_ready(&self) -> bool {
@@ -91,7 +106,7 @@ impl BtHost {
     /// LE scan (extended scanning when the controller has it, else legacy)
     /// for `duration`: all advertisers, `le_audio` marks LE Audio devices
     pub fn le_scan(&self, duration: Duration) -> Vec<LeScanResult> {
-        if !self.le_ready() {
+        if !self.le_links_ready() {
             return Vec::new();
         }
         self.le_fresh_operation();
@@ -175,7 +190,19 @@ impl BtHost {
     /// its index in `addrs` and what was found. None on timeout / cancel or
     /// when `addrs` is empty.
     pub fn le_find_any(&self, addrs: &[[u8; 6]], timeout: Duration) -> Option<(usize, LeScanResult)> {
-        self.find_any(addrs, timeout, false)
+        self.find_any(addrs, timeout, false, None)
+    }
+
+    /// [`BtHost::le_find`] for a hearing aid: also found by what it
+    /// advertises (`advert`: its side and HiSyncId) when it advertises with
+    /// another private address now and has no bond that resolves it
+    pub fn le_find_hearing_aid(
+        &self,
+        addr: [u8; 6],
+        advert: Option<HearingAidAdvert>,
+        timeout: Duration,
+    ) -> Option<LeScanResult> {
+        self.find_any(&[addr], timeout, false, advert).map(|(_, r)| r)
     }
 
     /// [`BtHost::le_find_any`] with a scan that leaves the radio to a
@@ -183,11 +210,17 @@ impl BtHost {
     /// 200 ms, [`QUIET_SCAN_INTERVAL`](super::core::QUIET_SCAN_INTERVAL)): the other earbud of a set looked for while
     /// one plays
     pub fn le_find_any_quietly(&self, addrs: &[[u8; 6]], timeout: Duration) -> Option<(usize, LeScanResult)> {
-        self.find_any(addrs, timeout, true)
+        self.find_any(addrs, timeout, true, None)
     }
 
-    fn find_any(&self, addrs: &[[u8; 6]], timeout: Duration, quiet: bool) -> Option<(usize, LeScanResult)> {
-        if !self.le_ready() || addrs.is_empty() {
+    fn find_any(
+        &self,
+        addrs: &[[u8; 6]],
+        timeout: Duration,
+        quiet: bool,
+        advert: Option<HearingAidAdvert>,
+    ) -> Option<(usize, LeScanResult)> {
+        if !self.le_links_ready() || addrs.is_empty() {
             return None;
         }
         self.le_fresh_operation();
@@ -203,7 +236,10 @@ impl BtHost {
             let w = wants.clone();
             found = self
                 .le_run(RUN_TIMEOUT, move |ctx| {
-                    w.iter().enumerate().find_map(|(i, &want)| Some((i, ctx.find_match(want)?)))
+                    w.iter()
+                        .enumerate()
+                        .find_map(|(i, &want)| Some((i, ctx.find_match(want)?)))
+                        .or_else(|| Some((0, ctx.find_hearing_aid(advert?)?)))
                 })
                 .flatten();
         }
@@ -237,7 +273,40 @@ impl BtHost {
         link: Duration,
         timeout: Duration,
     ) -> Result<LeDeviceId, String> {
-        self.le_connect_inner(addr, name, link, timeout, false)
+        self.le_connect_as(addr, name, link, timeout, ConnectOptions::default())
+    }
+
+    /// [`BtHost::le_connect`] without pairing or encryption: the GATT
+    /// services are discovered as soon as the link is up (the probe; a
+    /// receiver that pairs with its phone only). Reads that need security
+    /// fail with their ATT error.
+    pub fn le_connect_unsecured(&self, addr: LeAddr, name: &str, timeout: Duration) -> Result<LeDeviceId, String> {
+        self.le_connect_as(addr, name, timeout, timeout, ConnectOptions { open: true, ..Default::default() })
+    }
+
+    /// [`BtHost::le_connect`] that only secures the link (pairing if
+    /// needed) and discovers the services: no PACS / ASCS reads, and the
+    /// profile modules (VCP, CSIP, ...) leave the device alone. A few
+    /// seconds; for GATT work of its own (the Auracast assistant).
+    pub fn le_connect_bare(&self, addr: LeAddr, name: &str, timeout: Duration) -> Result<LeDeviceId, String> {
+        self.le_connect_as(addr, name, timeout, timeout, ConnectOptions { bare: true, ..Default::default() })
+    }
+
+    /// [`BtHost::le_connect_bare`] for a hearing aid: the link starts with
+    /// `link`, the parameters a hearing aid streams with (one may drop a
+    /// link that does not), and a link that fails to be established is not
+    /// connected again here: the hearing aid may advertise with a new
+    /// address after it. Err: why, and the HCI status or reason that ended
+    /// the attempt (0: none).
+    pub fn le_connect_hearing_aid(
+        &self,
+        addr: LeAddr,
+        name: &str,
+        timeout: Duration,
+        link: LeLinkParams,
+    ) -> Result<LeDeviceId, (String, u8)> {
+        let options = ConnectOptions { bare: true, link: Some(link), no_retry: true, ..Default::default() };
+        self.le_connect_with_reason(addr, name, timeout, timeout, options)
     }
 
     /// Connects for GATT only: no pairing, no encryption request, no
@@ -274,6 +343,31 @@ impl BtHost {
         self.le_connect_inner(addr, name, timeout, timeout, true)
     }
 
+    fn le_connect_as(
+        &self,
+        addr: LeAddr,
+        name: &str,
+        link: Duration,
+        timeout: Duration,
+        options: ConnectOptions,
+    ) -> Result<LeDeviceId, String> {
+        self.le_connect_with_reason(addr, name, link, timeout, options).map_err(|(e, _)| e)
+    }
+
+    fn le_connect_with_reason(
+        &self,
+        addr: LeAddr,
+        name: &str,
+        link: Duration,
+        timeout: Duration,
+        options: ConnectOptions,
+    ) -> Result<LeDeviceId, (String, u8)> {
+        if !self.le_links_ready() {
+            return Err(("Bluetooth LE is not running".into(), 0));
+        }
+        self.le_connect_inner_with_reason(addr, name, link, timeout, false, options)
+    }
+
     fn le_connect_inner(
         &self,
         addr: LeAddr,
@@ -282,8 +376,21 @@ impl BtHost {
         timeout: Duration,
         plain: bool,
     ) -> Result<LeDeviceId, String> {
-        if if plain { !self.le_core_ready() } else { !self.le_ready() } {
-            return Err("LE Audio is not running".into());
+        self.le_connect_inner_with_reason(addr, name, link, timeout, plain, ConnectOptions::default())
+            .map_err(|(e, _)| e)
+    }
+
+    fn le_connect_inner_with_reason(
+        &self,
+        addr: LeAddr,
+        name: &str,
+        link: Duration,
+        timeout: Duration,
+        plain: bool,
+        options: ConnectOptions,
+    ) -> Result<LeDeviceId, (String, u8)> {
+        if if plain { !self.le_core_ready() } else { !self.le_links_ready() } {
+            return Err(("LE Audio is not running".into(), 0));
         }
         tracing::info!(
             "LE Audio: connecting to {addr} (address type {}{})",
@@ -305,13 +412,17 @@ impl BtHost {
             timeout,
             true,
             move |ctx, done| {
-                if plain { ctx.start_connect_plain(addr, name, r, done) } else { ctx.start_connect(addr, name, r, done) }
+                if plain {
+                    ctx.start_connect_plain(addr, name, r, done);
+                } else {
+                    ctx.start_connect(addr, name, r, done, options);
+                }
             },
             Some((link, &up, &mut no_link)),
         );
-        let (id, error) = {
+        let (id, error, reason) = {
             let r = result.lock().unwrap_or_else(|e| e.into_inner());
-            (r.id, r.error.clone())
+            (r.id, r.error.clone(), r.reason)
         };
         match (ok, id) {
             (true, Some(id)) => {
@@ -336,7 +447,7 @@ impl BtHost {
                     let id = r.lock().unwrap_or_else(|e| e.into_inner()).id;
                     ctx.abandon_connect(id);
                 });
-                Err(error)
+                Err((error, reason))
             }
         }
     }
@@ -491,7 +602,7 @@ impl BtHost {
 
     /// Disconnects one device (waits up to 3 s)
     pub fn le_disconnect(&self, device: LeDeviceId) {
-        if !self.le_on {
+        if !self.le_on && !self.asha_on {
             return;
         }
         let ok = self.le_wait(DISCONNECT_TIMEOUT, false, move |ctx, done| ctx.disconnect_device(device, done));
@@ -536,6 +647,7 @@ impl BtHost {
             return Err(why.into());
         }
         self.le.stream_lost.store(false, Ordering::Release);
+        self.le.duplex_failed.store(false, Ordering::Release);
         self.le.set_members_missing.store(0, Ordering::Release);
         self.le.stream_dropped.lock().unwrap_or_else(|e| e.into_inner()).clear();
         let hooks = self.le.hooks();
@@ -570,6 +682,8 @@ impl BtHost {
             }
         };
 
+        let duplex = request.planned_duplex(&plan);
+
         // The jitter buffer, with the silence for underruns (one SDU per CIS
         // with a sink direction)
         let queue = Arc::new(Mutex::new(SduQueue::new()));
@@ -578,10 +692,11 @@ impl BtHost {
             "LE Audio: jitter buffer for {sending} CIS, controller queue depth {}",
             queue_depth(iso_count, sending).max(1)
         );
-        queue
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .configure(queue_depth(iso_count, sending).max(1), silence(&plan));
+        {
+            let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.set_prefill_extra(super::bap::buffer_margin());
+            q.configure(queue_depth(iso_count, sending).max(1), silence(&plan));
+        }
         // Those the plan streams to (one gone meanwhile is left out)
         devices.retain(|d| plan.cis.iter().any(|c| c.device_id == d.0));
         let status = LeStreamStatus { active: false, plan: plan.clone(), devices, summary: plan.describe() };
@@ -631,6 +746,7 @@ impl BtHost {
                 "timeout".into()
             };
             tracing::error!("LE Audio: stream setup failed: {reason}");
+            self.le.duplex_failed.store(duplex, Ordering::Release);
             self.le_stop_stream();
             return Err(reason);
         }
@@ -690,7 +806,11 @@ impl BtHost {
         let summary = le_audio::broadcast::describe(&plan);
         let depth = queue_depth(iso_count, plan.cis.len()).max(1);
         let queue = Arc::new(Mutex::new(SduQueue::new()));
-        queue.lock().unwrap_or_else(|e| e.into_inner()).configure(depth, silence(&plan));
+        {
+            let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.set_prefill_extra(super::bap::buffer_margin());
+            q.configure(depth, silence(&plan));
+        }
         let status =
             LeStreamStatus { active: false, plan: plan.clone(), devices: Vec::new(), summary: summary.clone() };
         let why = Arc::new(Mutex::new(String::new()));
@@ -722,6 +842,66 @@ impl BtHost {
         Ok(LeStreamStarted { status, sink: LeSduSink::new(queue), rx: None })
     }
 
+    /// The running broadcast at another configuration of the same
+    /// broadcasts and BIS (another quality or latency): the advertising and
+    /// its periodic train stay, the BASE and the BIGs are replaced (a gap
+    /// of about the time the BIGs take to come up). Push the SDU sets into
+    /// the returned sink from then on. Err: why. Refused (no broadcast, its
+    /// BIGs not sending just now, another layout, the SDUs do not fit):
+    /// nothing was changed, the broadcast and its sink go on. Failed (a BIG
+    /// that did not come back): the broadcast is ending, le_stop_broadcast
+    /// finishes it.
+    pub fn le_reconfigure_broadcast(
+        &self,
+        config: le_audio::broadcast::BroadcastConfig,
+        silence: &dyn Fn(&StreamPlan) -> SduSet,
+    ) -> Result<LeStreamStarted, LeReconfigureError> {
+        use LeReconfigureError::{Failed, Refused};
+        if !self.le_ready() {
+            return Err(Refused("LE Audio is not running".into()));
+        }
+        self.le_fresh_operation();
+        let (iso_len, iso_count) = self.le_iso_buffers();
+        let plan = le_audio::broadcast::plan(&config);
+        if usize::from(plan.max_octets()) + 4 > usize::from(iso_len) {
+            let octets = plan.max_octets();
+            return Err(Refused(format!("SDUs of {octets} octets do not fit the adapter's ISO packets")));
+        }
+        let summary = le_audio::broadcast::describe(&plan);
+        let depth = queue_depth(iso_count, plan.cis.len()).max(1);
+        let queue = Arc::new(Mutex::new(SduQueue::new()));
+        {
+            let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.set_prefill_extra(super::bap::buffer_margin());
+            q.configure(depth, silence(&plan));
+        }
+        let status =
+            LeStreamStatus { active: false, plan: plan.clone(), devices: Vec::new(), summary: summary.clone() };
+        let why = Arc::new(Mutex::new(String::new()));
+        // Refused before anything was changed
+        let refused = Arc::new(AtomicBool::new(false));
+        let (q, st, w, pl, r) = (queue.clone(), status, why.clone(), plan.clone(), refused.clone());
+        let ok = self.le_wait(START_TIMEOUT, true, move |ctx, done| {
+            if !ctx.reconfigure_broadcast(config, pl, q, st, w, done) {
+                r.store(true, Ordering::Release);
+            }
+        });
+        if !ok {
+            let why = why.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let reason = if why.is_empty() { "timeout".to_string() } else { why };
+            if refused.load(Ordering::Acquire) {
+                tracing::warn!("Auracast: new configuration not taken: {reason}");
+                return Err(Refused(reason));
+            }
+            tracing::warn!("Auracast: new configuration failed: {reason}");
+            return Err(Failed(reason));
+        }
+        let plan = self.le_run(RUN_TIMEOUT, |ctx| ctx.broadcast_plan()).flatten().unwrap_or(plan);
+        tracing::info!("Auracast: broadcasting at the new configuration: {summary}");
+        let status = LeStreamStatus { active: true, plan, devices: Vec::new(), summary };
+        Ok(LeStreamStarted { status, sink: LeSduSink::new(queue), rx: None })
+    }
+
     /// Ends the broadcast: LE Terminate BIG, advertising off (waits up to
     /// 8 s)
     pub fn le_stop_broadcast(&self) {
@@ -741,6 +921,14 @@ impl BtHost {
     /// session stops and sets the stream up again)
     pub fn le_stream_lost(&self) -> bool {
         self.le.stream_lost.swap(false, Ordering::AcqRel)
+    }
+
+    /// The last le_start_stream failed while setting up the sinks apart from
+    /// the microphone (LeStreamRequest::duplex_sinks, e.g. the Game context
+    /// next to a 16 kHz microphone): the same request with `duplex_refused`
+    /// is worth another try
+    pub fn le_duplex_failed(&self) -> bool {
+        self.le.duplex_failed.load(Ordering::Acquire)
     }
 
     /// Devices of the running stream that went away while the others play
@@ -773,6 +961,12 @@ impl BtHost {
         self.le.set_members_missing.fetch_add(n, Ordering::AcqRel);
     }
 
+    /// The presets the last planned stream's devices allow (their PAC
+    /// records): the sinks', the microphone's; empty before any
+    pub fn le_supported_presets(&self) -> (Vec<String>, Vec<String>) {
+        self.le.supported_presets.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     /// Counters of the running (or last) stream
     pub fn le_stream_stats(&self) -> LeStreamStats {
         *self.le.stats.lock().unwrap_or_else(|e| e.into_inner())
@@ -781,6 +975,180 @@ impl BtHost {
     /// The devices the LE core knows
     pub fn le_devices(&self) -> Vec<LeDeviceInfo> {
         self.le_run(RUN_TIMEOUT, |ctx| ctx.device_infos()).unwrap_or_default()
+    }
+
+    /// The GATT services of a connected device, as found when it connected
+    /// (every characteristic, 128-bit UUIDs too); empty when it is not
+    /// connected
+    pub fn le_services(&self, device: LeDeviceId) -> Vec<GattService> {
+        self.le_run(RUN_TIMEOUT, move |ctx| {
+            ctx.device(device).filter(|d| d.connected()).map(|d| d.services.clone()).unwrap_or_default()
+        })
+        .unwrap_or_default()
+    }
+
+    /// The broadcasts of the running Auracast broadcast once its BIGs are up
+    /// (name, SID, Broadcast_ID, BIS); empty otherwise
+    pub fn le_broadcast_groups(&self) -> Vec<le_audio::broadcast::BroadcastGroup> {
+        self.le_run(RUN_TIMEOUT, |ctx| ctx.broadcast_groups()).unwrap_or_default()
+    }
+
+    /// The running broadcast's BIGs are up and sending: false before they
+    /// are, while they are set up again (slow sending, another
+    /// configuration) and while it stops
+    pub fn le_broadcast_streaming(&self) -> bool {
+        self.le_run(RUN_TIMEOUT, |ctx| ctx.broadcast_streaming()).unwrap_or(false)
+    }
+
+    /// Asks the LE link of `device` for a connection interval of `interval`
+    /// (1.25 ms units, 6..=3200), no peripheral latency and a supervision
+    /// timeout of `timeout` (10 ms units): a link kept beside a broadcast
+    /// with few events. Sent again a little later while BTstack is busy with
+    /// another command. Err: the HCI status (0x02: not connected).
+    pub fn le_set_link_interval(&self, device: LeDeviceId, interval: u16, timeout: u16) -> Result<(), u8> {
+        use super::core::CON_HANDLE_INVALID;
+        use btstack_sys::consts::BTSTACK_ACL_BUFFERS_FULL;
+        let mut status = BTSTACK_ACL_BUFFERS_FULL;
+        for _ in 0..20 {
+            status = self
+                .le_run(RUN_TIMEOUT, move |ctx| {
+                    let Some(con) = ctx.device(device).map(|d| d.acl).filter(|&c| c != CON_HANDLE_INVALID) else {
+                        return 0x02;
+                    };
+                    ctx.stack().le_update_connection(con, interval, 0, timeout, 0)
+                })
+                .unwrap_or(0x0C);
+            match status {
+                0 => return Ok(()),
+                BTSTACK_ACL_BUFFERS_FULL => std::thread::sleep(Duration::from_millis(50)),
+                _ => break,
+            }
+        }
+        tracing::debug!("LE Audio: device {}: connection update not sent (0x{status:02X})", device.0);
+        Err(status)
+    }
+
+    /// The LE link of `device` is up (false also when the LE core does not
+    /// answer in time)
+    pub fn le_connected(&self, device: LeDeviceId) -> bool {
+        self.le_run(RUN_TIMEOUT, move |ctx| ctx.device(device).is_some_and(|d| d.connected())).unwrap_or(false)
+    }
+
+    /// The connection interval of the LE link of `device` (1.25 ms units)
+    pub fn le_link_interval(&self, device: LeDeviceId) -> Option<u16> {
+        self.le_run(RUN_TIMEOUT, move |ctx| {
+            let con = ctx.device(device)?.acl;
+            ctx.stack().le_connection_interval(con)
+        })
+        .flatten()
+    }
+
+    /// Writes a characteristic value of a connected device (Write Request).
+    /// Err: the ATT error, or [`LE_NO_ANSWER`].
+    pub fn le_write(&self, device: LeDeviceId, value_handle: u16, value: Vec<u8>) -> Result<(), u8> {
+        let out = Arc::new(Mutex::new(None::<u8>));
+        let o = out.clone();
+        self.le_wait(RUN_TIMEOUT, false, move |ctx, done| {
+            let Some(con) = ctx.device(device).filter(|d| d.connected()).map(|d| d.acl) else {
+                return done(false);
+            };
+            ctx.gatt().write(
+                con,
+                value_handle,
+                value,
+                Some(Box::new(move |_, status| {
+                    *o.lock().unwrap_or_else(|e| e.into_inner()) = Some(status);
+                    done(status == 0);
+                })),
+            );
+        });
+        match out.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            Some(0) => Ok(()),
+            Some(status) => Err(status),
+            None => Err(LE_NO_ANSWER),
+        }
+    }
+
+    /// Writes a characteristic value of a connected device without asking
+    /// for an answer (Write Command). Err: BTstack's status, or
+    /// [`LE_NO_ANSWER`] when the device is gone.
+    pub fn le_write_command(&self, device: LeDeviceId, value_handle: u16, value: Vec<u8>) -> Result<(), u8> {
+        let status = self.le_run(RUN_TIMEOUT, move |ctx| {
+            let con = ctx.device(device).filter(|d| d.connected()).map(|d| d.acl)?;
+            Some(ctx.stack().gatt_write_without_response(con, value_handle, &value))
+        });
+        match status.flatten() {
+            Some(0) => Ok(()),
+            Some(status) => Err(status),
+            None => Err(LE_NO_ANSWER),
+        }
+    }
+
+    /// Turns on notifications of a characteristic of a connected device
+    /// (one of [`BtHost::le_services`]): each value comes on the receiver,
+    /// until the link goes. Err: the ATT error, [`LE_NO_ANSWER`], or 0x0A
+    /// when the device has no such characteristic.
+    pub fn le_watch(&self, device: LeDeviceId, value_handle: u16) -> Result<mpsc::Receiver<Vec<u8>>, u8> {
+        let (tx, rx) = mpsc::channel();
+        let out = Arc::new(Mutex::new(None::<u8>));
+        let o = out.clone();
+        self.le_wait(RUN_TIMEOUT, false, move |ctx, done| {
+            let Some((con, chr)) = ctx.device(device).filter(|d| d.connected()).and_then(|d| {
+                let chr = d.services.iter().flat_map(|s| s.chars.iter()).find(|c| c.value_handle == value_handle)?;
+                Some((d.acl, chr.clone()))
+            }) else {
+                *o.lock().unwrap_or_else(|e| e.into_inner()) = Some(0x0A);
+                return done(false);
+            };
+            ctx.gatt().listen(
+                con,
+                value_handle,
+                Box::new(move |_, value| {
+                    let _ = tx.send(value.to_vec());
+                }),
+            );
+            let o = o.clone();
+            ctx.gatt().subscribe(
+                con,
+                &chr,
+                false,
+                Some(Box::new(move |_, status| {
+                    *o.lock().unwrap_or_else(|e| e.into_inner()) = Some(status);
+                    done(status == 0);
+                })),
+            );
+        });
+        match out.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            Some(0) => Ok(rx),
+            Some(status) => Err(status),
+            None => Err(LE_NO_ANSWER),
+        }
+    }
+
+    /// Reads a characteristic value of a connected device (a long one
+    /// whole). Err: the ATT error, or [`LE_NO_ANSWER`] when the device is
+    /// gone or did not answer.
+    pub fn le_read(&self, device: LeDeviceId, value_handle: u16) -> Result<Vec<u8>, u8> {
+        let out = Arc::new(Mutex::new(None::<(u8, Vec<u8>)>));
+        let o = out.clone();
+        self.le_wait(RUN_TIMEOUT, false, move |ctx, done| {
+            let Some(con) = ctx.device(device).filter(|d| d.connected()).map(|d| d.acl) else {
+                return done(false);
+            };
+            ctx.gatt().read(
+                con,
+                value_handle,
+                Box::new(move |_, status, value| {
+                    *o.lock().unwrap_or_else(|e| e.into_inner()) = Some((status, value.to_vec()));
+                    done(status == 0);
+                }),
+            );
+        });
+        match out.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            Some((0, value)) => Ok(value),
+            Some((status, _)) => Err(status),
+            None => Err(LE_NO_ANSWER),
+        }
     }
 
     /// The coordinated sets the CSIP module knows: (the set's
@@ -895,7 +1263,9 @@ impl BtHost {
     }
 
     /// A user stop is pending
-    fn le_cancelled(&self) -> bool {
+    /// The LE operation in progress is being cancelled (stop, a new
+    /// connect)
+    pub fn le_cancelled(&self) -> bool {
         self.shared.lock().cancel
     }
 

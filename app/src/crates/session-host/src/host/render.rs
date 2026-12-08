@@ -53,6 +53,10 @@ pub enum RenderTarget {
     Endpoint { device_id: String, prefill_ms: u32 },
     /// A mono 16-bit WAV file, created (truncated) at open
     Wav { path: PathBuf },
+    /// A test signal (its text form) generated beside the Windows render
+    /// endpoint `device_id` (empty: the default output) at its mix rate:
+    /// the channel's PCM is not played (the measurements' second output)
+    Signal { device_id: String, signal: String },
 }
 
 /// The counters of an [`RenderTarget::Endpoint`]'s renderer
@@ -174,7 +178,7 @@ impl RenderHost for LocalHost {
             RenderTarget::Wav { path } => voice_link::WavSink::create(path, rate)
                 .map(|w| VoiceOutput(Voice::Wav(w)))
                 .map_err(|e| format!("{}: {e}", path.display())),
-            RenderTarget::Discard => Err("not a microphone output".into()),
+            RenderTarget::Discard | RenderTarget::Signal { .. } => Err("not a microphone output".into()),
         }
     }
 }

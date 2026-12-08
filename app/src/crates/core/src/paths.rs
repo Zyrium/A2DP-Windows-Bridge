@@ -300,8 +300,26 @@ pub fn auracast_mix_file(config: &Path) -> PathBuf {
     config.join("auracast_mix.json")
 }
 
+/// The last broadcast started (stream.start_broadcast's parameters, but
+/// for the Broadcast_Code: [`auracast_code_file`]): the Auracast form
+/// shows it again
+pub fn auracast_last_file(config: &Path) -> PathBuf {
+    config.join("auracast_last.json")
+}
+
+/// The test signal chosen in Developer > Measurements (its text form)
+pub fn measure_signal_file(config: &Path) -> PathBuf {
+    config.join("measure_signal.txt")
+}
+
+/// The TWS matrix mixer (LE Audio to a device), whether it is on, and its
+/// presets (developer mode)
+pub fn tws_mix_file(config: &Path) -> PathBuf {
+    config.join("tws_mix.json")
+}
+
 /// A capture started by hand (diagnostics): `hci_<stamp>.pklg` at the top
-/// of the folder (it keeps the pairing keys, so it is never in a bundle)
+/// of the folder (in a bundle if it is a masked one)
 pub fn capture_file(config: &Path, stamp: &str) -> PathBuf {
     config.join(format!("hci_{stamp}.pklg"))
 }
@@ -324,6 +342,11 @@ pub fn le_devices_file(config: &Path) -> PathBuf {
 /// The coordinated sets of the saved LE Audio devices (member addresses)
 pub fn le_sets_file(config: &Path) -> PathBuf {
     devices_dir(config).join("le_audio_sets.txt")
+}
+
+/// The LC3 presets each LE Audio device allowed at its last stream
+pub fn device_le_presets_file(config: &Path) -> PathBuf {
+    devices_dir(config).join("device_le_presets.json")
 }
 
 pub fn device_codecs_file(config: &Path) -> PathBuf {
@@ -350,6 +373,18 @@ pub fn link_keys_file(config: &Path) -> PathBuf {
 
 pub fn le_bonds_file(config: &Path) -> PathBuf {
     pairing_dir(config).join("le_audio_bonds.tlv")
+}
+
+/// The Broadcast_Code of the last broadcast started, encrypted for the
+/// Windows user (the rest of it is in [`auracast_last_file`])
+pub fn auracast_code_file(config: &Path) -> PathBuf {
+    pairing_dir(config).join("auracast_code.bin")
+}
+
+/// The keys a re-pair took out until the device's next connection settled
+/// them (Service::repair_pairing), encrypted for the Windows user
+pub fn repair_backup_file(config: &Path) -> PathBuf {
+    pairing_dir(config).join("repair_backup.txt")
 }
 
 /// LE keys taken from Windows until a stack with LE adds them (issue #86)

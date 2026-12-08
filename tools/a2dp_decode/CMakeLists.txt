@@ -7,7 +7,7 @@
 #   cmake --build build/a2dp_decode --config Release
 #
 # Links only codec libraries (Bluedroid SBC decoder, fdk-aac, libopenaptx,
-# libopus, liblc3 for LE Audio), not BTstack. See THIRD_PARTY_LICENSES.md,
+# libopus, the SSC decoder, liblc3 for LE Audio), not BTstack. See THIRD_PARTY_LICENSES.md,
 # "Developer tool: bluecaster_decode".
 
 cmake_minimum_required(VERSION 3.16)
@@ -25,9 +25,10 @@ set(LC3_SRC_DIR ${BTSTACK_ROOT}/3rd-party/lc3-google)
 set(OPENAPTX_SRC_DIR ${EXTERN}/libopenaptx)
 set(FDK_AAC_DIR ${EXTERN}/fdk-aac)
 set(OPUS_DIR ${EXTERN}/opus)
+set(SSC_DECODER_DIR ${EXTERN}/ssc-enc/tests/decoder)
 
 foreach(f ${SBC_DECODER_DIR}/srce/decoder-sbc.c ${LC3_SRC_DIR}/src/lc3.c ${OPENAPTX_SRC_DIR}/openaptx.c
-        ${FDK_AAC_DIR}/CMakeLists.txt ${OPUS_DIR}/CMakeLists.txt)
+        ${FDK_AAC_DIR}/CMakeLists.txt ${OPUS_DIR}/CMakeLists.txt ${SSC_DECODER_DIR}/ssc_decoder.c)
     if(NOT EXISTS ${f})
         message(FATAL_ERROR "${f} not found (git submodule update --init --recursive)")
     endif()
@@ -87,8 +88,18 @@ set(OPUS_INSTALL_PKG_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
 set(OPUS_INSTALL_CMAKE_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
 add_subdirectory(${OPUS_DIR} ${CMAKE_BINARY_DIR}/opus EXCLUDE_FROM_ALL)
 
+# SSC decoder (BSD-3-Clause, parts from libopus 1.1): the copy that comes
+# with the SSC encoder for its own tests
+file(GLOB SSC_DECODER_SRC ${SSC_DECODER_DIR}/*.c)
+add_library(ssc_decoder STATIC ${SSC_DECODER_SRC})
+target_include_directories(ssc_decoder PUBLIC ${SSC_DECODER_DIR})
+target_compile_options(ssc_decoder PRIVATE ${THIRD_PARTY_OPTIONS})
+if(MSVC)
+    target_compile_definitions(ssc_decoder PRIVATE _CRT_SECURE_NO_WARNINGS)
+endif()
+
 add_executable(bluecaster_decode a2dp_decode.cpp le_audio_decode.cpp)
-target_link_libraries(bluecaster_decode PRIVATE sbc_decoder fdk-aac openaptx lc3 opus)
+target_link_libraries(bluecaster_decode PRIVATE sbc_decoder fdk-aac openaptx lc3 opus ssc_decoder)
 target_include_directories(bluecaster_decode PRIVATE
     ${FDK_AAC_DIR}/cpp/libAACdec/include
     ${FDK_AAC_DIR}/cpp/libSYS/include

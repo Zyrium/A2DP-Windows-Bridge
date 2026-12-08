@@ -4,7 +4,7 @@
 Reports keys missing from or unknown to each language, and strings whose
 printf conversions (%s, %.1f, %%, ...) differ from English. Missing keys are
 warnings (the app falls back to English); a conversion mismatch is an error,
-since the UI's printf (app/src/ui/src/i18n/printf.ts) and the core's
+since the window's printf (app/src/crates/ui-model/src/i18n.rs) and the core's
 format_printf (app/src/crates/core/src/messages.rs) would fill in the wrong
 argument.
 
@@ -32,7 +32,11 @@ LONG_HINTS = {
 
 
 def conversions(s):
-    return CONVERSION.findall(s)
+    """The conversions that take an argument, in order, then how many %% the
+    string has: a language may write the percent sign before the number
+    (Turkish "%%%d"), which fills in the same arguments."""
+    found = CONVERSION.findall(s)
+    return [c for c in found if c != "%%"] + ["%%"] * found.count("%%")
 
 
 def check_hints(en):

@@ -63,11 +63,12 @@ Usage: bluecaster-core --cli [-d XX:XX:XX:XX:XX:XX] [options]
   -u <adapter>          USB Bluetooth adapter to use when several have WinUSB:
                         instance ID (USB\\VID_0BDA&PID_8771\\...), device path
                         (\\\\?\\usb#vid_0bda&pid_8771#...) or VID:PID (0bda:8771)
-  -c <codec>           ldac, aptxhd, aptxll, aptx, aptxad, sbcxq, sbc, aac, lhdcv5, opus, opus05, faststream, auto (default)
+  -c <codec>           ldac, aptxhd, aptxll, aptx, aptxad, sbcxq, sbc, aac, lhdcv5, opus, opus05, ssc, faststream, auto (default)
   -q <quality>          hq (default); sq, mq for LDAC and LHDC V5; mhq for LHDC V5; ll (low latency)
                         for aptX Adaptive (other codecs: hq, their highest bit rate)
   -a                    adaptive bit rate (LDAC, LHDC V5, aptX Adaptive; SBC / SBC XQ: bitpool)
   --lhdcv5-ll           LHDC V5 low latency, where the device lists it
+  --aptxad-source-timed aptX Adaptive source-timed (the Bose QC Ultra)
   --fallback            a codec -c the device does not offer falls back to the
                         best one it offers (as the app does), instead of an error
   --force-codec         a codec -c the device does not offer is asked for anyway
@@ -90,7 +91,8 @@ Usage: bluecaster-core --cli [-d XX:XX:XX:XX:XX:XX] [options]
                         statistics of a measuring receiver (tools/linux_sink);
                         without -d, stream to that receiver
   --scan [seconds]      list nearby devices and exit (with --le-audio: the LE
-                        Audio devices too)
+                        Audio devices too; with --asha: scan first, then
+                        connect, as the window does)
   --probe               read what the adapter answers (read commands only, no
                         HCI init; for adapters BlueCaster cannot use yet), save it
                         to logs\\probe and exit
@@ -103,29 +105,66 @@ LE Audio (experimental, LC3 over LE isochronous channels):
   --le-device <address> another device of the group (e.g. the second earbud)
   --le-preset <name>    use only this BAP configuration (e.g. 48_2_2, 16_2_1)
   --le-low-latency      GMAP low latency (7.5 / 10 ms frames) for a gaming headset
+  --le-game-mic <name>  with --le-preset and the microphone: the Game context
+                        for playback next to this microphone preset (e.g.
+                        16_1_1); the usual configuration when that fails
   --le-scan [seconds]   list the LE Audio devices nearby and exit
   --qcy-probe [seconds] QCY earbuds (MeloBuds N70): scan, connect for GATT only (no
                         pairing) and read their state with read-only queries; -d <address>
                         picks the earbuds instead of the first N70. Changes nothing.
+  --le-probe [address]  list every LE advertiser nearby with its advertising
+                        data; with an address, connect to it, list its GATT
+                        services and read its BASS receive states (Auracast
+                        assistant probe); changes nothing on it but a bond
   --auracast <name>     broadcast under this name instead (Auracast source, no
                         device; --le-preset picks 16_2_2 ... 48_6_2, default
                         48_4_2)
   --auracast-code <code>
                         encrypt the broadcast with this code (4-16 bytes)
   --auracast-mono       one mono channel instead of left and right
+  --assist <address>[@<n>][=<bis>]
+                        with --auracast: as an Auracast assistant, tell this
+                        receiver (BASS) to play the broadcast (Add Source),
+                        and take it off again at the end; again for more
+                        receivers, each with its own broadcast n and BIS
+                        (e.g. --assist A=1 --assist B=2: left and right)
+  --assist-broadcast <n>
+                        which broadcast of the layout (1, 2, ...; default 1)
+  --assist-bis <list>   only these BIS of it, e.g. 1 (left) or 1,2; default:
+                        the receiver picks
+  --assist-leave        close the link to each receiver once it plays (it
+                        keeps the broadcast; nothing takes it off at the end)
   --auracast-layout <layout>
                         stereo (default); split: left and right as two
                         broadcasts of their own (<name> L / <name> R, a mono
-                        channel each); matrix-<front>-<rear>: the matrix
+                        channel each); single: the matrix mixer's four
+                        outputs as one broadcast of four BIS (FL FR and two
+                        rear BIS without a location, for --assist
+                        <address>=<bis>); single-located: FL FR BL BR;
+                        single-pairs: two subgroups of FL FR; single-per-bis:
+                        a subgroup per mono BIS; single-2-1: 2.1, the
+                        subwoofer's FL FR subgroup (low passed, for a
+                        receiver left to itself) then the main pair's;
+                        single-2-1-mono: the same with one mono subwoofer
+                        BIS (three BIS); single-3-1: a mono subwoofer BIS,
+                        then FL FR and the centre;
+                        matrix-<front>-<rear>: the matrix
                         mixer's outputs, front (FL FR) and rear (RL RR) each
                         stereo (one broadcast), separate (a mono broadcast
                         each), subgroups (one broadcast of two subgroups) or
                         off; older names: quad, front-rear, pairs,
                         rear-subgroups, subgroups
   --auracast-split      the same as --auracast-layout split
+  --auracast-volume <percent>
+                        the broadcast's volume, 0-100 (default 100; 50 is
+                        about -12 dB, as the volume slider)
   --auracast-rear-preset <name>
                         use this BAP configuration for a matrix layout's rear
                         (e.g. 24_2_2 with a 48 kHz front; same frame duration)
+  --auracast-latency <normal|low|lowest>
+                        presentation delay 40 / 20 / 10 ms, transport latency
+                        the configuration's / 20 / 10 ms, retransmissions
+                        4 / 2 / 1 (default normal)
 
 Headset microphone:
   --headset-mic [on|auto]
@@ -150,6 +189,16 @@ Headset microphone:
                         suppress noise on the microphone
 
 Keyboards and mice (experimental):
+  --asha <address>[,<address>]
+                        stream to hearing aids (ASHA, proof of concept): one,
+                        or the left and right of a pair. Without -d they get
+                        the sound as G.722 at 16 kHz; with -d they play
+                        alongside that device's A2DP stream (a single hearing
+                        aid then plays its own side)
+  --asha-delay <ms>     with --asha: delay the hearing aids by 0 to 500 ms,
+                        to sync them with the A2DP device
+  --asha-volume <n>     with --asha: the hearing aids' volume, -128 (muted)
+                        to 0 (default -20)
   --hid-test <seconds>  start Bluetooth with keyboards and mice on and nothing
                         streamed, print their counts once a second for this
                         time and exit
@@ -183,8 +232,26 @@ Keyboards and mice (experimental):
 
 Development / testing:
   --hci-tcp <host:port> H4 over TCP to a virtual controller (tools/emu)
-  --hci-capture <path>  HCI capture (.pklg) of the whole run
+  --hci-capture <path>  HCI capture (.pklg) of the whole run: no audio, addresses,
+                        device names, pairing keys or keyboard and mouse input
+  --hci-capture-keep <what>
+                        What the capture keeps: audio, private (addresses,
+                        names, keys, input) or all
   --test-tone           1 kHz left / 1.5 kHz right at 48 kHz instead of capture
+  --test-tone-quad      the test tone in four channels (front left / right,
+                        back left / right: 500, 750, 1000, 1500 Hz), channel
+                        n beeping n times every 2 s; for an Auracast matrix
+                        layout (single, pairs, ...): each output its own
+  --test-signal <signal>
+                        a test signal instead of the test tone (stereo):
+                        tone, sine:<Hz>, sweep:<from>-<to>:<s>, pink, white
+                        (pink:stereo / white:stereo: each channel its own),
+                        clicks:<ms>, ident (1 beep left, 2 right every 2 s)
+                        or beeps:<beep ms>:<every ms> (each at a random
+                        500-2000 Hz, at least 100 Hz from the last),
+                        then ,level=<dBFS>, ,ch=left|right and ,swap /
+                        ,invert (right channel) / ,mono in that order; e.g.
+                        sweep:20-20000:10,level=-18
   --session-agent       do the session's work (capture, the test tone, device
                         lists) in a second process, the session agent
                         (--capture-agent: the same)
@@ -203,8 +270,14 @@ Development / testing:
   --headset-mic-toggle <on_s>,<off_s>
                         headset mode on <on_s> seconds after streaming starts
                         and off at <off_s> (the voice link and back to A2DP)
+  --noise-control <off|anc|transparency|adaptive>
+                        AirPods: ask for this listening mode once the earbuds
+                        offer it
   --restart-on-link     start the session again as soon as its link is up, as
                         a setting changed while connecting does
+  --restart-streaming <s>
+                        start the first session again <s> seconds after it
+                        started streaming, as a codec switch does
   --restart             with --sessions: between sessions restart Bluetooth
                         as the Adapters page does, which connects again
   --le-sim-volume <level>[,<s>:<level>...]
@@ -231,6 +304,8 @@ struct Args {
     abr: bool,
     /// --lhdcv5-ll: LHDC V5 low latency (issue #543)
     lhdcv5_low_latency: bool,
+    /// --aptxad-source-timed: aptX Adaptive source-timed (Bose QC Ultra)
+    aptxad_source_timed: bool,
     /// --fallback: a codec the device does not offer falls back, as a profile's
     fallback: bool,
     /// --force-codec: a codec the device does not offer is asked for anyway
@@ -267,11 +342,18 @@ struct Args {
     mic_processing: ipc::MicProcessing,
     /// --headset-mic-toggle: headset mode on and off at these seconds
     headset_mic_toggle: Option<(u64, u64)>,
+    /// --noise-control: the listening mode asked for once offered
+    noise_control: Option<ipc::NoiseMode>,
     script: Option<PathBuf>,
     allow_writes: bool,
     hci_tcp: Option<String>,
     hci_capture: Option<PathBuf>,
+    hci_capture_keep: bt_host::CaptureKeep,
     test_tone: bool,
+    /// --test-tone-quad: the test tone in four channels
+    test_tone_quad: bool,
+    /// --test-signal: a test signal in place of the test tone
+    test_signal: Option<bluecaster_core::measure::Signal>,
     /// --session-agent (or --capture-agent): the session-bound work runs in
     /// the session agent (agent.rs)
     session_agent: bool,
@@ -284,10 +366,25 @@ struct Args {
     restart: bool,
     /// --restart-on-link: the first session starts again once its link is up
     restart_on_link: bool,
+    /// --restart-streaming: the first session starts again this many
+    /// seconds into its stream, on the link it kept
+    restart_streaming: Option<u64>,
     /// --wait-off: headphones turned off do not end the run
     wait_off: bool,
     le: LeArgs,
     hid: HidArgs,
+    asha: AshaArgs,
+}
+
+/// Hearing aids (ASHA, a proof of concept) options
+#[derive(Debug, Default, PartialEq, Eq)]
+struct AshaArgs {
+    /// --asha <address>[,<address>]: the hearing aids
+    aids: Vec<String>,
+    /// --asha-delay: how much later the hearing aids get the audio, ms
+    delay_ms: u32,
+    /// --asha-volume: -128 (muted) to 0; None: as the session starts them
+    volume: Option<i8>,
 }
 
 /// Keyboards and mice (experimental, issue #413) options
@@ -322,12 +419,16 @@ struct LeArgs {
     /// --le-device: more devices of the group (after -d)
     devices: Vec<String>,
     preset: Option<String>,
+    /// --le-game-mic: the microphone preset of LC3 manual's Game context
+    game_mic: Option<String>,
     sim_volume: Option<String>,
     low_latency: bool,
     /// --le-scan [seconds]
     scan: Option<u32>,
     /// --qcy-probe [seconds]
     qcy_probe: Option<u32>,
+    /// --le-probe [address]: Some("") lists the advertisers
+    probe: Option<String>,
     mcp_dry_run: bool,
     ccp_sim: Option<String>,
     ccp_console: bool,
@@ -341,6 +442,19 @@ struct LeArgs {
     broadcast_layout: Option<String>,
     /// --auracast-rear-preset
     broadcast_rear_preset: Option<String>,
+    /// --auracast-latency
+    broadcast_latency: Option<String>,
+    /// --auracast-volume, percent
+    broadcast_volume: Option<u8>,
+    /// --assist <address>[@n][=bis] (repeated): the receivers told to play
+    /// the broadcast
+    assist: Vec<AssistSpec>,
+    /// --assist-broadcast (1-based)
+    assist_broadcast: Option<u8>,
+    /// --assist-bis: BIS indexes (1-based)
+    assist_bis: Vec<u8>,
+    /// --assist-leave
+    assist_leave: bool,
 }
 
 /// --le-scan without a time (v1 scan_seconds)
@@ -356,6 +470,12 @@ impl LeArgs {
         let mut request = bt_host::LeStreamRequest::default();
         if let Some(p) = &self.preset {
             request.preset_order = vec![p.clone()];
+            // An explicit preset is the sinks' one, microphone or not
+            request.sinks_follow_microphone = false;
+            // (planned only with the microphone in the stream)
+            if let Some(mic) = &self.game_mic {
+                request.duplex_sinks = bluecaster_core::manual_game_duplex(p, mic);
+            }
         }
         let low_latency = self.low_latency && self.preset.is_none();
         let note =
@@ -374,6 +494,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         quality: Quality::High,
         abr: false,
         lhdcv5_low_latency: false,
+        aptxad_source_timed: false,
         fallback: false,
         force_codec: false,
         unlisted_options: false,
@@ -397,20 +518,26 @@ fn parse(args: &[String]) -> Result<Args, String> {
         mic_rate: None,
         mic_processing: ipc::MicProcessing::default(),
         headset_mic_toggle: None,
+        noise_control: None,
         script: None,
         allow_writes: false,
         hci_tcp: None,
         hci_capture: None,
+        hci_capture_keep: bt_host::CaptureKeep::default(),
         test_tone: false,
+        test_tone_quad: false,
+        test_signal: None,
         session_agent: false,
         eq: Vec::new(),
         duration: None,
         sessions: 1,
         restart: false,
         restart_on_link: false,
+        restart_streaming: None,
         wait_off: false,
         le: LeArgs::default(),
         hid: HidArgs::default(),
+        asha: AshaArgs::default(),
     };
     let mut it = args.iter().peekable();
     let value = |it: &mut std::iter::Peekable<std::slice::Iter<String>>, name: &str| {
@@ -433,13 +560,14 @@ fn parse(args: &[String]) -> Result<Args, String> {
                     None
                 } else {
                     Some(CodecKind::from_key(&c).ok_or_else(|| {
-                        format!("Unknown codec '{c}'. Use: ldac, aptxhd, aptxll, aptx, aptxad, sbcxq, sbc, aac, lhdcv5, opus, opus05, faststream, auto")
+                        format!("Unknown codec '{c}'. Use: ldac, aptxhd, aptxll, aptx, aptxad, sbcxq, sbc, aac, lhdcv5, opus, opus05, ssc, faststream, auto")
                     })?)
                 };
             }
             "-q" => a.quality = Quality::from_key(&value(&mut it, "-q")?.to_lowercase()),
             "-a" => a.abr = true,
             "--lhdcv5-ll" => a.lhdcv5_low_latency = true,
+            "--aptxad-source-timed" => a.aptxad_source_timed = true,
             "--fallback" => a.fallback = true,
             "--force-codec" => a.force_codec = true,
             "--unlisted-options" => a.unlisted_options = true,
@@ -545,11 +673,38 @@ fn parse(args: &[String]) -> Result<Args, String> {
                     .ok_or("--headset-mic-toggle takes <on_s>,<off_s> with on before off")?;
                 a.headset_mic_toggle = Some((on, off));
             }
+            "--noise-control" => {
+                a.noise_control = Some(match value(&mut it, "--noise-control")?.as_str() {
+                    "off" => ipc::NoiseMode::Off,
+                    "anc" => ipc::NoiseMode::NoiseCancellation,
+                    "transparency" => ipc::NoiseMode::Transparency,
+                    "adaptive" => ipc::NoiseMode::Adaptive,
+                    _ => return Err("--noise-control takes off, anc, transparency or adaptive".into()),
+                })
+            }
             "--script" => a.script = Some(value(&mut it, "--script")?.into()),
             "--allow-writes" => a.allow_writes = true,
             "--hci-tcp" => a.hci_tcp = Some(value(&mut it, "--hci-tcp")?),
             "--hci-capture" => a.hci_capture = Some(value(&mut it, "--hci-capture")?.into()),
+            "--hci-capture-keep" => {
+                a.hci_capture_keep = match value(&mut it, "--hci-capture-keep")?.as_str() {
+                    "audio" => bt_host::CaptureKeep { audio: true, private: false },
+                    "private" => bt_host::CaptureKeep { audio: false, private: true },
+                    "all" => bt_host::CaptureKeep { audio: true, private: true },
+                    _ => return Err("--hci-capture-keep takes audio, private or all".into()),
+                }
+            }
             "--test-tone" => a.test_tone = true,
+            "--test-tone-quad" => {
+                a.test_tone = true;
+                a.test_tone_quad = true;
+            }
+            "--test-signal" => {
+                let v = value(&mut it, "--test-signal")?;
+                a.test_tone = true;
+                a.test_signal =
+                    Some(bluecaster_core::measure::Signal::parse(&v).map_err(|e| format!("--test-signal: {e}"))?);
+            }
             "--session-agent" | "--capture-agent" => a.session_agent = true,
             "--duration" => a.duration = Some(value(&mut it, "--duration")?.parse().map_err(|_| "bad --duration")?),
             "--sessions" => {
@@ -560,13 +715,34 @@ fn parse(args: &[String]) -> Result<Args, String> {
             }
             "--restart" => a.restart = true,
             "--restart-on-link" => a.restart_on_link = true,
+            "--restart-streaming" => {
+                a.restart_streaming =
+                    Some(value(&mut it, "--restart-streaming")?.parse().map_err(|_| "bad --restart-streaming")?);
+            }
             "--wait-off" => a.wait_off = true,
             "--le-audio" => a.le.on = true,
+            "--asha" => {
+                let v = value(&mut it, "--asha")?;
+                a.asha.aids.extend(v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
+            }
+            "--asha-delay" => {
+                let v = value(&mut it, "--asha-delay")?;
+                a.asha.delay_ms = v
+                    .parse()
+                    .ok()
+                    .filter(|&ms| ms <= bluecaster_core::asha::MAX_DELAY_MS)
+                    .ok_or("--asha-delay takes milliseconds (0 to 500)")?;
+            }
+            "--asha-volume" => {
+                let v = value(&mut it, "--asha-volume")?;
+                a.asha.volume = Some(v.parse().ok().filter(|&n: &i8| n <= 0).ok_or("--asha-volume takes -128 to 0")?);
+            }
             "--le-device" => {
                 a.le.on = true;
                 a.le.devices.push(value(&mut it, "--le-device")?);
             }
             "--le-preset" => a.le.preset = Some(value(&mut it, "--le-preset")?),
+            "--le-game-mic" => a.le.game_mic = Some(value(&mut it, "--le-game-mic")?),
             "--le-sim-volume" => a.le.sim_volume = Some(value(&mut it, "--le-sim-volume")?),
             "--le-low-latency" => a.le.low_latency = true,
             "--le-scan" => {
@@ -587,6 +763,14 @@ fn parse(args: &[String]) -> Result<Args, String> {
                 };
                 a.le.qcy_probe = Some(secs);
             }
+            "--le-probe" => {
+                a.le.on = true;
+                let addr = match it.peek() {
+                    Some(s) if !s.starts_with('-') => it.next().cloned().unwrap_or_default(),
+                    _ => String::new(),
+                };
+                a.le.probe = Some(addr);
+            }
             "--mcp-dry-run" => a.le.mcp_dry_run = true,
             "--ccp-sim" => a.le.ccp_sim = Some(value(&mut it, "--ccp-sim")?),
             "--ccp-console" => a.le.ccp_console = true,
@@ -595,7 +779,20 @@ fn parse(args: &[String]) -> Result<Args, String> {
                 a.le.broadcast = Some(value(&mut it, "--auracast")?);
             }
             "--auracast-code" => a.le.broadcast_code = Some(value(&mut it, "--auracast-code")?),
+            "--assist" => a.le.assist.push(parse_assist(&value(&mut it, "--assist")?)?),
+            "--assist-broadcast" => {
+                let v = value(&mut it, "--assist-broadcast")?;
+                a.le.assist_broadcast =
+                    Some(v.parse().ok().filter(|&n| n > 0).ok_or("--assist-broadcast takes 1, 2, ...")?);
+            }
+            "--assist-bis" => a.le.assist_bis = parse_bis_list(&value(&mut it, "--assist-bis")?)?,
+            "--assist-leave" => a.le.assist_leave = true,
             "--auracast-mono" => a.le.broadcast_mono = true,
+            "--auracast-volume" => {
+                let v = value(&mut it, "--auracast-volume")?;
+                a.le.broadcast_volume =
+                    Some(v.parse().ok().filter(|&n| n <= 100).ok_or("--auracast-volume takes 0 to 100")?);
+            }
             "--hid-test" => {
                 let v = value(&mut it, "--hid-test")?;
                 a.hid.test = Some(v.parse().ok().filter(|&s| s > 0).ok_or("--hid-test takes seconds (1 or more)")?);
@@ -624,7 +821,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
                 let v = value(&mut it, "--auracast-layout")?;
                 if bt_host::BroadcastLayout::parse(&v).is_none() {
                     return Err(
-                        "--auracast-layout takes stereo, mono, split, matrix-<front>-<rear> (each stereo, separate, subgroups or off), quad, front-rear, pairs, rear-subgroups or subgroups"
+                        "--auracast-layout takes stereo, mono, split, single, single-located, single-pairs, single-per-bis, single-2-1, single-2-1-mono, single-3-1, matrix-<front>-<rear> (each stereo, separate, subgroups or off), quad, front-rear, pairs, rear-subgroups or subgroups"
                             .into(),
                     );
                 }
@@ -632,6 +829,13 @@ fn parse(args: &[String]) -> Result<Args, String> {
             }
             "--auracast-rear-preset" => {
                 a.le.broadcast_rear_preset = Some(value(&mut it, "--auracast-rear-preset")?);
+            }
+            "--auracast-latency" => {
+                let v = value(&mut it, "--auracast-latency")?.to_ascii_lowercase();
+                if bt_host::BroadcastLatency::parse(&v).is_none() {
+                    return Err("--auracast-latency takes normal, low or lowest".into());
+                }
+                a.le.broadcast_latency = Some(v);
             }
             "-h" | "--help" => return Err(String::new()),
             other => return Err(format!("unknown option {other}")),
@@ -641,7 +845,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
     let layout = a.le.broadcast_layout.as_deref().and_then(bt_host::BroadcastLayout::parse);
     if a.le.broadcast_mono {
         match layout {
-            Some(bt_host::BroadcastLayout::Split) => {
+            Some(bt_host::BroadcastLayout::Split | bt_host::BroadcastLayout::SplitLocated) => {
                 return Err("--auracast-mono and --auracast-split cannot be used together".into());
             }
             Some(l) if l.is_matrix() => {
@@ -660,6 +864,20 @@ fn parse(args: &[String]) -> Result<Args, String> {
     }
     if a.hid.confirm.is_some() && a.hid.connect.is_none() {
         return Err("--hid-confirm needs --hid-connect".into());
+    }
+    if a.asha.aids.is_empty() && (a.asha.delay_ms != 0 || a.asha.volume.is_some()) {
+        return Err("--asha-delay and --asha-volume need --asha".into());
+    }
+    if a.asha.aids.len() > 2 {
+        return Err("--asha takes one hearing aid or both of a pair".into());
+    }
+    for d in &a.asha.aids {
+        if parse_device_address(d).is_none() {
+            return Err(format!("Invalid Bluetooth address: {d}"));
+        }
+    }
+    if !a.asha.aids.is_empty() && (a.le.on || a.hid.test.is_some()) {
+        return Err("--asha cannot be used with LE Audio or --hid-test".into());
     }
     if a.hid.test.is_some() && a.hid.scan.is_some() {
         return Err("--hid-test and --hid-scan cannot be used together".into());
@@ -732,6 +950,8 @@ pub fn run(args: &[String]) -> i32 {
         (None, None) => outln!("Transport: USB (WinUSB)"),
     }
     let capture = HciCapture::new();
+    capture.set_keep(a.hci_capture_keep);
+    crate::know_saved_names(&capture, &bluecaster_core::paths::config_dir());
     if let Some(path) = &a.hci_capture
         && let Err(e) = capture.start(path)
     {
@@ -879,7 +1099,22 @@ pub fn run(args: &[String]) -> i32 {
         return code;
     }
 
-    if let Some(secs) = a.scan {
+    if let (Some(secs), false) = (a.scan, a.asha.aids.is_empty()) {
+        // Hearing aids: the app's device scan first, then the stream, as in
+        // the window (a hearing aid is recognized by what the scan saw)
+        service.set_hearing_aids_cli(true);
+        match service.scan_devices(secs, &mut |_| {}) {
+            Ok(found) => print_scanned(&found),
+            Err(m) => {
+                eoutln!("{m}");
+                service.shutdown();
+                capture.stop();
+                return 1;
+            }
+        }
+    }
+
+    if let Some(secs) = a.scan.filter(|_| a.asha.aids.is_empty()) {
         let code = match service.scan(secs) {
             Ok(found) => {
                 for d in found {
@@ -908,6 +1143,12 @@ pub fn run(args: &[String]) -> i32 {
     // Bluetooth address as the device to stream to
     let receiver = bluecaster_core::receiver::ReceiverClient::new();
     let mut device_arg = a.device.clone();
+    // Hearing aids alone (ASHA, a proof of concept): the first one is the
+    // device; the session finds the other side of its pair itself
+    let aids_alone = device_arg.is_none() && !a.asha.aids.is_empty();
+    if aids_alone {
+        device_arg = a.asha.aids.first().cloned();
+    }
     if let Some(target) = &a.remote_sink {
         use bluecaster_core::receiver;
         let Some((host, port)) = receiver::split_target(target) else {
@@ -982,6 +1223,7 @@ pub fn run(args: &[String]) -> i32 {
             }
         }
     };
+    bluecaster_core::measure::set_signal(a.test_signal);
     let source = if a.test_tone {
         SourceRequest::TestTone
     } else {
@@ -1009,6 +1251,7 @@ pub fn run(args: &[String]) -> i32 {
         quality: a.quality,
         abr: a.abr,
         lhdcv5_low_latency: a.lhdcv5_low_latency,
+        aptxad_source_timed: a.aptxad_source_timed,
         sbc_bitpool: a.sbc_bitpool,
         sbcxq_bitpool: a.sbc_bitpool,
         sbc_min_bitpool: 0,
@@ -1022,6 +1265,15 @@ pub fn run(args: &[String]) -> i32 {
         mute_output: false,
         max_media_payload: a.max_packet,
         le: None,
+        asha: match a.asha.aids.first().and_then(|aid| parse_device_address(aid)) {
+            Some(_) if aids_alone => Some(bluecaster_core::stream::AshaRequest::Device),
+            Some(aid) => Some(bluecaster_core::stream::AshaRequest::Beside {
+                aid,
+                delay_ms: a.asha.delay_ms,
+                volume: a.asha.volume.unwrap_or(bluecaster_core::asha::DEFAULT_VOLUME),
+            }),
+            None => None,
+        },
         headset_mic: if a.headset_mic_toggle.is_none() { a.headset_mic } else { HeadsetMic::Off },
         mic_output: a.mic_output.clone(),
         voice_codec: a.voice_codec,
@@ -1061,6 +1313,11 @@ pub fn run(args: &[String]) -> i32 {
             }
             outln!("Connecting again (session {session} of {})", a.sessions);
         }
+        if !a.asha.aids.is_empty() {
+            // The stack starts with Bluetooth LE for hearing aids, without
+            // LE Audio
+            service.set_hearing_aids_cli(true);
+        }
         service.start_streaming(request.clone());
         if a.restart_on_link && session == 1 {
             let until = Instant::now() + Duration::from_secs(10);
@@ -1070,7 +1327,8 @@ pub fn run(args: &[String]) -> i32 {
             outln!("Starting again while connecting");
             service.start_streaming(request.clone());
         }
-        let duration_reached = stream_session(&a, &service, &rx, &running, &receiver, &mut code);
+        let restart = (session == 1).then_some(&request);
+        let duration_reached = stream_session(&a, &service, &rx, &running, &receiver, restart, &mut code);
         if !duration_reached || code != 0 {
             break;
         }
@@ -1083,10 +1341,10 @@ pub fn run(args: &[String]) -> i32 {
     }
     let stats = service.stats();
     outln!(
-        "Sent {} media packets ({} bytes), {} dropped before the radio",
+        "Sent {} media packets ({} bytes), {} dropped",
         stats.packets_sent.load(Ordering::Relaxed),
         stats.bytes_sent.load(Ordering::Relaxed),
-        stats.queue_drops.load(Ordering::Relaxed) + stats.send_errors.load(Ordering::Relaxed)
+        stats.dropped()
     );
     if a.remote_sink.is_some() {
         outln!("{}", receiver.summary());
@@ -1106,14 +1364,28 @@ fn stream_session(
     rx: &mpsc::Receiver<ServiceEvent>,
     running: &AtomicBool,
     receiver: &bluecaster_core::receiver::ReceiverClient,
+    restart: Option<&StreamRequest>,
     code: &mut i32,
 ) -> bool {
     let mut streaming_since: Option<Instant> = None;
+    // --restart-streaming: when the stream starts again
+    let mut restart_at = a.restart_streaming.filter(|_| restart.is_some());
     let mut last_summary = Instant::now();
+    let mut noise_asked = false;
     // --headset-mic-toggle: the steps still to take
     let mut toggles: Vec<(u64, HeadsetMic)> =
         a.headset_mic_toggle.map_or(Vec::new(), |(on, off)| vec![(on, HeadsetMic::On), (off, HeadsetMic::Off)]);
     loop {
+        if let Some(since) = streaming_since
+            && let (Some(at), Some(request)) = (restart_at, restart)
+            && since.elapsed() >= Duration::from_secs(at)
+        {
+            // The stream in use ends and the next one starts on its link
+            restart_at = None;
+            streaming_since = None;
+            outln!("Starting again while streaming");
+            service.start_streaming(request.clone());
+        }
         if let Some(since) = streaming_since
             && let Some(&(at, mode)) = toggles.first()
             && since.elapsed() >= Duration::from_secs(at)
@@ -1145,6 +1417,14 @@ fn stream_session(
                 match state {
                     StreamState::Streaming if streaming_since.is_none() => {
                         streaming_since = Some(Instant::now());
+                        // --asha-volume: the hearing aids' volume, as the
+                        // slider sets it
+                        if a.device.is_none()
+                            && let (Some(v), Some(host)) = (a.asha.volume, service.host())
+                        {
+                            let set = host.le_request_volume(bt_host::asha_level_of_volume(v));
+                            outln!("Hearing aid volume {v}{}", if set { "" } else { " (not taken)" });
+                        }
                         if a.services {
                             print_services(service, a.device.as_deref());
                         }
@@ -1168,12 +1448,23 @@ fn stream_session(
             Ok(ServiceEvent::Volume(v)) => outln!("Headphone volume: {v} ({}%)", v as u32 * 100 / 127),
             Ok(ServiceEvent::Battery(v)) => outln!("Headphone battery: {v}%"),
             Ok(ServiceEvent::BatteryRefused) => outln!("Headphone battery: unknown (HFP refused)"),
+            Ok(ServiceEvent::Buds(Some(b))) => {
+                outln!("{}", buds_line(&b));
+                if let Some(mode) = a.noise_control.filter(|m| !noise_asked && b.noise_modes.contains(m)) {
+                    noise_asked = true;
+                    let taken = service.set_noise_control(mode);
+                    outln!("Noise control {mode:?} asked for{}", if taken { "" } else { " (not taken)" });
+                }
+            }
+            Ok(ServiceEvent::Buds(None)) => outln!("Buds: control channel closed"),
             Ok(ServiceEvent::VoiceCodecs(c)) => outln!("Headphone voice codecs: {}", c.join(", ")),
             // LE Audio runs in le_run, not here
             Ok(ServiceEvent::MicRates(_)) => {}
             Ok(ServiceEvent::OtherDeviceBack(a)) => outln!("Another device connected: {}", bt_host::addr_str(&a)),
             // The loader's own log lines say it
             Ok(ServiceEvent::Loader(_)) => {}
+            // The shared radio: the Adapter screen's, not the CLI's
+            Ok(ServiceEvent::SharedRadio(_)) => {}
             // The set is kept with the saved device; merging is the UI core's
             Ok(ServiceEvent::LeSetLearned) => {}
             // Over TCP there is no USB adapter to tell
@@ -1620,6 +1911,185 @@ fn run_script(service: &Service, file: &std::path::Path, allow_writes: bool, ada
     }
 }
 
+/// --le-probe: with no address every advertiser seen in LE_SCAN_SECONDS
+/// and its advertising data; with one, that advertiser's data, then
+/// connected: its services and characteristics, the values of Device
+/// Information and BASS (Broadcast Receive State) read and shown. Nothing is
+/// written but what pairing stores.
+fn le_probe(host: &bt_host::BtHost, target: &str) -> i32 {
+    use le_audio::ad::{char_name, describe_ad, service_name, uuid128_str};
+    use le_audio::defs::{UUID_CHR_BROADCAST_RECEIVE_STATE, UUID_SERVICE_BASS};
+
+    let show_ad = |r: &bt_host::LeScanResult| {
+        for (what, data) in [("adv", &r.adv), ("scan rsp", &r.scan_rsp)] {
+            for line in describe_ad(data) {
+                outln!("      {what}: {line}");
+            }
+        }
+    };
+    if target.is_empty() {
+        outln!("Scanning for LE advertisers ({LE_SCAN_SECONDS} s)...");
+        let mut results = host.le_scan(Duration::from_secs(LE_SCAN_SECONDS.into()));
+        results.sort_by_key(|r| std::cmp::Reverse(r.rssi));
+        for r in &results {
+            outln!(
+                "{}{}{}",
+                le_scan_line(r),
+                if r.connectable { "" } else { ", not connectable" },
+                if r.uuids16.contains(&UUID_SERVICE_BASS) { ", BASS" } else { "" }
+            );
+            show_ad(r);
+        }
+        outln!("{} advertiser(s) found; --le-probe <address> connects to one", results.len());
+        return 0;
+    }
+    let Some(parsed) = parse_device_address(target) else {
+        eoutln!("Invalid LE address: {target}");
+        return 1;
+    };
+    let Some(found) = host.le_find(parsed, LE_PROBE_FIND_TIMEOUT) else {
+        eoutln!("{target} not seen advertising in {} s", LE_PROBE_FIND_TIMEOUT.as_secs());
+        return 1;
+    };
+    outln!("Found {target}:");
+    outln!("{}{}", le_scan_line(&found), if found.connectable { "" } else { ", not connectable" });
+    show_ad(&found);
+    outln!(
+        "
+Connecting (pairs if it asks)..."
+    );
+    let id = match host.le_connect(found.addr, &found.name, LE_CONNECT_TIMEOUT) {
+        Ok(id) => id,
+        // A receiver that pairs with its phone only may drop the link
+        // instead: its services may still be read without security
+        Err(e) => {
+            outln!("Cannot connect with pairing ({e}); connecting again without pairing...");
+            match host.le_connect_unsecured(found.addr, &found.name, LE_CONNECT_TIMEOUT) {
+                Ok(id) => {
+                    outln!("Connected without pairing: reads that need it fail with their ATT error");
+                    id
+                }
+                Err(e) => {
+                    eoutln!("Cannot connect {target}: {e}");
+                    return 1;
+                }
+            }
+        }
+    };
+    let services = host.le_services(id);
+    outln!("{} service(s):", services.len());
+    let mut bass = false;
+    for s in &services {
+        let uuid = if s.uuid16 != 0 {
+            match service_name(s.uuid16) {
+                "" => format!("0x{:04X}", s.uuid16),
+                n => format!("0x{:04X} {n}", s.uuid16),
+            }
+        } else {
+            uuid128_str(&s.uuid128)
+        };
+        outln!(
+            "  {uuid} (0x{:04X}-0x{:04X}{})",
+            s.start_handle,
+            s.end_handle,
+            if s.primary { "" } else { ", secondary" }
+        );
+        bass |= s.uuid16 == UUID_SERVICE_BASS;
+        for c in &s.chars {
+            let uuid = if c.uuid16 != 0 {
+                match char_name(c.uuid16) {
+                    "" => format!("0x{:04X}", c.uuid16),
+                    n => format!("0x{:04X} {n}", c.uuid16),
+                }
+            } else {
+                uuid128_str(&c.uuid128)
+            };
+            let props = [
+                (0x02, "read"),
+                (0x04, "write without response"),
+                (0x08, "write"),
+                (0x10, "notify"),
+                (0x20, "indicate"),
+            ]
+            .iter()
+            .filter(|(bit, _)| c.properties & bit != 0)
+            .map(|(_, n)| *n)
+            .collect::<Vec<_>>()
+            .join(", ");
+            outln!("    {uuid} at 0x{:04X}: {props}", c.value_handle);
+            // Device Information strings, the device name and BASS states
+            let shown = c.uuid16 == 0x2A00
+                || (0x2A24..=0x2A29).contains(&c.uuid16)
+                || c.uuid16 == UUID_CHR_BROADCAST_RECEIVE_STATE;
+            if !shown || c.properties & 0x02 == 0 {
+                continue;
+            }
+            match host.le_read(id, c.value_handle) {
+                Ok(v) if c.uuid16 == UUID_CHR_BROADCAST_RECEIVE_STATE => {
+                    match le_audio::bass::parse_receive_state(&v) {
+                        Ok(None) => outln!("      empty (no source)"),
+                        Ok(Some(state)) => outln!("      {}", state.describe()),
+                        Err(e) => outln!("      {e}: {v:02X?}"),
+                    }
+                }
+                Ok(v) => outln!("      \"{}\"", String::from_utf8_lossy(&v).trim_end_matches(char::from(0))),
+                Err(status) => outln!("      not read (0x{status:02X})"),
+            }
+        }
+    }
+    outln!(
+        "
+{}",
+        if bass {
+            "BASS found: an Auracast assistant can tell this receiver which broadcast to play"
+        } else {
+            "No BASS: this receiver takes no standard Auracast assistant"
+        }
+    );
+    host.le_disconnect(id);
+    0
+}
+
+/// One --assist as given: the receiver, and its broadcast (1-based) and BIS
+/// when given (else --assist-broadcast / --assist-bis)
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AssistSpec {
+    target: String,
+    broadcast: Option<u8>,
+    bis: Option<Vec<u8>>,
+}
+
+/// BIS numbers 1-31, comma-separated
+fn parse_bis_list(v: &str) -> Result<Vec<u8>, String> {
+    v.split(',')
+        .map(|n| n.trim().parse().ok().filter(|&n: &u8| (1..=31).contains(&n)))
+        .collect::<Option<Vec<u8>>>()
+        .ok_or_else(|| format!("BIS numbers are 1-31, e.g. 1 or 1,2 (not \"{v}\")"))
+}
+
+/// `<address>[@<broadcast>][=<bis list>]`, e.g. AA:BB:CC:DD:EE:FF@2=1
+fn parse_assist(v: &str) -> Result<AssistSpec, String> {
+    let (rest, bis) = match v.split_once('=') {
+        Some((r, b)) => (r, Some(parse_bis_list(b)?)),
+        None => (v, None),
+    };
+    let (target, broadcast) = match rest.split_once('@') {
+        Some((t, n)) => {
+            let n = n.trim().parse().ok().filter(|&n: &u8| n > 0);
+            (t, Some(n.ok_or_else(|| format!("--assist {v}: the broadcast is 1, 2, ..."))?))
+        }
+        None => (rest, None),
+    };
+    let target = target.trim();
+    if parse_device_address(target).is_none() {
+        return Err(format!("--assist {v}: not an address"));
+    }
+    Ok(AssistSpec { target: target.to_string(), broadcast, bis })
+}
+
+/// --le-probe <address>: how long the advertiser is looked for
+const LE_PROBE_FIND_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// v1's --le-scan listing line
 fn le_scan_line(r: &bt_host::LeScanResult) -> String {
     format!(
@@ -1642,12 +2112,33 @@ fn le_setup(
 ) -> Result<bt_host::LeStreamStarted, String> {
     // (a failed connection printed why)
     let ids = le_connect_group(host, devices, &mut std::io::stdout()).ok_or_else(String::new)?;
-    host.le_start_stream(ids, request.clone(), &bluecaster_core::le_silence_set)
+    let r = host.le_start_stream(ids, request.clone(), &bluecaster_core::le_silence_set);
+    // The Game context next to the microphone failed: the usual
+    // configuration on a new link, as the app does
+    let Err(e) = &r else { return r };
+    if !host.le_duplex_failed() {
+        return r;
+    }
+    tracing::warn!("LE Audio: {}", bluecaster_core::duplex_failed_line(e));
+    host.le_stop_stream();
+    host.le_disconnect_all();
+    let ids = le_connect_group(host, devices, &mut std::io::stdout()).ok_or_else(String::new)?;
+    let usual = bt_host::LeStreamRequest { duplex_refused: true, ..request.clone() };
+    host.le_start_stream(ids, usual, &bluecaster_core::le_silence_set)
 }
 
 /// The LE Audio source of the command line: the test tone, a virtual
 /// device, or system audio
 fn le_source(a: &Args) -> SourceRequest {
+    audio_capture::set_test_tone_quad(a.test_tone_quad);
+    bluecaster_core::measure::set_signal(a.test_signal);
+    if a.test_tone_quad {
+        // Each channel to its own output: the auto matrix, not the one
+        // saved in the app (a manual matrix may fold the back into the
+        // front, so a speaker would hear two channels' beeps)
+        bluecaster_core::matrix_mix::handle(bluecaster_core::matrix_mix::Target::Auracast).set(Default::default());
+        println!("Auracast mixer: auto (for --test-tone-quad; the saved one is left as it is)");
+    }
     if a.test_tone {
         SourceRequest::TestTone
     } else if a.mode == "virtual" && !a.audio_device.is_empty() {
@@ -1684,11 +2175,51 @@ fn le_broadcast(a: &Args, service: &Service, rx: &mpsc::Receiver<ServiceEvent>, 
     if let (Some(p), Some(b)) = (&le.broadcast_rear_preset, request.le.as_mut().and_then(|l| l.broadcast.as_mut())) {
         b.rear_preset = Some(p.clone());
     }
+    if let (Some(l), Some(b)) = (&le.broadcast_latency, request.le.as_mut().and_then(|l| l.broadcast.as_mut())) {
+        b.latency = bt_host::BroadcastLatency::parse(l).unwrap_or_default();
+    }
+    if let Some(pct) = le.broadcast_volume {
+        let level = (u32::from(pct) * u32::from(bluecaster_core::broadcast_volume::MAX_LEVEL)).div_ceil(100);
+        bluecaster_core::broadcast_volume::set_level(level as u8);
+    }
     outln!("Starting the broadcast \"{}\"...", b.name.trim());
     service.start_streaming(request);
     let mut code = 0;
+    // --assist: the receiver is told to play it once the BIGs are up, and
+    // taken off before the broadcast stops
+    let mut assistants = None;
+    if !le.assist.is_empty() {
+        // The host comes up as the stream starts (its events wait meanwhile)
+        let until = Instant::now() + Duration::from_secs(15);
+        while service.host().is_none() && Instant::now() < until && running.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        match service.host() {
+            None => outln!("Assistant: Bluetooth did not start"),
+            Some(host) => {
+                let jobs = le
+                    .assist
+                    .iter()
+                    .map(|spec| bluecaster_core::auracast_assist::Job {
+                        address: spec.target.clone(),
+                        name: String::new(),
+                        broadcast: usize::from(spec.broadcast.or(le.assist_broadcast).unwrap_or(1) - 1),
+                        bis: spec.bis.clone().unwrap_or_else(|| le.assist_bis.clone()),
+                        code: le.broadcast_code.clone(),
+                        leave: le.assist_leave,
+                    })
+                    .collect();
+                let out: bluecaster_core::auracast_assist::Out = Arc::new(|line: &str| outln!("{line}"));
+                assistants =
+                    Some(bluecaster_core::auracast_assist::Assistants::start(move || Some(host.clone()), jobs, out));
+            }
+        }
+    }
     let receiver = bluecaster_core::receiver::ReceiverClient::new();
-    stream_session(a, service, rx, running, &receiver, &mut code);
+    stream_session(a, service, rx, running, &receiver, None, &mut code);
+    if let Some(a) = assistants {
+        a.stop();
+    }
     if let Some(host) = service.host() {
         le_print_stats(&host);
     }
@@ -1751,6 +2282,9 @@ fn le_run(a: &Args, service: &Service, running: &Arc<AtomicBool>) -> i32 {
         outln!("{n} LE Audio device(s) found");
         return 0;
     }
+    if let Some(target) = &le.probe {
+        return le_probe(&host, target);
+    }
 
     if let Some(secs) = le.qcy_probe {
         let address = match a.device.as_deref().map(|d| (d, parse_device_address(d))) {
@@ -1808,6 +2342,9 @@ fn le_run(a: &Args, service: &Service, running: &Arc<AtomicBool>) -> i32 {
         &source,
         started,
         host.stats().clone(),
+        bluecaster_core::LeAudioTo::Device,
+        None,
+        None,
         None,
     ) {
         Ok(path) => {
@@ -1895,7 +2432,7 @@ fn le_run(a: &Args, service: &Service, running: &Arc<AtomicBool>) -> i32 {
             if shown_dropped > 0 && playing > 0 {
                 outln!("\n*** LE Audio: {shown_dropped} device(s) left the stream, {playing} play on ***");
                 if let Some(p) = audio.as_ref() {
-                    p.set_mono(playing <= 1);
+                    p.set_alone(playing <= 1);
                 }
                 rejoin_at = Some(Instant::now() + LE_REJOIN_FIRST);
             }
@@ -1979,6 +2516,25 @@ fn le_run(a: &Args, service: &Service, running: &Arc<AtomicBool>) -> i32 {
 
 /// v1's listing of the Windows-paired devices (BtDeviceDiscovery::
 /// scan_paired_devices)
+/// "Buds: left 80%, right 75% (charging), case 30%, noise control Transparency of Off, ..."
+fn buds_line(b: &ipc::BudsStatus) -> String {
+    let part = |name: &str, p: Option<ipc::BudBattery>| match p {
+        Some(p) => format!("{name} {}%{}", p.percent, if p.charging { " (charging)" } else { "" }),
+        None => format!("{name} -"),
+    };
+    let mut line = format!("Buds: {}, {}, {}", part("left", b.left), part("right", b.right), part("case", b.case));
+    if !b.noise_modes.is_empty() {
+        let modes: Vec<String> = b.noise_modes.iter().map(|m| format!("{m:?}")).collect();
+        let now = b.noise.map_or("unknown".to_owned(), |m| format!("{m:?}"));
+        line += &format!(", noise control {now} of {}", modes.join("/"));
+    }
+    if !b.ear.is_empty() {
+        let ear: Vec<String> = b.ear.iter().map(|e| format!("{e:?}")).collect();
+        line += &format!(", ear {}", ear.join("/"));
+    }
+    line
+}
+
 fn print_paired(devices: &[PairedDevice]) {
     if devices.is_empty() {
         outln!("No paired Bluetooth devices found");
@@ -2053,6 +2609,32 @@ mod tests {
 
     fn args(s: &str) -> Vec<String> {
         s.split_whitespace().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn hearing_aids_alone_or_beside_a_device() {
+        let a = parse(&args("--cli --asha 00:A2:D0:00:00:22,00:A2:D0:00:00:23 --test-tone")).unwrap();
+        assert_eq!(a.asha.aids, ["00:A2:D0:00:00:22", "00:A2:D0:00:00:23"]);
+        assert_eq!((a.asha.delay_ms, a.asha.volume, a.le.on), (0, None, false));
+        assert!(a.device.is_none());
+        let a = parse(&args("--cli -d 00:A2:D0:00:00:02 --asha 00:A2:D0:00:00:23 --asha-delay 40 --asha-volume -128"))
+            .unwrap();
+        assert_eq!((a.asha.aids.len(), a.asha.delay_ms, a.asha.volume), (1, 40, Some(-128)));
+        assert!(a.device.is_some());
+        // Repeated: the two of a pair
+        let a = parse(&args("--cli --asha 00:A2:D0:00:00:22 --asha 00:A2:D0:00:00:23")).unwrap();
+        assert_eq!(a.asha.aids.len(), 2);
+        for bad in [
+            "--cli --asha-delay 40",
+            "--cli --asha-volume -10",
+            "--cli --asha 00:A2:D0:00:00:22 --asha-delay 501",
+            "--cli --asha 00:A2:D0:00:00:22 --asha-volume 1",
+            "--cli --asha nonsense",
+            "--cli --asha 00:A2:D0:00:00:22,00:A2:D0:00:00:23,00:A2:D0:00:00:24",
+            "--cli --asha 00:A2:D0:00:00:22 --le-audio",
+        ] {
+            assert!(parse(&args(bad)).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -2188,6 +2770,39 @@ mod tests {
     }
 
     #[test]
+    fn le_probe_takes_an_optional_address() {
+        let a = parse(&args("--cli --le-probe")).unwrap();
+        assert!(a.le.on);
+        assert_eq!(a.le.probe.as_deref(), Some(""));
+        let a = parse(&args("--cli --le-probe AA:BB:CC:DD:EE:FF -u 0b05:1d70")).unwrap();
+        assert_eq!(a.le.probe.as_deref(), Some("AA:BB:CC:DD:EE:FF"));
+        assert_eq!(parse(&args("--cli --le-probe --hci-tcp 127.0.0.1:1")).unwrap().le.probe.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn assist_takes_receivers_each_with_a_broadcast_and_bis() {
+        let a = parse(&args(
+            "--cli --auracast Test --assist AA:BB:CC:DD:EE:FF --assist 11:22:33:44:55:66@2=1,2 --assist-bis 1",
+        ))
+        .unwrap();
+        let spec = |t: &str, b, bis: Option<Vec<u8>>| AssistSpec { target: t.into(), broadcast: b, bis };
+        assert_eq!(
+            a.le.assist,
+            vec![spec("AA:BB:CC:DD:EE:FF", None, None), spec("11:22:33:44:55:66", Some(2), Some(vec![1, 2]))]
+        );
+        assert_eq!(a.le.assist_bis, vec![1]);
+        for bad in [
+            "--assist-bis 0",
+            "--assist-broadcast 0",
+            "--assist nowhere",
+            "--assist AA:BB:CC:DD:EE:FF@0",
+            "--assist AA:BB:CC:DD:EE:FF=x",
+        ] {
+            assert!(parse(&args(&format!("--cli --auracast Test {bad}"))).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn le_scan_takes_optional_seconds() {
         let a = parse(&args("--cli --le-scan")).unwrap();
         assert!(a.le.on);
@@ -2253,6 +2868,9 @@ mod tests {
         let layout = |s: &str| parse(&args(s)).map(|a| a.le.broadcast_layout);
         assert_eq!(layout("--cli --auracast Speakers --auracast-split").unwrap().as_deref(), Some("split"));
         assert_eq!(layout("--cli --auracast Speakers --auracast-layout quad").unwrap().as_deref(), Some("quad"));
+        let volume = parse(&args("--cli --auracast Speakers --auracast-volume 50")).unwrap();
+        assert_eq!(volume.le.broadcast_volume, Some(50));
+        assert!(parse(&args("--cli --auracast Speakers --auracast-volume 101")).is_err());
         assert!(layout("--cli --auracast Speakers --auracast-layout 5.1").is_err());
         let a =
             parse(&args("--cli --auracast Speakers --auracast-layout pairs --auracast-rear-preset 24_2_2")).unwrap();
@@ -2294,9 +2912,23 @@ mod tests {
         assert!(!low_latency);
         assert_eq!(note, Some("--le-preset given: --le-low-latency is not used"));
         assert_eq!(request.preset_order, ["48_2_2"]);
+        assert!(!request.sinks_follow_microphone);
 
         let (_, low_latency, note) = parse(&args("--cli --le-audio")).unwrap().le.request();
         assert!(!low_latency && note.is_none());
+    }
+
+    #[test]
+    fn le_game_mic_needs_le_preset() {
+        let a = parse(&args("--cli --le-audio --le-preset 48_5_1 --le-game-mic 16_1_1")).unwrap();
+        let duplex = a.le.request().0.duplex_sinks.unwrap();
+        assert_eq!(duplex.presets, ["48_5_1"]);
+        assert_eq!((duplex.source_rate, duplex.source_preset.as_deref()), (16000, Some("16_1_1")));
+        // Not a preset, or no --le-preset
+        let a = parse(&args("--cli --le-audio --le-preset 48_5_1 --le-game-mic x")).unwrap();
+        assert_eq!(a.le.request().0.duplex_sinks, None);
+        let a = parse(&args("--cli --le-audio --le-game-mic 16_1_1")).unwrap();
+        assert_eq!(a.le.request().0.duplex_sinks, None);
     }
 
     #[test]

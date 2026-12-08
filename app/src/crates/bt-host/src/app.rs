@@ -21,6 +21,7 @@ use codec::sbc::{Allocation, ChannelMode};
 use crate::bringup::{self, ChipLoader};
 use crate::esco_watch::{EscoWatch, Verdict};
 use crate::events::{addr_at, addr_str, event_type, hci_error_string, le16, le24, subevent, u8_at};
+use crate::l2cap::L2cap;
 use crate::le::core::LeCore;
 use crate::le::iso_send::TIMER_ISO;
 use crate::link_details::{self, LinkTracker};
@@ -29,7 +30,7 @@ use crate::media::{MediaPacket, RTP_HEADER_SIZE};
 use crate::probe::ProbeReport;
 use crate::rfcomm::{Rfcomm, TIMER_RFCOMM};
 use crate::sdp_services::SdpServices;
-use crate::shared::Shared;
+use crate::shared::{CLOSING_AVRCP, CLOSING_HFP, CLOSING_SUSPEND, Shared};
 use crate::stats::LinkStats;
 use crate::{AfhClassification, Button, ConnectFailure, Controls, DiscoveredDevice, HostEvent, InitFailure, MediaKey};
 use crate::{atheros, broadcom, intel, mediatek, qualcomm, realtek_btnic};
@@ -66,10 +67,16 @@ const PLAYBACK_IDLE_TICKS: u32 = 2;
 const PLAYBACK_HOLD: Duration = Duration::from_millis(3000);
 /// One volume command at a time; a lost response must not block for good
 const VOLUME_RESPONSE_TIMEOUT: Duration = Duration::from_millis(1000);
+/// The shared radio's LE scan, in 0.625 ms units: 160 ms interval, 10 ms window
+const SHARED_RADIO_SCAN_INTERVAL: u16 = 0x0100;
+const SHARED_RADIO_SCAN_WINDOW: u16 = 0x0010;
 
 /// What the BTstack thread needs to set up HCI
 pub(crate) struct Setup {
-    pub tcp: bool,
+    /// No adapter of our own to set up (H4 over TCP, or the shared radio)
+    pub virtual_controller: bool,
+    /// The shared radio: one LE peripheral of Windows' on this adapter
+    pub shared_radio: bool,
     pub link_key_file: Option<PathBuf>,
     pub firmware_dir: PathBuf,
     pub realtek_pid: u16,
@@ -104,6 +111,7 @@ pub(crate) struct Setup {
 /// AVDTP signal identifiers (AVDTP 8.5)
 const AVDTP_SI_SET_CONFIGURATION: u8 = 0x03;
 const AVDTP_SI_START: u8 = 0x07;
+const AVDTP_SI_SUSPEND: u8 = 0x09;
 
 fn is_realtek_rom_lmp(lmp_subver: u16) -> bool {
     matches!(lmp_subver, 0x1200 | 0x8723 | 0x8821 | 0x8761 | 0x8822 | 0x8852 | 0x8851)
@@ -114,8 +122,8 @@ fn is_realtek_rom_lmp(lmp_subver: u16) -> bool {
 /// without error in this run: a chip none of them covers, or a loader that
 /// failed. None after a loader's success (its firmware loaded or running
 /// already) and for the emulator's virtual controller.
-fn missing_loader_warning(company: u16, loader_ok: bool, tcp: bool) -> Option<String> {
-    if loader_ok || tcp || !matches!(company, 0x0046 | 0x001D | 0x0045) {
+fn missing_loader_warning(company: u16, loader_ok: bool, virtual_controller: bool) -> Option<String> {
+    if loader_ok || virtual_controller || !matches!(company, 0x0046 | 0x001D | 0x0045) {
         return None;
     }
     let name = crate::chips::company_name(company).unwrap_or("unknown");
@@ -134,13 +142,21 @@ pub(crate) struct HostApp {
     /// The encode thread queues packets only while this is set
     pub media_streaming: crate::media::StreamingFlag,
     pub setup: Setup,
+    /// The transport HCI runs on once the firmware loader is done, in place
+    /// of the loader's own (the shared radio, after an Intel adapter's
+    /// firmware loaded over WinUSB)
+    pub after_loader: Option<Box<dyn HciBackend>>,
     pub afh: Option<Box<dyn crate::AfhSource>>,
     /// LE Audio (experimental): None while off
     pub le: Option<LeCore>,
     /// RFCOMM client channels of IPC clients
     pub rfcomm: Rfcomm,
+    /// Classic L2CAP channels of vendor control protocols
+    pub l2cap: L2cap,
     /// A device's services asked for (developer mode)
     pub sdp_services: SdpServices,
+    /// A plain LE scan runs ([`crate::BtHost::le_survey`]): what it heard
+    pub le_survey: Option<crate::le_survey::Survey>,
 
     // ---- connection (BTstack thread only) ----
     pub a2dp_cid: u16,
@@ -204,6 +220,8 @@ pub(crate) struct HostApp {
     playback_prev_frames: u64,
     playback_idle_ticks: u32,
     playback_hold_until: Instant,
+    /// The controller's flush count last added to stats.controller_flushes
+    flushes_seen: u32,
 
     // ---- AFH ----
     afh_sent_map: Option<[u8; 10]>,
@@ -212,6 +230,12 @@ pub(crate) struct HostApp {
     /// The controller's recent AFH maps ("blend") and the link they are of
     afh_history: crate::afh::ControllerHistory,
     afh_history_handle: Option<u16>,
+    /// The adapter whose own LE bonds file this run uses (set once HCI init
+    /// read its address)
+    le_bonds_adapter: Option<[u8; 6]>,
+    /// The adapter whose own link key file this run uses (set once HCI
+    /// init read its address; crate::link_keys)
+    link_keys_adapter: Option<[u8; 6]>,
     /// The next radio reading is RSSI (else the AFH map). Its own toggle: a
     /// classification sent on a tick must not always skip the same reading
     read_rssi_next: bool,
@@ -242,11 +266,45 @@ fn signaling_failure(status: u8) -> ConnectFailure {
         | L2CAP_CONNECTION_BASEBAND_DISCONNECT
         | SDP_QUERY_INCOMPLETE
         | ERROR_CODE_UNSPECIFIED_ERROR => ConnectFailure::LinkLost,
+        ERROR_CODE_ACL_CONNECTION_ALREADY_EXISTS => ConnectFailure::Crossed,
         _ => ConnectFailure::Other,
     }
 }
 
+/// A plain LE scan beside a stream: 15 ms of every 100 ms (0.625 ms units),
+/// leaving the radio to classic audio
+const SURVEY_STREAMING: (u16, u16) = (0x00A0, 0x0018);
+/// Without a stream: 30 ms of every 60 ms
+const SURVEY_IDLE: (u16, u16) = (0x0060, 0x0030);
+
 impl HostApp {
+    /// Starts a plain LE scan ([`crate::BtHost::le_survey`]); false while
+    /// an LE Audio scan runs. The shared radio's own scan runs already,
+    /// and is left as it is.
+    pub(crate) fn start_le_survey(&mut self, stack: &Stack) -> bool {
+        if self.le.as_ref().is_some_and(|le| le.scanning()) || self.le_survey.is_some() {
+            return false;
+        }
+        self.le_survey = Some(crate::le_survey::Survey::default());
+        if !self.setup.shared_radio {
+            let (interval, window) = if self.streaming { SURVEY_STREAMING } else { SURVEY_IDLE };
+            stack.le_set_scan_params(true, interval, window, 0);
+            stack.le_start_scan();
+        }
+        tracing::info!("LE survey: scan started");
+        true
+    }
+
+    pub(crate) fn stop_le_survey(&mut self, stack: &Stack) -> Vec<crate::le_survey::NearbyLe> {
+        let Some(mut survey) = self.le_survey.take() else { return Vec::new() };
+        if !self.setup.shared_radio && !self.le.as_ref().is_some_and(|le| le.scanning()) {
+            stack.le_stop_scan();
+        }
+        let found = survey.take();
+        tracing::info!("LE survey: {} advertiser(s)", found.len());
+        found
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         shared: Arc<Shared>,
@@ -270,10 +328,13 @@ impl HostApp {
             media,
             media_streaming,
             setup,
+            after_loader: None,
             afh,
             le,
             rfcomm: Rfcomm::default(),
+            l2cap: L2cap::default(),
             sdp_services: SdpServices::default(),
+            le_survey: None,
             a2dp_cid: 0,
             avrcp_cid: 0,
             local_seid: 0,
@@ -310,11 +371,14 @@ impl HostApp {
             playback_prev_frames: 0,
             playback_idle_ticks: 0,
             playback_hold_until: Instant::now(),
+            flushes_seen: 0,
             afh_sent_map: None,
             afh_policy_version_seen: None,
             afh_ticks: 0,
             afh_history: Default::default(),
             afh_history_handle: None,
+            le_bonds_adapter: None,
+            link_keys_adapter: None,
             read_rssi_next: true,
             link: LinkTracker::default(),
             media_acl: None,
@@ -350,11 +414,13 @@ impl HostApp {
 
     /// The Intel firmware download (crate::intel), then HCI init. Intel
     /// controllers start in a bootloader after a cold boot; with the
-    /// firmware running the loader is done after one command.
+    /// firmware running the loader is done after one command. The firmware
+    /// folder first, then Intel's Windows driver.
     pub fn start_intel_loader(&mut self, stack: &Stack) {
         let dir = self.setup.firmware_dir.clone();
         tracing::info!("Intel adapter: checking bootloader firmware, folder {}", dir.display());
-        let loader = intel::Loader::new(Box::new(move |name| read_firmware_file(&dir, "intel", name)));
+        let loader = intel::Loader::new(Box::new(move |name| read_firmware_file(&dir, "intel", name)))
+            .with_driver(Box::new(intel::driver::from_windows_driver));
         self.start_loader(stack, Box::new(loader));
     }
 
@@ -446,6 +512,7 @@ impl HostApp {
     /// A chip bring-up (crate::bringup) on the transport installed already,
     /// then HCI init
     fn start_loader(&mut self, stack: &Stack, mut loader: Box<dyn ChipLoader>) {
+        crate::set_missing_firmware(None);
         if !stack.raw_begin() {
             tracing::error!("could not open the Bluetooth adapter");
             if let Some(tx) = self.setup.probe.take() {
@@ -556,7 +623,12 @@ impl HostApp {
                 tracing::info!("{vendor} controller: {said}");
                 self.loader_ok = true;
                 self.show_loader_done(vendor, said, true);
-                self.setup_hci_and_power_on(stack, None);
+                let next = self.after_loader.take();
+                if next.is_some() {
+                    // Free the adapter for the transport that takes it over
+                    stack.close_installed_transport();
+                }
+                self.setup_hci_and_power_on(stack, next);
             }
             // Raw mode stays to the end of the run: hci_init has not run, so
             // BTstack must get no packet (late answers go to the app, which
@@ -579,11 +651,17 @@ impl HostApp {
                     e => e.to_string(),
                 };
                 self.show_loader_done(vendor, said, false);
-                // The adapter's start fails with the advice to replug it
-                let failure = if matches!(e, bringup::LoadError::Replug(_)) {
-                    InitFailure::NeedsReplug
-                } else {
-                    InitFailure::Failed
+                // The adapter's start fails with the advice to replug it, or
+                // with the files to get
+                let failure = match &e {
+                    bringup::LoadError::Replug(_) => InitFailure::NeedsReplug,
+                    // Intel's files go in the firmware folder (other loaders
+                    // read theirs from the vendor's driver, their own advice)
+                    bringup::LoadError::MissingFile(file) if vendor == "Intel" => {
+                        crate::set_missing_firmware(Some(loader.missing_files(file).join(", ")));
+                        InitFailure::FirmwareMissing
+                    }
+                    _ => InitFailure::Failed,
                 };
                 self.init_failed(failure);
             }
@@ -598,7 +676,7 @@ impl HostApp {
             Some(b) => stack.hci_init(b),
             None => stack.hci_init_installed(),
         }
-        if self.setup.tcp && self.setup.realtek_pid != 0 {
+        if self.setup.virtual_controller && self.setup.realtek_pid != 0 {
             // The virtual controller is no Realtek chip, even when a Realtek
             // adapter is plugged in (it would never answer vendor commands)
             tracing::info!("H4 over TCP: ignoring Realtek PID 0x{:04X}", self.setup.realtek_pid);
@@ -628,12 +706,15 @@ impl HostApp {
         }
 
         tracing::debug!(
-            "hci setup: link key file {:?}, battery (HFP) {}, LE Audio {}, tcp {}",
+            "hci setup: link key file {:?}, battery (HFP) {}, LE Audio {}, virtual controller {}",
             self.setup.link_key_file,
             self.setup.battery,
             self.le.is_some(),
-            self.setup.tcp
+            self.setup.virtual_controller
         );
+        // The shared file until the adapter's address is read, then the
+        // adapter's own (use_adapter_link_keys)
+        self.link_keys_adapter = None;
         match &self.setup.link_key_file {
             Some(file) => stack.set_link_key_store(Some(Box::new(FileLinkKeyStore::open(file)))),
             None => stack.set_link_key_store(None),
@@ -644,6 +725,14 @@ impl HostApp {
         // L2CAP before any profile: it registers with HCI for Connection
         // Complete events
         stack.l2cap_init();
+        // Before any link opens: the flush timeout is written when one does
+        let flush_ms = crate::stats::media_flush_ms();
+        stack.enable_media_flush(flush_ms);
+        if flush_ms > 0 {
+            tracing::info!("A2DP media: the controller drops audio it could not deliver within {flush_ms} ms");
+        } else {
+            tracing::info!("A2DP media: controller flush off (BLUECASTER_MEDIA_FLUSH_MS=0)");
+        }
         stack.sdp_init();
         stack.add_hci_event_handler();
         stack.a2dp_source_init();
@@ -669,14 +758,14 @@ impl HostApp {
         // LE Audio (developer mode): SM, GATT client / server, ISO. Without
         // it only SM and the bonds file, for the LE keys of classic devices
         // (issue #86); nothing of LE Audio runs then.
+        // The bonds of the adapter itself follow once its address is read
+        // (use_adapter_bonds), with the LE keys taken from Windows
+        self.le_bonds_adapter = None;
         if let Some(le) = self.le.as_mut() {
             le.stack_init(stack);
         } else if let Some(keys) = self.setup.le_keys.as_ref().filter(|_| !stack.le_initialized()) {
             tracing::info!("LE keys: initializing (SM, bonds)");
             stack.le_init(Box::new(crate::le_bond_file::TlvFile::open(&keys.bonds_file)));
-            if let Some(imported) = keys.imported_bonds_file.as_deref() {
-                crate::le_import::apply(stack, imported);
-            }
         }
         // The Realtek driver sends vendor commands before HCI Reset (reading
         // the LMP subversion); without custom pre-init that step runs in the
@@ -777,6 +866,10 @@ impl HostApp {
         while self.media.pop().is_ok() {}
         self.can_send_requested = false;
         tracing::debug!("establish: {} (acl {:?})", addr_str(&addr), stack.acl_state(&addr));
+        // Authenticate and encrypt before the SDP query, as Windows does.
+        // Some headphones (Sony ULT WEAR) ignore L2CAP on a link that is not
+        // authenticated yet and drop it after 10 s (issue #602).
+        stack.secure_next_sdp(Some(&addr));
         match stack.a2dp_establish_stream(&addr) {
             Ok(cid) => {
                 tracing::debug!("establish: a2dp cid 0x{cid:04X}");
@@ -784,6 +877,7 @@ impl HostApp {
                 Ok(())
             }
             Err(status) => {
+                stack.secure_next_sdp(None);
                 tracing::debug!("establish: refused 0x{status:02X} ({})", hci_error_string(status));
                 Err(status)
             }
@@ -875,15 +969,23 @@ impl HostApp {
         }
     }
 
+    /// The device being streamed to, connected (not while the connection is
+    /// set up, which may be given up on)
+    pub fn streams_to(&self, addr: [u8; 6]) -> bool {
+        self.a2dp_cid != 0 && self.remote_addr == Some(addr) && self.shared.lock().connected
+    }
+
     /// After an abort: this was never a live stream. RFCOMM channels to the
     /// device go too, in case no signaling release came to close them.
     pub fn forget_connection(&mut self, stack: &Stack) {
         tracing::debug!("forget connection (cid 0x{:04X}, streaming {})", self.a2dp_cid, self.streaming);
         if let Some(addr) = self.remote_addr {
             self.rfcomm.close_device(stack, addr);
+            self.l2cap.close_device(stack, addr);
         }
         self.a2dp_cid = 0;
         self.set_streaming(false);
+        self.send_link_reads(stack);
         self.can_send_requested = false;
     }
 
@@ -1001,8 +1103,12 @@ impl HostApp {
                 self.a2dp_cid,
                 self.local_seid
             );
+            if status == ERROR_CODE_SUCCESS {
+                self.shared.update(|s| s.profiles_closing |= CLOSING_SUSPEND);
+            }
         }
         self.set_streaming(false);
+        self.send_link_reads(stack);
     }
 
     /// Paging long after the page timeout: the controller lost the Create
@@ -1112,6 +1218,9 @@ impl HostApp {
                 self.esco.stream_started(Instant::now(), completed);
             } else {
                 self.esco.stream_stopped(Instant::now(), completed);
+                // Sniff allowed again; goes out with the next link command
+                // (send_link_reads)
+                self.link.stream_stopped(self.media_acl);
             }
         }
         if on && !self.streaming {
@@ -1375,6 +1484,12 @@ impl HostApp {
                 }
                 _ => {}
             },
+            // The transport finished writing a packet. Over USB a Command
+            // Complete can arrive before the write of its command finished,
+            // and BTstack takes no command until then: a link reading queued
+            // at that moment (the piconet clock a source-timed stream waits
+            // for, issue #671) goes out now.
+            HCI_EVENT_TRANSPORT_PACKET_SENT => self.send_link_reads(stack),
             HCI_EVENT_COMMAND_STATUS => {
                 if let (Some(status), Some(opcode)) = (u8_at(p, 2), le16(p, 4))
                     && self.debug_command_sent == Some(opcode)
@@ -1428,6 +1543,12 @@ impl HostApp {
                         let addr = a.join(":");
                         tracing::debug!("controller address {addr}");
                         self.shared.update(|s| s.local_address = Some(addr));
+                        let mut local = [0u8; 6];
+                        for (o, b) in local.iter_mut().zip(p[6..12].iter().rev()) {
+                            *o = *b;
+                        }
+                        self.use_adapter_link_keys(stack, local);
+                        self.use_adapter_bonds(stack, local);
                     }
                     self.shared.update(|s| {
                         if s.probe_pending {
@@ -1539,6 +1660,9 @@ impl HostApp {
                     let handle = handle & 0x0FFF;
                     if self.shared.lock().target_acl_handle == Some(handle) {
                         if status == 0 {
+                            if on != 0 {
+                                self.shared.update(|s| s.target_encrypted = true);
+                            }
                             tracing::info!("encryption {} (handle 0x{handle:04x})", if on != 0 { "on" } else { "off" });
                         } else {
                             tracing::warn!(
@@ -1592,6 +1716,7 @@ impl HostApp {
                         if target {
                             s.target_acl_down_reason = 0;
                             s.target_acl_handle = Some(handle & 0x0FFF);
+                            s.target_encrypted = false;
                         }
                     });
                 }
@@ -1698,6 +1823,11 @@ impl HostApp {
                 }
                 let lost = self.shared.update(|s| {
                     s.acl_down = true;
+                    // An ACL link (not a voice link) went down: nothing on
+                    // it can confirm a close any more
+                    if s.acl_links.iter().any(|&(h, _, _)| h == handle) {
+                        s.profiles_closing = 0;
+                    }
                     s.acl_links.retain(|&(h, _, _)| h != handle);
                     if s.target_acl_handle == Some(handle) {
                         s.target_acl_down_reason = reason;
@@ -1737,6 +1867,7 @@ impl HostApp {
                 );
                 if lost {
                     self.set_streaming(false);
+                    self.send_link_reads(stack);
                     self.can_send_requested = false;
                     self.stats.queue_depth.store(0, Ordering::Relaxed);
                     self.stats.queue_wait_ms.store(0, Ordering::Relaxed);
@@ -1800,12 +1931,21 @@ impl HostApp {
                 self.shared.update(|s| s.realtek_rom = true);
             }
         }
+        // The shared radio: Windows' scans see what this one reports (the
+        // broker forwards the selected peripheral's advertisements). Active,
+        // a 10 ms window every 160 ms, leaving the radio to classic audio.
+        if self.setup.shared_radio
+            && stack.le_set_scan_params(true, SHARED_RADIO_SCAN_INTERVAL, SHARED_RADIO_SCAN_WINDOW, 0)
+                == ERROR_CODE_SUCCESS
+        {
+            stack.le_start_scan();
+            tracing::info!("shared radio: observing LE advertisements during classic audio");
+        }
         self.completed_by_handle.clear();
-        // Developer > Debug: MediaTek controllers only
+        // MediaTek controllers: the ISO setup command, or Developer > Debug's
+        // (set to go before reset, the MediaTek loader sent that already)
         self.debug_command_sent = None;
-        // (set to go before reset, the MediaTek loader sent it already)
-        self.debug_command = crate::debug_command::get()
-            .filter(|_| self.controller_company == Some(0x0046) && !crate::debug_command::before_reset());
+        self.debug_command = crate::debug_command::after_init(self.controller_company == Some(0x0046));
         crate::le::iso_send::depth_for_controller(self.controller_company == Some(0x0046));
         self.send_debug_command(stack);
         let le_audio_capable = stack.controller_iso() == Some(true);
@@ -1829,6 +1969,70 @@ impl HostApp {
         self.afh_history.clear();
         self.afh_history_handle = None;
         stack.timer_start(TIMER_AFH, 200);
+    }
+
+    /// Drops `addr`'s LE bonds from the bonds files the running stack does
+    /// not hold: the shared one and the other adapters' ones
+    pub(crate) fn forget_le_bond_in_other_files(&self, addr: &[u8; 6]) {
+        let shared = match self.le.as_ref() {
+            Some(le) => le.shared_bonds_file().map(std::path::Path::to_path_buf),
+            None => self.setup.le_keys.as_ref().map(|k| k.bonds_file.clone()),
+        };
+        let Some(shared) = shared else { return };
+        // Until the adapter's address is read the stack holds the shared file
+        let held = match self.le_bonds_adapter {
+            Some(local) => crate::le_bond_file::adapter_file(&shared, &local),
+            None => shared.clone(),
+        };
+        match crate::le_bond_file::forget_except(&shared, Some(&held), addr) {
+            Ok(n) => tracing::debug!("LE bond forgotten: {n} more in the other adapters' files"),
+            Err(e) => {
+                tracing::warn!("LE bond forgotten: another adapter's bonds file cannot be changed ({})", e.kind())
+            }
+        }
+    }
+
+    /// Drops `addr`'s link key from the files the running stack does not
+    /// hold: the shared one and the other adapters' ones
+    pub(crate) fn forget_link_key_in_other_files(&self, addr: &[u8; 6]) {
+        let Some(shared) = self.setup.link_key_file.as_deref() else { return };
+        let held = self.link_keys_adapter.map(|local| crate::link_keys::adapter_file(shared, &local));
+        crate::link_keys::forget_except(shared, Some(held.as_deref().unwrap_or(shared)), addr);
+    }
+
+    /// The adapter in use, once HCI init read its address (its link keys
+    /// and LE bonds are its own files from then on)
+    pub(crate) fn adapter_address(&self) -> Option<[u8; 6]> {
+        self.link_keys_adapter
+    }
+
+    /// HCI init read the adapter's address: its own link keys from now on
+    /// (once per run; a later Read BD_ADDR is a probe)
+    fn use_adapter_link_keys(&mut self, stack: &Stack, local: [u8; 6]) {
+        if self.link_keys_adapter.is_some() {
+            return;
+        }
+        self.link_keys_adapter = Some(local);
+        if let Some(file) = &self.setup.link_key_file {
+            stack.set_link_key_store(Some(Box::new(FileLinkKeyStore::open_for_adapter(file, &local))));
+        }
+    }
+
+    /// HCI init read the adapter's address: LE uses that adapter's own
+    /// bonds from now on (once per run; a later Read BD_ADDR is a probe)
+    fn use_adapter_bonds(&mut self, stack: &Stack, local: [u8; 6]) {
+        if self.le_bonds_adapter.is_some() || !stack.le_initialized() {
+            return;
+        }
+        self.le_bonds_adapter = Some(local);
+        if let Some(le) = self.le.as_mut() {
+            le.use_adapter_bonds(stack, &local);
+        } else if let Some(keys) = self.setup.le_keys.as_ref() {
+            stack.le_replace_store(Box::new(crate::le_bond_file::TlvFile::open_for_adapter(&keys.bonds_file, &local)));
+            if let Some(imported) = keys.imported_bonds_file.as_deref() {
+                crate::le_import::apply(stack, imported);
+            }
+        }
     }
 
     fn on_local_version(&mut self, stack: &Stack, p: &[u8]) {
@@ -1856,6 +2060,7 @@ impl HostApp {
             crate::chips::company_name(manufacturer).unwrap_or("unknown")
         );
         self.controller_company = Some(manufacturer);
+        self.shared.update(|s| s.controller_company = Some(manufacturer));
         if manufacturer == COMPANY_ID_REALTEK && self.setup.realtek_pid != 0 {
             // The first read of an init comes before the firmware download
             if !self.rtk_version_seen {
@@ -1878,13 +2083,13 @@ impl HostApp {
                 }
             }
         }
-        if let Some(why) = missing_loader_warning(manufacturer, self.loader_ok, self.setup.tcp) {
+        if let Some(why) = missing_loader_warning(manufacturer, self.loader_ok, self.setup.virtual_controller) {
             tracing::warn!("{why}");
         }
         // Broadcom (Cypress / Infineon map to it inside BTstack): the
         // PatchRAM goes in during custom init, which follows this command;
         // after the upload BTstack resets without re-reading the version
-        if self.bcm_checked || self.setup.realtek_pid != 0 || self.setup.tcp {
+        if self.bcm_checked || self.setup.realtek_pid != 0 || self.setup.virtual_controller {
             return;
         }
         if manufacturer != COMPANY_ID_BROADCOM || stack.hci_state() != HciState::Initializing {
@@ -2012,6 +2217,18 @@ impl HostApp {
                 tracing::debug!("SEID {seid} codec capability (header {:02X?}): {info:02X?}", p.get(3..11));
                 match self.caps.add_vendor(seid, info) {
                     VendorCapability::Taken(kind) => {
+                        // A source-timed stream (the profile's choice, made
+                        // in the core) starts from a piconet clock reading
+                        // and follows the later ones: ask for it before the
+                        // stream is set up
+                        if kind == codec::CodecKind::AptxAdaptive {
+                            // Not held while the command goes out
+                            let handle = self.shared.lock().a2dp_con_handle;
+                            if let Some(handle) = handle {
+                                self.link.piconet_clock_wanted(handle);
+                                self.send_link_reads(stack);
+                            }
+                        }
                         tracing::info!("remote supports {kind} (SEID {seid}, {info:02X?})")
                     }
                     VendorCapability::Ignored(kind, why) => {
@@ -2088,7 +2305,7 @@ impl HostApp {
                 let c = &self.caps;
                 tracing::info!(
                     "capability discovery complete (LDAC={} aptX HD={} aptX LL={} aptX={} aptX Adaptive={}{} \
-                     SBC={} SBC XQ={} AAC={} LHDC V5={} Opus={} Opus 05={} FastStream={}{})",
+                     SBC={} SBC XQ={} AAC={} LHDC V5={} Opus={} Opus 05={} SSC={} FastStream={}{})",
                     c.ldac.is_some(),
                     c.aptx_hd.is_some(),
                     c.aptx_ll.is_some(),
@@ -2101,6 +2318,7 @@ impl HostApp {
                     c.lhdcv5.is_some(),
                     c.opus.is_some(),
                     c.opus05.is_some(),
+                    c.ssc.is_some(),
                     c.faststream.is_some(),
                     if c.audio_sinks_in_use > 0 {
                         format!(", {} of {} audio sink SEP(s) in use", c.audio_sinks_in_use, c.audio_sinks)
@@ -2215,12 +2433,20 @@ impl HostApp {
             Some(A2DP_SUBEVENT_STREAM_SUSPENDED) => {
                 tracing::info!("stream suspended");
                 self.set_streaming(false);
-                self.shared.update(|s| s.streaming = false);
+                self.send_link_reads(stack);
+                self.shared.update(|s| {
+                    s.streaming = false;
+                    s.profiles_closing &= !CLOSING_SUSPEND;
+                });
             }
             Some(A2DP_SUBEVENT_STREAM_RELEASED) => {
                 tracing::info!("stream released");
                 self.set_streaming(false);
-                self.shared.update(|s| s.streaming = false);
+                self.send_link_reads(stack);
+                self.shared.update(|s| {
+                    s.streaming = false;
+                    s.profiles_closing &= !CLOSING_SUSPEND;
+                });
             }
             Some(A2DP_SUBEVENT_SIGNALING_CONNECTION_RELEASED) => {
                 let cid = le16(p, 3).unwrap_or(0);
@@ -2232,18 +2458,30 @@ impl HostApp {
                     );
                     return;
                 }
+                // Closes the headphones still have to confirm: the link is
+                // dropped after them (drop_acl_link), as some firmware hangs
+                // when the link goes down with these closes open (issue #602)
+                let mut closing = 0;
                 if self.avrcp_cid != 0 {
-                    stack.avrcp_disconnect(self.avrcp_cid);
+                    if stack.avrcp_disconnect(self.avrcp_cid) == ERROR_CODE_SUCCESS {
+                        closing |= CLOSING_AVRCP;
+                    }
                     self.avrcp_cid = 0;
                 }
                 if let Some(acl) = self.hfp_acl.take() {
                     if let Some(e) = self.voice.stop(stack) {
                         let _ = self.events.send(e);
                     }
-                    stack.hfp_ag_release(acl);
+                    if stack.hfp_ag_release(acl) == ERROR_CODE_SUCCESS {
+                        closing |= CLOSING_HFP;
+                    }
                 }
+                // A Suspend still open is answered on the channel just
+                // closed, or never
+                self.shared.update(|s| s.profiles_closing = (s.profiles_closing & !CLOSING_SUSPEND) | closing);
                 if let Some(addr) = self.remote_addr {
                     self.rfcomm.close_device(stack, addr);
+                    self.l2cap.close_device(stack, addr);
                 }
                 self.shared.update(|s| s.battery = None);
                 if self.a2dp_cid == 0 {
@@ -2257,10 +2495,21 @@ impl HostApp {
                 self.a2dp_cid = 0;
                 self.stop_esco_watch(stack);
                 self.set_streaming(false);
+                self.send_link_reads(stack);
                 self.can_send_requested = false;
                 self.stats.queue_depth.store(0, Ordering::Relaxed);
                 self.stats.set_sink_delay(None);
                 self.shared.update(|s| {
+                    // Released before the capability discovery finished (the
+                    // device ended the link right after accepting the
+                    // channel, #671): the connect fails now instead of at its
+                    // timeout. BtHost::connect learns from the link's
+                    // disconnection reason whether the device ended it.
+                    if s.connect_done.is_none() && !s.connected {
+                        tracing::debug!("signaling released before the capability discovery finished");
+                        s.last_connect_failure.get_or_insert(ConnectFailure::LinkLost);
+                        s.connect_done = Some(false);
+                    }
                     s.connected = false;
                     s.streaming = false;
                     s.disconnect_occurred = true;
@@ -2297,6 +2546,7 @@ impl HostApp {
                         AVDTP_SI_START => self.shared.update(|s| {
                             s.start_done.get_or_insert(false);
                         }),
+                        AVDTP_SI_SUSPEND => self.shared.update(|s| s.profiles_closing &= !CLOSING_SUSPEND),
                         _ => {}
                     }
                 }
@@ -2358,6 +2608,7 @@ impl HostApp {
             Some(HFP_SUBEVENT_SERVICE_LEVEL_CONNECTION_RELEASED) => {
                 tracing::info!("HFP: service level connection released");
                 self.hfp_acl = None;
+                self.shared.update(|s| s.profiles_closing &= !CLOSING_HFP);
                 if let Some(e) = self.voice.on_released() {
                     let _ = self.events.send(e);
                 }
@@ -2468,6 +2719,7 @@ impl HostApp {
                 tracing::info!("AVRCP disconnected (cid 0x{:04x})", le16(p, 3).unwrap_or(0));
                 stack.timer_stop(TIMER_PLAYBACK);
                 self.avrcp_cid = 0;
+                self.shared.update(|s| s.profiles_closing &= !CLOSING_AVRCP);
                 // A reconnect restores the volume the headphones had last
                 let c = &self.controls;
                 let v = c.volume.load(Ordering::Acquire);
@@ -2582,7 +2834,20 @@ impl HostApp {
         stack.avrcp_target_set_playback_status(self.avrcp_cid, status);
     }
 
+    /// Adds the media packets the controller dropped since the last call to
+    /// stats.controller_flushes (core's loss resync reads it)
+    fn count_flushes(&mut self, stack: &Stack) {
+        let flushes = stack.flush_occurred_count();
+        // The count starts again with a new stack (enable_media_flush)
+        let new = if flushes >= self.flushes_seen { flushes - self.flushes_seen } else { flushes };
+        self.flushes_seen = flushes;
+        if new > 0 {
+            self.stats.controller_flushes.fetch_add(u64::from(new), Ordering::Relaxed);
+        }
+    }
+
     fn playback_tick(&mut self, stack: &Stack) {
+        self.count_flushes(stack);
         // Loopback capture gets no audio while nothing plays: audio arriving
         // means playing, none for a while means paused
         let frames = self.stats.capture_frames.load(Ordering::Relaxed);
@@ -2644,7 +2909,11 @@ impl HostApp {
         let Some(packet) = self.debug_command.take() else { return };
         let opcode = u16::from_le_bytes([packet[0], packet[1]]);
         let status = stack.cmd_raw(&packet);
-        tracing::info!("debug command {packet:02X?} sent (MediaTek controller): 0x{status:02X}");
+        if packet == crate::debug_command::ISO_SETUP {
+            tracing::info!("MediaTek controller: ISO setup command (FD98 56 01) sent: 0x{status:02X}");
+        } else {
+            tracing::info!("debug command {packet:02X?} sent (MediaTek controller): 0x{status:02X}");
+        }
         if status == ERROR_CODE_SUCCESS {
             self.debug_command_sent = Some(opcode);
         }
@@ -2815,6 +3084,11 @@ impl App for HostApp {
             self.rfcomm.on_packet(stack, packet_type, channel, packet);
             return;
         }
+        // Classic L2CAP's data packets as well as its events
+        if source == Source::L2capClassic {
+            self.l2cap.on_packet(stack, packet_type, channel, packet);
+            return;
+        }
         // SCO data as well as HCI_EVENT_SCO_CAN_SEND_NOW
         if source == Source::Sco {
             if let Some(e) = self.voice.on_sco(stack, packet_type, packet) {
@@ -2832,8 +3106,20 @@ impl App for HostApp {
         if packet_type != HCI_EVENT_PACKET {
             return;
         }
+        // The audio channels of hearing aids (ASHA)
+        if source == Source::L2capCbm {
+            if let Some(le) = self.le.as_mut() {
+                le.on_l2cap_cbm(stack, packet);
+            }
+            return;
+        }
         match source {
             Source::Hci => {
+                if let Some(survey) = self.le_survey.as_mut()
+                    && let Some(r) = btstack_sys::events::adv_report(packet)
+                {
+                    survey.on_report(&r);
+                }
                 self.handle_hci(stack, packet);
                 if let Some(le) = self.le.as_mut() {
                     let found = le.scan_found();
@@ -2859,7 +3145,7 @@ impl App for HostApp {
                     self.hid.on_event(stack, packet)
                 }
             }
-            Source::Rfcomm | Source::Sco => {}
+            Source::Rfcomm | Source::Sco | Source::L2capCbm | Source::L2capClassic => {}
             Source::Avrcp | Source::AvrcpController | Source::AvrcpTarget => {
                 if event_type(packet) == Some(HCI_EVENT_AVRCP_META) {
                     self.handle_avrcp(stack, packet)
@@ -2953,6 +3239,7 @@ impl App for HostApp {
         tracing::debug!("run loop exit (a2dp cid 0x{:04X}, avrcp cid 0x{:04X})", self.a2dp_cid, self.avrcp_cid);
         self.set_streaming(false);
         self.rfcomm.stop();
+        self.l2cap.stop();
         // Nothing may stay pressed in Windows
         self.hid.stop();
         if let Some(le) = self.le.as_mut() {
@@ -3009,6 +3296,7 @@ fn read_firmware_file(dir: &Path, vendor_dir: &str, name: &str) -> Option<Vec<u8
     [dir.join(name), dir.join(vendor_dir).join(name)].iter().find_map(|path| match std::fs::read(path) {
         Ok(data) => {
             tracing::debug!("firmware file {}: {} bytes", path.display(), data.len());
+            crate::driver_files::note_folder_file();
             Some(data)
         }
         Err(_) => None,
@@ -3148,6 +3436,12 @@ mod tests {
         assert_eq!(signaling_failure(0x81), ConnectFailure::LinkLost);
         assert_eq!(signaling_failure(0x05), ConnectFailure::AuthFailed);
         assert_eq!(signaling_failure(0x66), ConnectFailure::AuthFailed);
+    }
+
+    #[test]
+    fn a_page_refused_for_the_devices_own_is_tried_again() {
+        // Headphones that were just turned on page the PC while it pages them
+        assert_eq!(signaling_failure(0x0B), ConnectFailure::Crossed);
     }
 
     #[test]

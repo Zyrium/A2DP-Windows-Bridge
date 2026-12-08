@@ -32,7 +32,7 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// profile.set_mic_muted, profile.set_media_eq and stream.volume_step
 /// (after 3.0.3), "hid-host" for the hid.* methods and the
 /// [`Event::HidDevices`] events (experimental, issue #413)
-pub const FEATURES: &[&str] = &["rfcomm", "media_button", "tool_controls", "hid-host"];
+pub const FEATURES: &[&str] = &["rfcomm", "media_button", "tool_controls", "hid-host", "stream_resync"];
 
 /// The largest step of `stream.volume_step`, either way: the whole AVRCP
 /// range (0..127)
@@ -158,6 +158,21 @@ pub struct AdapterInfo {
     /// neither is known
     #[serde(default)]
     pub windows_name: Option<String>,
+    /// The firmware BlueCaster loads from the vendor's Windows driver on
+    /// this PC, as its loader last read it (remembered) or, for Realtek's
+    /// driver firmware, as found now; None if it comes from elsewhere
+    #[serde(default)]
+    pub driver_firmware: Option<DriverFirmware>,
+}
+
+/// Firmware from a vendor's Windows driver ([`AdapterInfo::driver_firmware`])
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct DriverFirmware {
+    /// The firmware file names ("BT_RAM_CODE_MT7925_1_1_hdr.bin")
+    pub files: Vec<String>,
+    /// The driver package's version ("26.40.3.69"), if its INF tells it
+    #[serde(default)]
+    pub version: Option<String>,
 }
 
 /// A Realtek firmware pair found in the settings folder
@@ -213,6 +228,115 @@ pub struct AdapterState {
     #[ts(optional = nullable)]
     #[serde(default)]
     pub active: Option<ActiveAdapter>,
+    /// Adapter > Share with Windows (experimental): where the shared radio
+    /// is; None before it first started in this session
+    #[ts(optional = nullable)]
+    #[serde(default)]
+    pub shared_radio: Option<SharedRadioStatus>,
+}
+
+/// Where the shared radio is (AdapterState::shared_radio)
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+
+pub struct SharedRadioStatus {
+    /// "starting" (the adapter opens), "waiting" (for Windows to
+    /// attach the virtual controller), "attached" (Windows uses it, the
+    /// peripheral can connect), "connected" (the peripheral is connected to
+    /// Windows), "stopped" (the stack stopped, or sharing failed: audio
+    /// goes on)
+    pub state: String,
+    /// The selected peripherals, as the broker last saw them (once a second)
+    #[serde(default)]
+    pub peers: Vec<SharedRadioLink>,
+    /// How long classic audio's packets (this host to the adapter) and
+    /// Windows' (to its peripherals) took through the broker in the last
+    /// second; None: none went through
+    #[ts(optional = nullable)]
+    #[serde(default)]
+    pub audio_transit: Option<SharedRadioTransit>,
+    #[ts(optional = nullable)]
+    #[serde(default)]
+    pub guest_transit: Option<SharedRadioTransit>,
+    /// Why sharing failed (technical)
+    #[ts(optional = nullable)]
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// A selected peripheral of the shared radio (SharedRadioStatus::peers)
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+
+pub struct SharedRadioLink {
+    /// "XX:XX:XX:XX:XX:XX"
+    pub address: String,
+    /// Connected to Windows
+    pub connected: bool,
+    /// dBm: of the link while connected, else of its last advertisement
+    #[ts(optional = nullable)]
+    #[serde(default)]
+    pub rssi: Option<i32>,
+    /// The connection interval (1.25 ms units), peripheral latency
+    /// (connection events) and supervision timeout (10 ms units); None
+    /// while not connected
+    #[ts(optional = nullable)]
+    #[serde(default)]
+    pub interval: Option<u32>,
+    #[ts(optional = nullable)]
+    #[serde(default)]
+    pub latency: Option<u32>,
+    #[ts(optional = nullable)]
+    #[serde(default)]
+    pub timeout: Option<u32>,
+    /// ACL from Windows to the peripheral and back, since sharing started
+    pub tx_packets: u32,
+    pub rx_packets: u32,
+    pub tx_bytes: u32,
+    pub rx_bytes: u32,
+    /// How long it has been connected
+    pub seconds: u32,
+    /// Seconds since it advertised last; None: not seen since sharing started
+    #[ts(optional = nullable)]
+    #[serde(default)]
+    pub seen: Option<u32>,
+}
+
+/// Packets' time through the shared radio's broker in one second
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+
+pub struct SharedRadioTransit {
+    pub median_us: u32,
+    pub p99_us: u32,
+    pub packets: u32,
+}
+
+/// A peripheral of the shared radio's list (Settings::shared_radio_peers)
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+
+pub struct SharedRadioPeer {
+    /// "XX:XX:XX:XX:XX:XX"
+    pub address: String,
+    /// As it advertised when it was added (may be empty)
+    #[serde(default)]
+    pub name: String,
+}
+
+/// An LE advertiser found by shared_radio.scan
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+
+pub struct NearbyLeDevice {
+    /// "XX:XX:XX:XX:XX:XX"
+    pub address: String,
+    /// Its advertised name (may be empty)
+    pub name: String,
+    /// dBm, of its last advertisement
+    pub rssi: i32,
+    /// GAP appearance (0: none advertised)
+    pub appearance: u32,
+    /// A random address (static: stays across power cycles; a resolvable
+    /// private one changes, and cannot be shared)
+    pub random: bool,
+    /// Accepts connections
+    pub connectable: bool,
 }
 
 /// The adapter BlueCaster uses (AdapterState::active): what its entry in
@@ -293,10 +417,21 @@ pub struct Device {
     /// empty while not known
     #[serde(default)]
     pub codec_caps: Vec<CodecDeviceCaps>,
+    /// LE Audio: the LC3 presets it allowed at its last stream (its PAC
+    /// records), the sinks' and the microphone's; empty while not known
+    #[serde(default)]
+    pub le_presets: Vec<String>,
+    #[serde(default)]
+    pub le_mic_presets: Vec<String>,
     /// Codec keys the device may offer only once chosen, whatever `codecs`
     /// says: the UI keeps them choosable (issue #30)
     #[serde(default)]
     pub codecs_on_request: Vec<String>,
+    /// Codec keys among `codecs` the device does not list but streams with:
+    /// one asked for anyway that played for a while, or one the user marked;
+    /// never one it lists now (issue #86)
+    #[serde(default)]
+    pub codecs_assumed: Vec<String>,
     /// An LE Audio entry (experimental; le_audio_devices.txt and the LE
     /// scan). A dual-mode device has two entries with the same address, a
     /// classic one and an LE Audio one: address and this flag identify an
@@ -313,6 +448,11 @@ pub struct Device {
     /// are only in Snapshot.hid_candidates, never in the device list.
     #[serde(default)]
     pub hid_le: Option<u8>,
+    /// An ASHA hearing aid (a proof of concept), or the two of a pair as
+    /// one entry. An LE entry (`le_audio` is true) that streams G.722, not
+    /// LE Audio; listed while Settings.le_audio_experimental is on.
+    #[serde(default)]
+    pub hearing_aid: bool,
     /// LE Audio: the addresses of the other members of its coordinated set
     /// (the other earbud), once a connection learned it
     #[serde(default)]
@@ -403,6 +543,20 @@ pub struct CodecDetails {
     /// Any other codec: what the device's endpoint of it lists (issue #86)
     #[serde(default)]
     pub device: Option<CodecDeviceCaps>,
+    /// aptX Adaptive: its version and how its packets are timed
+    #[ts(optional = nullable)]
+    #[serde(default)]
+    pub aptx_adaptive: Option<AptxAdaptiveDetails>,
+}
+
+/// aptX Adaptive beyond the summary (CodecDetails::aptx_adaptive)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct AptxAdaptiveDetails {
+    /// The sink is R2 (capability extension), else R1
+    pub r2: bool,
+    /// Source-timed: each packet carries its time to play on the piconet
+    /// clock (the Bose QC Ultra); else host-timed, the sink paces itself
+    pub source_timed: bool,
 }
 
 /// SBC, SBC XQ and FastStream frames
@@ -503,6 +657,14 @@ pub struct LeStreamInfo {
     /// English, v1's StreamPlan::describe ("LC3 48 kHz 10 ms 120 octets (96
     /// kbps/ch), 2 ch over 2 CIS, 48_4_2")
     pub summary: String,
+    /// The presentation delay set up: the device's time from receiving an
+    /// SDU to playing it, decoding included, us; 0 from an older core
+    #[serde(default)]
+    pub presentation_delay_us: u32,
+    /// LC3's algorithmic delay (a frame and its look-ahead), us; 0 from an
+    /// older core
+    #[serde(default)]
+    pub codec_delay_us: u32,
 }
 
 /// The audio source of a stream
@@ -516,8 +678,10 @@ pub struct SourceInfo {
     /// The virtual or output device's name, or the application's executable; empty
     /// for loopback and the tone
     pub name: String,
-    /// Application capture: the application is not running; the stream
-    /// sends silence until it starts
+    /// Nothing to capture for now: an application capture's application is
+    /// not running (the stream sends silence until it starts), or another
+    /// app holds the device exclusively and the device has no recording side
+    /// to capture instead
     pub waiting: bool,
 }
 
@@ -568,6 +732,74 @@ pub struct StreamStatus {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub slow_link: Option<u32>,
+    /// The stream is an Auracast broadcast of this name (developer mode,
+    /// stream.start_broadcast), from its start until it is Idle again
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub broadcast: Option<String>,
+    /// Earbuds that report each bud and the case over their own control
+    /// channel (AirPods): Some while that channel is open. Its lowest bud
+    /// is also `battery` then.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub buds: Option<BudsStatus>,
+}
+
+/// What earbuds report over their own control channel (StreamStatus.buds)
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+pub struct BudsStatus {
+    /// None while unknown or not there (not in the case, say)
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub left: Option<BudBattery>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub right: Option<BudBattery>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub case: Option<BudBattery>,
+    /// The listening mode in force, None while unknown
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub noise: Option<NoiseMode>,
+    /// The listening modes the earbuds offer, in this order; empty: no
+    /// noise control
+    #[serde(default)]
+    pub noise_modes: Vec<NoiseMode>,
+    /// Where the buds are, the one that holds the link first; empty while
+    /// unknown
+    #[serde(default)]
+    pub ear: Vec<EarState>,
+}
+
+/// The lowest bud's battery (the one the app shows as the device's)
+pub fn buds_level(b: &BudsStatus) -> Option<u8> {
+    [b.left, b.right].iter().flatten().map(|b| b.percent).min()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct BudBattery {
+    /// 0..=100
+    pub percent: u8,
+    pub charging: bool,
+}
+
+/// A listening mode of earbuds with noise control
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum NoiseMode {
+    Off,
+    NoiseCancellation,
+    Transparency,
+    Adaptive,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum EarState {
+    InEar,
+    OutOfEar,
+    InCase,
 }
 
 /// Why the stream stopped over its codec (StreamStatus.codec_stop)
@@ -591,6 +823,70 @@ pub enum CodecStopKind {
     Refused,
 }
 
+/// measure.spectrum: what goes to the codec (the input), what the
+/// recorder hears (the output), and how much later the output hears it
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS, Default)]
+pub struct MeasureAnalysis {
+    /// None: nothing streams (or nothing came lately)
+    pub input: Option<MeasureSpectrum>,
+    /// None: no recorder, or it delivers nothing
+    pub output: Option<MeasureSpectrum>,
+    /// The output's delay (ms) while both play a sound that changes, and
+    /// how alike the two are at it (0..1)
+    pub delay_ms: Option<f32>,
+    pub delay_match: Option<f32>,
+    pub recorder: Option<MeasureRecorder>,
+    /// The output device the signal also plays on
+    pub second: Option<MeasureSecondOutput>,
+}
+
+/// measure.second_output: the output device the signal also plays on
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+pub struct MeasureSecondOutput {
+    /// The device's endpoint id (audio.devices)
+    pub id: String,
+    /// It stopped (the device went away)
+    pub ended: bool,
+}
+
+/// measure.record: the recording device the output comes from
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+pub struct MeasureRecorder {
+    /// The device's endpoint id (audio.input_devices)
+    pub id: String,
+    pub rate: u32,
+    pub channels: u16,
+    /// The device went away (unplugged, or its format changed)
+    pub ended: bool,
+}
+
+/// One side of measure.spectrum: levels in dBFS (a full-scale sine is 0)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS, Default)]
+pub struct MeasureSpectrum {
+    /// The side's rate (Hz)
+    pub rate: u32,
+    /// Centre frequencies of the bands (log spaced, 20 Hz up to half the
+    /// higher rate of the two sides: one grid for both)
+    pub bands_hz: Vec<f32>,
+    /// Each band's highest level, left and right
+    pub left: Vec<f32>,
+    pub right: Vec<f32>,
+    /// The strongest frequency (a sweep's at the moment) and its level
+    pub peak_hz: f32,
+    pub peak_db: f32,
+    pub rms_left: f32,
+    pub rms_right: f32,
+    /// How alike the channels are: +1 one sound, 0 unrelated, -1 one sound
+    /// in antiphase; None: a channel is silent
+    pub correlation: Option<f32>,
+    /// How much later the right channel has the left's sound (ms, within
+    /// 5 ms; negative: it comes first); None: not alike enough
+    pub lr_lag_ms: Option<f32>,
+    /// The last 20 ms as (left, right), oldest first (512 points at most):
+    /// the XY scope
+    pub scope: Vec<[f32; 2]>,
+}
+
 /// The headset microphone's voice link (StreamStatus.voice)
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
 
@@ -603,6 +899,10 @@ pub struct VoiceStatus {
     pub rate: u32,
     /// Microphone output device in use (id), empty while not rendering
     pub mic_device_id: String,
+    /// LC3 frame duration of an LE Audio microphone (7500 / 10000 us); 0
+    /// for the classic call link and from an older core
+    #[serde(default)]
+    pub frame_us: u32,
 }
 
 /// The microphone test (mic_test.*)
@@ -692,6 +992,58 @@ pub struct AuracastMix {
     pub delay_ms: Vec<f32>,
     /// Per output: polarity inverted
     pub invert: Vec<bool>,
+    /// 2.1 broadcast: the crossover between the fronts and the subwoofer
+    /// (Hz, 40 to 500; 0 or missing: 80): the fronts' high pass, and the
+    /// subwoofer's low pass unless `sub_crossover_hz`
+    pub crossover_hz: f32,
+    /// 2.1 broadcast: the subwoofer's low pass apart from the fronts' (Hz,
+    /// 40 to 500; 0 or missing: at `crossover_hz`)
+    pub sub_crossover_hz: f32,
+    /// 2.1 broadcast: the fronts play the full range (no high pass)
+    pub mains_full_range: bool,
+    /// Auto without a subwoofer: per output, the LFE goes to it (missing:
+    /// the fronts)
+    pub full_range: Vec<bool>,
+    /// Stereo width of each pair of outputs after the matrix, below and
+    /// above `width_split_hz`: 1 as it is, 0 mono, 2 the difference between
+    /// the sides doubled (missing: 1)
+    pub width: Vec<f32>,
+    /// The rear pair's width (RL RR), as `width` (empty or missing: the
+    /// front's)
+    pub width_rear: Vec<f32>,
+    /// Where the low width gives way to the high one (Hz, 100 to 2000; 0
+    /// or missing: 300)
+    pub width_split_hz: f32,
+    /// The rear pair's split while `width_rear` is set (Hz; 0 or missing:
+    /// `width_split_hz`)
+    pub width_rear_split_hz: f32,
+    /// The broadcast's equalizers: the fronts', the rear's and the centre's
+    /// (None or missing: the fronts'), the subwoofer's. Not for TWS.
+    pub eq_front: MediaEq,
+    pub eq_rear: Option<MediaEq>,
+    pub eq_center: Option<MediaEq>,
+    pub eq_sub: MediaEq,
+    /// Listening tests, per input (8) and per output (4): only the soloed
+    /// ones are heard when any is, the muted ones never. Not saved.
+    pub solo_in: Vec<bool>,
+    pub mute_in: Vec<bool>,
+    pub solo_out: Vec<bool>,
+    pub mute_out: Vec<bool>,
+}
+
+/// The subwoofer of a broadcast, as the mixer feeds it
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AuracastSub {
+    /// None: the third and fourth outputs are the rear's
+    #[default]
+    None,
+    /// 2.1: the subwoofer's left and right on the third and fourth outputs
+    Stereo,
+    /// 2.1: a mono subwoofer on the fourth output (the third unused)
+    Mono,
+    /// 3.1: the centre on the third output, a mono subwoofer on the fourth
+    Center,
 }
 
 /// A named mixer setting
@@ -702,6 +1054,56 @@ pub struct AuracastMixPreset {
     pub mix: AuracastMix,
     /// One of the program's own (not saved, cannot be deleted)
     pub builtin: bool,
+}
+
+/// A receiver an Auracast assistant tells to play a broadcast (BASS Add
+/// Source), stream.start_broadcast's `receivers`
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct BroadcastReceiver {
+    /// "XX:XX:XX:XX:XX:XX"
+    pub address: String,
+    #[serde(default)]
+    pub name: String,
+    /// The outputs it plays, all in one broadcast of the layout: "FL",
+    /// "FR", "RL", "RR", or "M" (layout mono); "L" / "R" are FL / FR
+    pub channels: Vec<String>,
+}
+
+/// A saved LE Audio device an assistant can tell
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct AuracastReceiverCandidate {
+    pub address: String,
+    pub name: String,
+    /// It has BASS (a connection found it), not (found none), or None:
+    /// not known yet (never connected)
+    pub bass: Option<bool>,
+}
+
+/// A receiver of the broadcast running (or of the last one) and what it
+/// does
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct AuracastReceiverStatus {
+    pub address: String,
+    pub name: String,
+    /// The BIS asked for (1-based, in its broadcast)
+    pub asked: Vec<u8>,
+    /// "waiting", "looking", "connecting", "ready", "added", "synced",
+    /// "playing", "done", "not_found", "no_bass" or "failed"
+    pub phase: String,
+    /// The BIS it reports synchronized to
+    pub bis: Vec<u8>,
+    /// Why it failed, or what else it reports
+    pub detail: String,
+    /// Its battery level (%), when it has a Battery Service
+    #[serde(default)]
+    pub battery: Option<u8>,
+}
+
+/// auracast.receivers
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+pub struct AuracastReceivers {
+    pub candidates: Vec<AuracastReceiverCandidate>,
+    pub live: Vec<AuracastReceiverStatus>,
 }
 
 /// The mixer as the Auracast tab shows it
@@ -717,8 +1119,16 @@ pub struct AuracastMixState {
     pub present: Vec<bool>,
     /// The broadcast has rear outputs (else only FL FR are heard)
     pub rear: bool,
+    /// A subwoofer layout: what the third and fourth outputs are (after
+    /// the crossover)
+    #[serde(default)]
+    pub sub: AuracastSub,
     /// The matrix that plays (auto computed), 4 rows of 8
     pub effective: Vec<Vec<f32>>,
+    /// The mixer is used: Auracast always; TWS once turned on, from the
+    /// next connection
+    #[serde(default)]
+    pub enabled: bool,
 }
 
 /// A connection profile, as in profiles.json
@@ -728,7 +1138,7 @@ pub struct Profile {
     pub name: String,
     pub device_address: String,
     pub device_name: String,
-    /// auto, ldac, aptxhd, aptxll, aptx, aptxad, sbcxq, sbc, aac, lhdcv5, opus, opus05, faststream
+    /// auto, ldac, aptxhd, aptxll, aptx, aptxad, sbcxq, sbc, aac, lhdcv5, opus, opus05, ssc, faststream
     pub codec: String,
     /// hq, sq, mq; mhq for LHDC V5; ll for aptX Adaptive
     pub quality: String,
@@ -736,6 +1146,10 @@ pub struct Profile {
     /// LHDC V5: low latency asked for (issue #543)
     #[serde(default)]
     pub lhdcv5_low_latency: bool,
+    /// aptX Adaptive: source-timed asked for (the Bose QC Ultra drops a
+    /// host-timed stream)
+    #[serde(default)]
+    pub aptxad_source_timed: bool,
     pub codec_fallback: bool,
     /// The codec was chosen on its card while the device did not offer it:
     /// asked for anyway, no fallback (issue #86)
@@ -769,18 +1183,57 @@ pub struct Profile {
     /// Settings.le_audio_experimental (error.le_audio_disabled)
     #[serde(default)]
     pub le_audio: bool,
+    /// The device is an ASHA hearing aid (a proof of concept; `le_audio` is
+    /// true too): G.722 at 16 kHz, no codec settings
+    #[serde(default)]
+    pub hearing_aid: bool,
+    /// A classic device: the address of the saved hearing aid that plays
+    /// beside this device's stream, for the other ear ("" = none)
+    #[serde(default)]
+    pub hearing_aid_beside: String,
+    /// With hearing_aid_beside: the hearing aid plays this many
+    /// milliseconds later (0 to 500)
+    #[serde(default)]
+    pub hearing_aid_delay_ms: u32,
+    /// With hearing_aid_beside: the hearing aid's volume, -128 (muted) to 0
+    /// in steps of 0.375 dB (absent: -20)
+    #[serde(default = "default_hearing_aid_volume")]
+    pub hearing_aid_volume: i8,
     /// LE Audio: GMAP low-latency presets with a gaming headset (LC3 LL; off
     /// by default: LC3); other headsets get the media configuration either way
     #[serde(default)]
     pub le_low_latency: bool,
+    /// LE Audio: these headphones' preset (the LC3 cards' Developer tab),
+    /// tried first; "": Auto
+    #[serde(default)]
+    pub le_preset: String,
+    /// LE Audio: the headphones' preset while the microphone
+    /// runs; "": they follow the microphone (Auto)
+    #[serde(default)]
+    pub le_call_preset: String,
+    /// The Game context for `le_call_preset` next to `le_mic_preset`
+    #[serde(default)]
+    pub le_call_game: bool,
+    /// LE Audio: these headphones' microphone preset; "": Auto
+    #[serde(default)]
+    pub le_mic_preset: String,
+    /// LE Audio: left and right swapped; a change takes effect while it
+    /// streams
+    #[serde(default)]
+    pub le_swap_channels: bool,
+    /// LE Audio: what an earbud alone plays while the other one of its set
+    /// is gone: "auto" (its own side) | "left" | "right" | "mono" ("" =
+    /// mono); a change takes effect while it streams
+    #[serde(default)]
+    pub le_alone_channel: String,
     /// Headset mode: the headphones' microphone is
     /// rendered to mic_device_id. "off" (the default) | "on" | "auto";
     /// anything else reads as off. "on": classic devices switch playback to
     /// the voice link (mono call quality) for as long as they stream;
     /// "auto": only while an application records from mic_device_id's
     /// capture side (the cable's "CABLE Output"), full-quality A2DP
-    /// otherwise. LE Audio keeps its media quality either way ("auto" is
-    /// "on" there).
+    /// otherwise. LE Audio plays at the microphone's preset with either
+    /// ("auto" is "on" there).
     #[serde(default = "headset_mic_off")]
     pub headset_mic: String,
     /// Render endpoint id that receives the microphone (a virtual cable's
@@ -804,15 +1257,19 @@ pub struct Profile {
     /// headphones list. Kept but not used while Auto-select is on.
     #[serde(default)]
     pub voice_codec: String,
-    /// LE Audio: the microphone's sampling rate chosen with Auto-select off
-    /// (Hz; 0 = none chosen). One the headphones do not allow falls back
-    /// to Auto's. Kept but not used while Auto-select is on.
+    /// LE Audio: the microphone's sampling rate older versions let choose
+    /// (Hz). No longer used. The core saves 0.
     #[serde(default)]
     pub mic_rate: u32,
     /// The headset microphone's processing (all off by default); a change
     /// applies to the running microphone in place
     #[serde(default)]
     pub mic_processing: MicProcessing,
+    /// The call codecs' own microphone processing, by call codec card
+    /// ("cvsd", "msbc", "lc3_swb", "lc3", "lc3_ll"): taken
+    /// while that codec carries the microphone; none: `mic_processing`
+    #[serde(default)]
+    pub call_mic_processing: std::collections::BTreeMap<String, MicProcessing>,
     /// SBC / SBC XQ: the bitpool to encode with, within what the device
     /// allows (0 = by quality)
     #[serde(default)]
@@ -857,6 +1314,41 @@ pub struct Profile {
     /// takes effect without reconnecting
     #[serde(default)]
     pub media_eq: MediaEq,
+    /// The call codecs' own playback EQ while the microphone runs, by call
+    /// codec card (as `call_mic_processing`); none: `media_eq`
+    #[serde(default)]
+    pub call_media_eq: std::collections::BTreeMap<String, MediaEq>,
+    /// Crossfeed for this device (developer mode): a change saved while it
+    /// streams takes effect without reconnecting
+    #[serde(default)]
+    pub crossfeed: CrossfeedSetting,
+}
+
+/// A device's crossfeed (issue #699): on or off, and the preset (kept while
+/// off). In force only in developer mode, on stereo streams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default)]
+pub struct CrossfeedSetting {
+    pub enabled: bool,
+    /// Default, ChuMoy or JanMeier (Off reads as Default)
+    pub preset: Crossfeed,
+}
+
+impl Default for CrossfeedSetting {
+    fn default() -> Self {
+        CrossfeedSetting { enabled: false, preset: Crossfeed::Default }
+    }
+}
+
+impl CrossfeedSetting {
+    /// The preset that plays, None while off
+    pub fn in_force(&self) -> Option<Crossfeed> {
+        match (self.enabled, self.preset) {
+            (false, _) => None,
+            (true, Crossfeed::Off) => Some(Crossfeed::Default),
+            (true, p) => Some(p),
+        }
+    }
 }
 
 /// What is done to the headset microphone before apps get it
@@ -942,6 +1434,10 @@ pub struct CodecValues {
     /// LHDC V5: low latency asked for (issue #543)
     #[serde(default)]
     pub lhdcv5_low_latency: bool,
+    /// aptX Adaptive: source-timed asked for (the Bose QC Ultra drops a
+    /// host-timed stream)
+    #[serde(default)]
+    pub aptxad_source_timed: bool,
     pub sbc_bitpool: u8,
     pub sbcxq_bitpool: u8,
     pub sbc_min_bitpool: u8,
@@ -961,6 +1457,7 @@ impl Default for CodecValues {
             bit_depth: 0,
             abr: false,
             lhdcv5_low_latency: false,
+            aptxad_source_timed: false,
             sbc_bitpool: 0,
             sbcxq_bitpool: 0,
             sbc_min_bitpool: 0,
@@ -976,6 +1473,10 @@ impl Default for CodecValues {
 
 fn yes() -> bool {
     true
+}
+
+fn device_order_by_name() -> String {
+    "name".into()
 }
 
 fn headset_mic_off() -> String {
@@ -1016,6 +1517,26 @@ pub struct DevOverrides {
     /// The microphone's Auto looks for recording apps on the session's
     /// tick, not with its own watcher
     pub auto_mic_tick_poll: bool,
+    /// ABR climbs faster and higher than Android's (LHDC V5, LDAC)
+    pub abr_extended: bool,
+}
+
+/// le_mode "both": one device's choices (Settings.device_modes)
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default)]
+pub struct DeviceModes {
+    /// The mode it connects in first: "classic" | "le" ("": LE Audio)
+    pub default: String,
+    /// Classic not used, first or as the fallback
+    pub classic_off: bool,
+    /// LE Audio not used
+    pub le_off: bool,
+    /// Codec keys Home's codec list leaves out ("sbc", "lc3_ll", ...);
+    /// Auto and the fallback still take them
+    pub codecs_off: Vec<String>,
+    /// All of the device's equalizers off (both sides', the call codecs'
+    /// own), their settings kept
+    pub eq_off: bool,
 }
 
 /// Developer mode's override of one vendor's protocol
@@ -1081,8 +1602,22 @@ pub struct DevDebug {
     pub le_rtn_p_to_c: Option<u8>,
     /// LE Audio CIG: interleaved packing
     pub le_interleaved: bool,
+    /// LE Audio jitter buffer: frames over the controller queue at the
+    /// start (0..=7); None: the default (3)
+    #[ts(optional = nullable)]
+    #[serde(default)]
+    pub le_buffer_margin: Option<u8>,
+    /// LE Audio: a CIS that plays a frame behind the others is not
+    /// realigned
+    #[serde(default)]
+    pub le_realign_off: bool,
     /// The LE Audio microphone's preset, taken as it is; empty: as planned
     pub le_mic_preset: String,
+    /// The LE Audio media preset, taken as it is; empty: as planned
+    pub le_media_preset: String,
+    /// Both presets with the Game context next to the microphone
+    #[serde(default)]
+    pub le_game_context: bool,
     /// A stream with the microphone that failed is retried without it on
     /// the same link
     pub le_mic_retry_same_link: bool,
@@ -1106,12 +1641,97 @@ pub struct DevLog {
     pub always_verbose: Option<LogLevel>,
     /// The stream health line every 10 s for the whole stream
     pub health_every_interval: bool,
+    /// An HCI capture started by hand keeps the audio (media, SCO and ISO
+    /// payloads; otherwise zeroed, their lengths kept)
+    pub capture_audio: bool,
+    /// An HCI capture started by hand keeps Bluetooth addresses, device
+    /// names, pairing keys, and keyboard and mouse input (otherwise masked)
+    pub capture_private: bool,
 }
 
 impl Default for DevLog {
     fn default() -> Self {
-        DevLog { keep_days: 7, day_cap_mb: 100, always_verbose: None, health_every_interval: false }
+        DevLog {
+            keep_days: 7,
+            day_cap_mb: 100,
+            always_verbose: None,
+            health_every_interval: false,
+            capture_audio: false,
+            capture_private: false,
+        }
     }
+}
+
+/// Developer > Features: which experimental features developer mode shows
+/// (bluecaster_core::settings::DevFeatures). Each counts only while
+/// developer_mode is on; a feature turned off is neither shown nor in force,
+/// its own settings are kept. All off until turned on (absent: off).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default)]
+pub struct DevFeatures {
+    /// Each device's crossfeed (Audio Devices, the flyout)
+    pub crossfeed: bool,
+    /// Tools > Peripherals (keyboards and mice, Share with Windows): turned
+    /// on through a confirmation that asks for more than a click
+    pub peripherals: bool,
+    /// The AFH blend modes (Adapters > AFH)
+    pub afh_blend: bool,
+    /// The codecs of developer mode (Opus 05)
+    pub developer_codecs: bool,
+    /// The pairing keys in a device's pairing dialog
+    pub pairing_keys: bool,
+    /// Developer > Tools > Chip, and WinUSB for adapters BlueCaster cannot use
+    pub chip_tools: bool,
+    /// Developer > Tools > Receiver test
+    pub receiver_test: bool,
+    /// Developer > Tools > Auracast
+    pub auracast: bool,
+    /// Developer > Tools > TWS
+    pub tws: bool,
+    /// Developer > Tools > Measure
+    pub measure: bool,
+    /// The Services button of a device on Audio Devices
+    pub services: bool,
+}
+
+impl DevFeatures {
+    /// Every feature on
+    pub const ALL_ON: DevFeatures = DevFeatures {
+        crossfeed: true,
+        peripherals: true,
+        afh_blend: true,
+        developer_codecs: true,
+        pairing_keys: true,
+        chip_tools: true,
+        receiver_test: true,
+        auracast: true,
+        tws: true,
+        measure: true,
+        services: true,
+    };
+}
+
+/// A crossfeed preset (issue #699): how much of each channel the other ear
+/// hears, for headphones: the cut frequency and how far under the channel's
+/// own the other one arrives below it. Default, ChuMoy and JanMeier are
+/// bs2b's; Strong and VeryStrong are stronger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum Crossfeed {
+    /// None (3.0.5-beta.11's global setting off; a profile's `preset` is
+    /// never this)
+    #[default]
+    Off,
+    /// 700 Hz, 4.5 dB
+    Default,
+    /// 700 Hz, 3 dB
+    Strong,
+    /// 1000 Hz, 2 dB
+    VeryStrong,
+    /// 700 Hz, 6 dB
+    ChuMoy,
+    /// 650 Hz, 9.5 dB
+    JanMeier,
 }
 
 /// Application settings the UI edits
@@ -1131,6 +1751,10 @@ pub struct Settings {
     /// and a click on the tray icon opens the main window, not the flyout
     #[serde(default)]
     pub flyout_with_quick_settings: bool,
+    /// The order of the saved devices on Home, in the side list and in
+    /// Audio Devices: "name" (by name) or "added" (as they were added)
+    #[serde(default = "device_order_by_name")]
+    pub device_order: String,
     /// A notification when a device connects: its codec, what the codec
     /// runs with, the battery (on by default)
     #[serde(default = "yes")]
@@ -1138,6 +1762,10 @@ pub struct Settings {
     /// The low-battery notification: below this level (percent), 0: never
     #[serde(default = "battery_low")]
     pub battery_low_percent: u8,
+    /// The system-wide key that restarts the A2DP stream (stream.resync),
+    /// as "ctrl+alt+r"; empty: none (an older core has none)
+    #[serde(default)]
+    pub resync_hotkey: String,
     /// The first-run setup was finished or skipped: the window opens it by
     /// itself only before that (a client that sends none: true)
     #[serde(default = "yes")]
@@ -1190,6 +1818,18 @@ pub struct Settings {
     pub all_audio_devices: bool,
     /// Developer mode: receiver test, HCI capture, debug details
     pub developer_mode: bool,
+    /// Adapter > Share with Windows (experimental): sharing is on. In
+    /// force only with developer_mode on (kept while it is off), an
+    /// adapter and peripherals; a change takes effect with the next
+    /// connection
+    #[serde(default)]
+    pub shared_radio_enabled: bool,
+    /// The WinUSB adapter ("VID:PID") classic audio shares with Windows
+    #[serde(default)]
+    pub shared_radio_adapter: String,
+    /// The LE peripherals Windows may connect to on the shared adapter
+    #[serde(default)]
+    pub shared_radio_peers: Vec<SharedRadioPeer>,
     /// Developer mode: overrides of the codec and media path, in force
     /// while developer_mode is on (read when the next stream is set up)
     #[serde(default)]
@@ -1205,6 +1845,9 @@ pub struct Settings {
     /// Developer > Debug: experiments for one adapter's transport
     #[serde(default)]
     pub dev_debug: DevDebug,
+    /// Developer > Features: the experimental features developer mode shows
+    #[serde(default)]
+    pub dev_features: DevFeatures,
     /// 0 = auto, a Realtek PID, 0xFFFE = not Realtek
     pub bt_chip_pid: u16,
     pub bt_chip_fw_stem: String,
@@ -1232,6 +1875,27 @@ pub struct Settings {
     /// connection (settings.le_audio_deferred).
     #[serde(default)]
     pub le_audio_experimental: bool,
+    /// The Bluetooth mode of audio devices (experimental, developer mode):
+    /// "classic" | "le" | "both" ("": from le_audio_experimental, on: "le").
+    /// "both": a device with a classic and an LE Audio side is one entry
+    /// with a default mode and the other one as a fallback. A client that
+    /// sets it keeps le_audio_experimental in step (on unless "classic").
+    #[serde(default)]
+    pub le_mode: String,
+    /// le_mode "both": each device's choices by its address in capitals
+    /// (absent: LE Audio first, both modes and every codec used)
+    #[serde(default)]
+    pub device_modes: std::collections::BTreeMap<String, DeviceModes>,
+    /// The user's own names of adapters (two can share Windows' name,
+    /// "Bluetooth Controller"): by the adapter's address in capitals, or by
+    /// its Windows instance ID while the address is not known
+    #[serde(default)]
+    pub adapter_labels: std::collections::BTreeMap<String, String>,
+    /// Hearing aids (ASHA, a proof of concept; off by default): hearing aids
+    /// in the scan and their streams, with or without LE Audio. Applied like
+    /// le_audio_experimental (settings.le_audio_deferred).
+    #[serde(default)]
+    pub hearing_aids: bool,
     /// LE Audio: GMAP low latency for gaming headsets (read when the next
     /// LE Audio stream is set up); only with le_audio_experimental
     #[serde(default)]
@@ -1241,6 +1905,11 @@ pub struct Settings {
     /// each with the codec chosen for it (read when the next stream starts)
     #[serde(default = "yes")]
     pub auto_codec: bool,
+    /// Adapters > "Hide devices that are not Bluetooth adapters" (on by
+    /// default): off, the adapter list shows USB devices that only look
+    /// like an adapter too
+    #[serde(default = "yes")]
+    pub adapter_filter: bool,
     /// Developer mode: keyboards and mice through BlueCaster (experimental,
     /// issue #413), in force while developer_mode is on. settings.set can
     /// only turn it off; hid.enable turns it on.
@@ -1443,7 +2112,7 @@ pub struct DiagBundle {
 pub struct DiagBundleParams {
     /// Bluetooth addresses (<addr-N>), device names (<device-N>), USB serial
     /// numbers and the Windows user name masked in the text files (default
-    /// true; HCI captures keep the addresses)
+    /// true; the HCI captures in a bundle are masked ones either way)
     #[ts(optional = nullable)]
     #[serde(default)]
     pub mask: Option<bool>,
@@ -1744,6 +2413,11 @@ pub struct IsoCounters {
     /// The jitter buffer's prefill (frames buffered before sending starts;
     /// 3, growing to 7 after underruns)
     pub prefill: u32,
+    /// The largest transport latency of the stream's CIS (to the device),
+    /// us; None while not known, for a broadcast and from an older core
+    #[ts(optional = nullable)]
+    #[serde(default)]
+    pub transport_latency_us: Option<u32>,
 }
 
 /// An ACL packet type and the slots one media packet takes in it
@@ -1997,6 +2671,10 @@ pub enum Method {
         #[ts(optional = nullable)]
         #[serde(default)]
         lhdcv5_low_latency: Option<bool>,
+        /// aptX Adaptive source-timed, as a profile's
+        #[ts(optional = nullable)]
+        #[serde(default)]
+        aptxad_source_timed: Option<bool>,
         #[ts(optional = nullable)]
         #[serde(default)]
         codec_fallback: Option<bool>,
@@ -2013,10 +2691,17 @@ pub enum Method {
     /// "separate", "subgroups" or "off"; older names quad, front_rear,
     /// pairs, rear_subgroups, subgroups), unknown: error stream.bad_layout;
     /// `split`: true is layout "split" (when no `layout` is given);
-    /// `source` / `source_id` / `source_name` as for stream.start_custom
-    /// ("app" fails with error.le_audio_capture). Error developer.off while
-    /// developer mode is off; a name or code out of range fails the stream
-    /// (error.auracast).
+    /// `source`: "tone", "loopback" (system audio), "output" (the loopback
+    /// of the output device `source_id`, "virtual" as well) or "input" (the
+    /// recording device `source_id`, audio.input_devices), with its name in
+    /// `source_name` ("app" fails with error.le_audio_capture, another or a
+    /// device without its id with stream.bad_source); `volume`: the
+    /// broadcast's level 0..127 (absent: the last one, at first 127), then
+    /// the stream's volume (stream.set_volume moves it); `follow_volume`:
+    /// the level and the Windows volume of the device the audio comes from
+    /// act as one (auracast.set_follow_volume; absent: as before, at first
+    /// off). Error developer.off while developer mode is off; a name or
+    /// code out of range fails the stream (error.auracast).
     #[serde(rename = "stream.start_broadcast")]
     StreamStartBroadcast {
         name: String,
@@ -2024,10 +2709,17 @@ pub enum Method {
         #[serde(default)]
         code: Option<String>,
         quality: String,
-        /// A matrix layout's rear (RL RR): "hq" or "sq"; None: `quality`
+        /// A matrix layout's rear (RL RR): as `quality`; None: `quality`
         #[ts(optional = nullable)]
         #[serde(default)]
         rear_quality: Option<String>,
+        /// "normal" (presentation delay 40 ms, the configuration's
+        /// transport latency and RTN), "low" (20 ms, 20 ms, RTN 2) or
+        /// "lowest" (10 ms, 10 ms, RTN 1); absent: normal. Another:
+        /// stream.bad_latency
+        #[ts(optional = nullable)]
+        #[serde(default)]
+        latency: Option<String>,
         #[ts(optional = nullable)]
         #[serde(default)]
         mono: Option<bool>,
@@ -2044,8 +2736,29 @@ pub enum Method {
         #[ts(optional = nullable)]
         #[serde(default)]
         source_name: Option<String>,
+        #[ts(optional = nullable)]
+        #[serde(default)]
+        volume: Option<u8>,
+        #[ts(optional = nullable)]
+        #[serde(default)]
+        follow_volume: Option<bool>,
+        /// Receivers with BASS an Auracast assistant tells to play it, each
+        /// its channels (all in one broadcast of the layout), found and
+        /// connected in turn, then told together; taken off again at the
+        /// stop (auracast.receivers shows what each does). A channel the
+        /// layout has not: error stream.bad_receiver.
+        #[ts(optional = nullable)]
+        #[serde(default)]
+        receivers: Option<Vec<BroadcastReceiver>>,
+        /// The assistant closes its link to each receiver once it plays:
+        /// the receiver keeps the broadcast, nothing takes the source off
+        /// at the stop (absent: false, the links stay up)
+        #[ts(optional = nullable)]
+        #[serde(default)]
+        leave_receivers: Option<bool>,
     },
-    /// AVRCP absolute volume 0..127
+    /// AVRCP absolute volume 0..127; while broadcasting, the broadcast's
+    /// level
     #[serde(rename = "stream.set_volume")]
     StreamSetVolume { volume: u8 },
     /// Moves the headphone volume by `delta` (-127..127, within 0..127)
@@ -2055,6 +2768,19 @@ pub enum Method {
     /// stream.bad_volume_step (`delta` out of range). 0: nothing is sent.
     #[serde(rename = "stream.volume_step")]
     StreamVolumeStep { delta: i16 },
+    /// Sets the earbuds' listening mode, one of StreamStatus.buds.noise_modes.
+    /// The earbuds confirm it as StreamStatus.buds.noise. Errors
+    /// stream.no_noise_control (no earbuds with noise control connected, or
+    /// not that mode).
+    #[serde(rename = "stream.set_noise_control")]
+    StreamSetNoiseControl { mode: NoiseMode },
+    /// Restarts the A2DP stream that streams (AVDTP Suspend and Start, about
+    /// 50 ms of silence): headphones that grew their playout buffer start it
+    /// from scratch, without the delay they added -> null. Error
+    /// stream.not_streaming when no A2DP stream streams. Feature
+    /// "stream_resync".
+    #[serde(rename = "stream.resync")]
+    StreamResync,
     /// -> Device[] (also as an event). `seconds` from 3 to
     /// [`MAX_SCAN_SECONDS`] (the setup looks until a device is added)
     #[serde(rename = "device.scan")]
@@ -2062,6 +2788,14 @@ pub enum Method {
     /// Ends a running scan early: device.scan answers with what it found
     #[serde(rename = "device.scan_stop")]
     DeviceScanStop,
+    /// -> NearbyLeDevice[]: the LE advertisers heard in about `seconds`
+    /// (2..30), strongest first, for Adapter > Share with Windows
+    /// (developer mode). Runs beside a stream, with a short scan window.
+    /// Errors shared_radio.developer (developer mode off),
+    /// adapter.init_failed (no stack), shared_radio.scan_busy (an LE Audio
+    /// scan runs)
+    #[serde(rename = "shared_radio.scan")]
+    SharedRadioScan { seconds: u32 },
     /// -> string[]: the addresses ("XX:XX:XX:XX:XX:XX") of the devices
     /// paired in Windows' own Bluetooth, on any of its radios (adding one
     /// here may conflict with it, issue #86)
@@ -2114,6 +2848,17 @@ pub enum Method {
         #[serde(default)]
         le_audio: Option<bool>,
     },
+    /// Forgets a saved device's pairing keys alone (its name, profiles and
+    /// settings stay): its next connection pairs anew, the device in
+    /// pairing mode; `le_audio` as in device.forget -> how many of its
+    /// addresses had keys on the adapter in use (0: nothing was removed)
+    #[serde(rename = "device.repair")]
+    DeviceRepair {
+        address: String,
+        #[ts(optional = nullable)]
+        #[serde(default)]
+        le_audio: Option<bool>,
+    },
     /// Renames a device (it is saved with that name); `le_audio` as in
     /// device.forget
     #[serde(rename = "device.rename")]
@@ -2128,6 +2873,12 @@ pub enum Method {
     /// asked for Hi-Res): its next connection reads it again
     #[serde(rename = "device.forget_codecs")]
     DeviceForgetCodecs { address: String },
+    /// Takes a codec the classic device does not list as listed (`on`), or
+    /// no longer: its next connection may stream with it, Auto included.
+    /// Returns whether it changed: false for a device whose codecs are not
+    /// known yet, SBC, and a codec the device lists
+    #[serde(rename = "device.codec_assumed")]
+    DeviceCodecAssumed { address: String, codec: String, on: bool },
     /// Adds or replaces a profile (`original_name`: the one renamed)
     #[serde(rename = "profile.save")]
     ProfileSave { profile: Box<Profile>, original_name: Option<String> },
@@ -2138,12 +2889,19 @@ pub enum Method {
     /// Nothing happens for another profile or no stream.
     #[serde(rename = "media_eq.preview")]
     MediaEqPreview { name: String, eq: MediaEq },
+    /// The running microphone of the profile `name` with this processing,
+    /// without saving it (a call codec's Bypass); None: what is saved for
+    /// the voice link as it is now. Nothing happens for another profile or
+    /// no stream.
+    #[serde(rename = "mic_processing.preview")]
+    MicProcessingPreview { name: String, processing: Option<MicProcessing> },
     #[serde(rename = "profile.set_active")]
     ProfileSetActive { name: String },
     /// The auracast.* methods: error developer.off while developer mode is
     /// off.
     /// -> AuracastMixState: for the broadcast running, else a source of
-    /// `channels` (default 8) and rear outputs `rear` (default true)
+    /// `channels` (default 8), rear outputs `rear` (default true) and a
+    /// subwoofer `sub` (default none)
     #[serde(rename = "auracast.mix")]
     AuracastMixGet {
         #[ts(optional = nullable)]
@@ -2152,6 +2910,9 @@ pub enum Method {
         #[ts(optional = nullable)]
         #[serde(default)]
         rear: Option<bool>,
+        #[ts(optional = nullable)]
+        #[serde(default)]
+        sub: Option<AuracastSub>,
     },
     /// -> AuracastMixState: saved, and heard at once while broadcasting
     #[serde(rename = "auracast.mix_set")]
@@ -2163,6 +2924,9 @@ pub enum Method {
         #[ts(optional = nullable)]
         #[serde(default)]
         rear: Option<bool>,
+        #[ts(optional = nullable)]
+        #[serde(default)]
+        sub: Option<AuracastSub>,
     },
     /// -> AuracastMixState; a built-in preset's name is refused
     /// (auracast.mix_save_failed)
@@ -2171,10 +2935,133 @@ pub enum Method {
     /// -> AuracastMixState
     #[serde(rename = "auracast.mix_preset_delete")]
     AuracastMixPresetDelete { name: String },
-    /// -> bool: the running broadcast takes "tone" or "loopback" (system
-    /// audio) in place, its broadcasts staying up; false: none runs
+    /// The tws.* methods: the matrix mixer of an LE Audio stream to a
+    /// device (outputs FL FR; developer.off while developer mode is off).
+    /// -> AuracastMixState: for the stream running with it, else a source
+    /// of `channels` (default 8)
+    #[serde(rename = "tws.mix")]
+    TwsMixGet {
+        #[ts(optional = nullable)]
+        #[serde(default)]
+        channels: Option<u32>,
+    },
+    /// -> AuracastMixState: saved, and heard at once while a stream runs
+    /// with it; `enabled` turns it on or off from the next connection
+    #[serde(rename = "tws.mix_set")]
+    TwsMixSet {
+        mix: AuracastMix,
+        #[ts(optional = nullable)]
+        #[serde(default)]
+        enabled: Option<bool>,
+        #[ts(optional = nullable)]
+        #[serde(default)]
+        channels: Option<u32>,
+    },
+    /// -> AuracastMixState; a built-in preset's name is refused
+    /// (tws.mix_save_failed)
+    #[serde(rename = "tws.mix_preset_save")]
+    TwsMixPresetSave { name: String, mix: AuracastMix },
+    /// -> AuracastMixState
+    #[serde(rename = "tws.mix_preset_delete")]
+    TwsMixPresetDelete { name: String },
+    /// -> bool: the running broadcast takes the source in place (`source`,
+    /// `source_id`, `source_name` as for stream.start_broadcast), its
+    /// broadcasts staying up; false: none runs. Error stream.bad_source.
     #[serde(rename = "auracast.set_source")]
-    AuracastSetSource { source: String },
+    AuracastSetSource {
+        source: String,
+        #[ts(optional = nullable)]
+        #[serde(default)]
+        source_id: Option<String>,
+        #[ts(optional = nullable)]
+        #[serde(default)]
+        source_name: Option<String>,
+    },
+    /// -> bool: the running broadcast takes another quality and latency in
+    /// place (`quality`, `rear_quality`, `latency` as for
+    /// stream.start_broadcast): its advertising stays, its BIGs are set up
+    /// again with the new configuration (receivers synchronized to it pick
+    /// the new BIG up); false: none streams. Errors stream.bad_quality,
+    /// stream.bad_latency.
+    #[serde(rename = "auracast.set_quality")]
+    AuracastSetQuality {
+        quality: String,
+        #[ts(optional = nullable)]
+        #[serde(default)]
+        rear_quality: Option<String>,
+        #[ts(optional = nullable)]
+        #[serde(default)]
+        latency: Option<String>,
+    },
+    /// -> bool: the broadcast's level follows the Windows volume of the
+    /// device its audio comes from, and moves it (`follow`), or no longer
+    /// does; kept for the next broadcast. True: a broadcast runs and can
+    /// follow (not the test tone or a recording device).
+    #[serde(rename = "auracast.set_follow_volume")]
+    AuracastSetFollowVolume { follow: bool },
+    /// -> bool: whether a broadcast's level follows the Windows volume
+    /// (auracast.set_follow_volume, stream.start_broadcast's
+    /// `follow_volume`), as kept for the next broadcast
+    #[serde(rename = "auracast.follow_volume")]
+    AuracastFollowVolume,
+    /// -> Method | null: the last stream.start_broadcast that started (its
+    /// source as auracast.set_source last changed it), kept across restarts:
+    /// the form shows it again
+    #[serde(rename = "auracast.last_start")]
+    AuracastLastStart,
+    /// -> string: the test signal that streams of the test tone play
+    /// (Developer > Measurements), in its text form
+    /// (`tone`, `sine:1000`, `sweep:20-20000:10,level=-18`, ...; `tone` for
+    /// the plain test tone). Developer mode only.
+    #[serde(rename = "measure.signal")]
+    MeasureSignal,
+    /// -> string: choose the test signal (its text form; `tone` or null:
+    /// the plain test tone), kept across restarts; the next stream of the
+    /// test tone plays it. Answers its text as kept. Error
+    /// measure.bad_signal. Developer mode only.
+    #[serde(rename = "measure.set_signal")]
+    MeasureSetSignal {
+        #[ts(optional = nullable)]
+        #[serde(default)]
+        signal: Option<String>,
+    },
+    /// -> bool: the stream streaming (A2DP, LE Audio or a broadcast) plays
+    /// the test signal. Developer mode only.
+    #[serde(rename = "measure.playing")]
+    MeasurePlaying,
+    /// -> bool: the test signal in place of the streaming source (`on`),
+    /// the stream's link kept, or that source back (off). Error
+    /// measure.not_streaming: nothing streams (it connects, reconnects,
+    /// starts or stops). Developer mode only.
+    #[serde(rename = "measure.play")]
+    MeasurePlay { on: bool },
+    /// -> MeasureAnalysis: the spectra of what the stream sends (before the
+    /// codec) and of what the recorder hears (measure.record), in `bands`
+    /// log-spaced bands (16-512) from FFTs of `fft_len` frames (a power of
+    /// two, 1024-16384), and the delay between them: with it found, the
+    /// input's spectrum is of the moment the output's shows. The samples
+    /// are kept while asked for at least every 2 s. Developer mode only.
+    #[serde(rename = "measure.spectrum")]
+    MeasureSpectrum { bands: u32, fft_len: u32 },
+    /// -> MeasureRecorder | null: record from this recording device (an
+    /// id of audio.input_devices) for measure.spectrum's output; null: stop.
+    /// Errors: measure.record_failed (the device does not open). Developer
+    /// mode only.
+    #[serde(rename = "measure.record")]
+    MeasureRecord { device: Option<String> },
+    /// -> MeasureSecondOutput | null: also play the test signal on this
+    /// output device (an id of audio.devices), generated there; it follows
+    /// measure.set_signal. null: stop. Errors: measure.second_failed (the
+    /// device does not open, or the signal is the stream's own source).
+    /// Developer mode only.
+    #[serde(rename = "measure.second_output")]
+    MeasureSecondOutput { device: Option<String> },
+    /// -> AuracastReceivers: the saved LE Audio devices an assistant can
+    /// tell (`bass` as their GATT services were kept at the last
+    /// connection), and what the receivers of the broadcast running (or of
+    /// the last one) do
+    #[serde(rename = "auracast.receivers")]
+    AuracastReceivers,
     /// For tools: the headset mode of the profile `name` (absent: the one
     /// streaming, else the active one), saved as the window's mode buttons
     /// save it: "off" mutes the microphone while the mode saved is Auto or
@@ -2258,6 +3145,11 @@ pub enum Method {
     /// -> AudioDevice[]
     #[serde(rename = "audio.devices")]
     AudioDevices,
+    /// -> AudioDevice[]: Windows' recording devices (microphones, line
+    /// in, the recording sides of cables); `is_default`: the default
+    /// recording device, no `capture_name`
+    #[serde(rename = "audio.input_devices")]
+    AudioInputDevices,
     /// -> AudioApp[]
     #[serde(rename = "audio.apps")]
     AudioApps,
@@ -2555,6 +3447,9 @@ pub struct AudioDevice {
     /// or no recording side)
     #[serde(default)]
     pub capture_rate: Option<u32>,
+    /// That recording side is Windows' default input (Console role)
+    #[serde(default)]
+    pub capture_is_default: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -3100,6 +3995,9 @@ pub struct HidCode {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
+// A request lives from its line read to its answer: the size of its
+// largest method (stream.start_broadcast) costs nothing worth a box
+#[allow(clippy::large_enum_variant)]
 pub enum ClientMessage {
     Hello {
         protocol: u32,
@@ -3146,6 +4044,11 @@ pub enum ServerMessage {
         result: Option<serde_json::Value>,
         error: Option<ErrorInfo>,
     },
+}
+
+/// Profile.hearing_aid_volume of a profile saved without it
+fn default_hearing_aid_volume() -> i8 {
+    -20
 }
 
 #[cfg(test)]
@@ -3358,13 +4261,14 @@ mod tests {
                 link: "hfp".into(),
                 rate: 16000,
                 mic_device_id: "{cable}".into(),
+                frame_us: 0,
             }),
             ..st
         };
         let j = serde_json::to_value(&voice).unwrap();
         assert_eq!(
             j["voice"],
-            serde_json::json!({"codec": "msbc", "link": "hfp", "rate": 16000, "mic_device_id": "{cable}"})
+            serde_json::json!({"codec": "msbc", "link": "hfp", "rate": 16000, "mic_device_id": "{cable}", "frame_us": 0})
         );
         assert_eq!(serde_json::from_value::<StreamStatus>(j).unwrap(), voice);
 
@@ -3396,6 +4300,8 @@ mod tests {
                 devices: 1,
                 low_latency: false,
                 summary: "LC3 48 kHz 10 ms 120 octets (96 kbps/ch), 2 ch over 2 CIS, 48_4_2".into(),
+                presentation_delay_us: 40000,
+                codec_delay_us: 12500,
             }),
             ..info
         };
@@ -3408,7 +4314,15 @@ mod tests {
         .unwrap();
         assert!(sample.iso.is_none());
         let iso = LinkSample {
-            iso: Some(IsoCounters { cis: 2, sdu_sets: 1000, silence: 3, underruns: 1, dropped: 0, prefill: 4 }),
+            iso: Some(IsoCounters {
+                cis: 2,
+                sdu_sets: 1000,
+                silence: 3,
+                underruns: 1,
+                dropped: 0,
+                prefill: 4,
+                transport_latency_us: Some(4200),
+            }),
             ..sample
         };
         assert_eq!(serde_json::from_value::<LinkSample>(serde_json::to_value(&iso).unwrap()).unwrap(), iso);

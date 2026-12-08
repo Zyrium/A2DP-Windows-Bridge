@@ -7,11 +7,34 @@
 //! Set to go before reset, it is sent instead once the firmware loader is
 //! done, before HCI init (crate::mtk_debug_steps), as is the register write
 //! typed in here too ([`parse_register`]).
+//!
+//! Without a typed command, a MediaTek controller gets [`ISO_SETUP`] after
+//! HCI init.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::bringup::{ControlData, ControlKind, ControlRecipient, ControlRequest};
+
+/// MediaTek vendor command 0xFD98 with the parameters 56 01, as a packet,
+/// sent to every MediaTek controller after HCI init. Measured: an MT7922
+/// (0489:E0D8, #674) and an MT7925 (LMP subversion 0x2608, #86) completed no
+/// ISO packet without it and played LE Audio with it; another MT7925 played
+/// either way (#86, 2026-11-10).
+pub const ISO_SETUP: [u8; 5] = [0x98, 0xFD, 0x02, 0x56, 0x01];
+
+/// The command to send after HCI init: the typed one (unless it goes before
+/// reset), else [`ISO_SETUP`]; on MediaTek controllers only
+pub(crate) fn after_init(mediatek: bool) -> Option<Vec<u8>> {
+    if !mediatek {
+        return None;
+    }
+    match get() {
+        Some(_) if before_reset() => None,
+        Some(typed) => Some(typed),
+        None => Some(ISO_SETUP.to_vec()),
+    }
+}
 
 static COMMAND: Mutex<Option<Vec<u8>>> = Mutex::new(None);
 static BEFORE_RESET: AtomicBool = AtomicBool::new(false);
@@ -134,6 +157,12 @@ mod tests {
         assert_eq!(parse("FD98 08 01"), Ok(Some(vec![0x98, 0xFD, 0x02, 0x08, 0x01])));
         assert_eq!(parse("  0c03 "), Ok(Some(vec![0x03, 0x0C, 0x00])));
         assert_eq!(parse(""), Ok(None));
+    }
+
+    #[test]
+    fn iso_setup_is_the_command_as_typed() {
+        assert_eq!(parse("FD98 56 01"), Ok(Some(ISO_SETUP.to_vec())));
+        assert_eq!(after_init(false), None);
     }
 
     #[test]

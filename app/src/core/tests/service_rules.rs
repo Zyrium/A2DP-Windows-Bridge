@@ -79,6 +79,15 @@ fn wav_profile() -> Value {
     })
 }
 
+/// A profile as the UI makes one for a device: "<device> | <codec>"
+fn ui_profile() -> Value {
+    let mut p = wav_profile();
+    p["name"] = json!("Test Buds | Auto");
+    p["headset_mic"] = json!("off");
+    p["mic_device_id"] = json!("");
+    p
+}
+
 struct Client {
     rd: tokio::io::ReadHalf<tokio::net::windows::named_pipe::NamedPipeClient>,
     wr: tokio::io::WriteHalf<tokio::net::windows::named_pipe::NamedPipeClient>,
@@ -168,6 +177,8 @@ fn answers(service: bool) -> Vec<String> {
             c.ask("settings.set", Some(json!({ "settings": developer }))).await,
             c.ask("profile.save", Some(json!({ "profile": wav_profile(), "original_name": null }))).await,
             c.ask("hid.status", None).await,
+            // As the UI names a device's profile (issue #616)
+            c.ask("profile.save", Some(json!({ "profile": ui_profile(), "original_name": null }))).await,
         ]
     });
     if service {
@@ -198,8 +209,8 @@ fn an_ordinary_client_of_the_service_is_refused_what_needs_an_administrator() {
         answers(true),
         // hid.code is open (hid.enable asks the administrator): here it
         // fails only because developer mode is off
-        ["ok", "ok", "developer.off", "ipc.needs_admin", "ipc.not_in_service", "ok"],
-        "snapshot, theme, hid.code, developer mode, .wav file, hid.status"
+        ["ok", "ok", "developer.off", "ipc.needs_admin", "ipc.not_in_service", "ok", "ok"],
+        "snapshot, theme, hid.code, developer mode, .wav file, hid.status, the UI's profile"
     );
 }
 
@@ -209,7 +220,7 @@ fn without_service_mode_nothing_changes() {
     // the profile with a .wav output is saved as before
     assert_eq!(
         answers(false),
-        ["ok", "ok", "developer.off", "ok", "ok", "ok"],
-        "snapshot, theme, hid.code, developer mode, .wav file, hid.status"
+        ["ok", "ok", "developer.off", "ok", "ok", "ok", "ok"],
+        "snapshot, theme, hid.code, developer mode, .wav file, hid.status, the UI's profile"
     );
 }

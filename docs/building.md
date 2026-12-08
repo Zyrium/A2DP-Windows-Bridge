@@ -19,11 +19,13 @@ nav_order: 4
 
 - **Rust** (stable, 1.90 or later) via [rustup](https://rustup.rs/)
 - **Visual Studio 2022 or later** (or its Build Tools) with the "Desktop development with C++" workload, because MSVC compiles the C libraries (BTstack, the codecs)
-- **Node.js** 22 and **pnpm** for the UI (`corepack enable` provides pnpm)
 - **Git** (for the submodules)
 - **PowerShell 7** (`pwsh`) for `build.ps1` / `build.bat` (`winget install Microsoft.PowerShell`)
 - **Python 3.11 or later** for the checks (`tools/check_lang.py`) and the [emulator test](#emu)
-- For ARM64 builds: the Visual Studio components "MSVC v143 - VS 2022 C++ ARM64 build tools" and, on an x64 PC, "C++ Clang Compiler for Windows" (rustls' `ring` assembles its ARM64 code with clang; `installer/build-release.ps1` finds Visual Studio's clang automatically), and `rustup target add aarch64-pc-windows-msvc`
+- **For ARM64 builds**:
+  - The Visual Studio component "MSVC v143 - VS 2022 C++ ARM64 build tools"
+  - On an x64 PC, also "C++ Clang Compiler for Windows". rustls' `ring` assembles its ARM64 code with clang; `installer/build-release.ps1` finds Visual Studio's clang automatically.
+  - `rustup target add aarch64-pc-windows-msvc`
 
 ## Quick Build
 
@@ -33,19 +35,33 @@ cd BlueCaster
 pwsh ./build.ps1
 ```
 
-Or double-click `build.bat` in Explorer: it runs `build.ps1` and waits for a key press at the end (`build.bat -Test` passes switches through). `build.ps1` first checks that Rust, Node.js, pnpm and the submodules are present, runs `pnpm install` when `node_modules` is missing, then builds the window's page and the three programs into `target/release/`: `bluecaster-core.exe` (the resident core: Bluetooth, audio, tray), `bluecaster.exe` (the window) and `bluecaster-driver.exe` (the elevated helper that assigns / restores the WinUSB driver). Keep all three in the same folder; `bluecaster-core.exe --cli` streams without the window.
+Or double-click `build.bat` in Explorer. `build.bat` runs `build.ps1` and waits for a key press at the end. `build.bat -Test` passes switches through.
 
-Switches: `-Debug` (dev profile, `target/debug/`), `-Test` (also runs the checks under Tests), `-Decoder` (also builds the decoder tool), `-Emu` (also runs the [emulator test](#emu); `-Emu -Codecs sbc,ldac` tests only these codecs), `-Release -Arch x64|arm64` (runs only the release script, see Release Packages).
+`build.ps1` first checks that Rust and the submodules are present. Then the script builds the three programs into `target/release/`:
 
-**Step by step** (what `build.ps1` does; the window's page must be built before `bluecaster.exe`, which embeds it):
+| Program | Role |
+|:--------|:-----|
+| `bluecaster-core.exe` | The resident core: Bluetooth, audio, tray. `bluecaster-core.exe --cli` streams without the window |
+| `bluecaster.exe` | The window |
+| `bluecaster-driver.exe` | The elevated helper that assigns / restores the WinUSB driver |
+
+{: .note }
+Keep all three programs in the same folder.
+
+### Switches
+
+| Switch | Effect |
+|:-------|:-------|
+| `-Debug` | Dev profile, `target/debug/` |
+| `-Test` | Also runs the checks under [Tests](#tests) |
+| `-Decoder` | Also builds the decoder tool |
+| `-Emu` | Also runs the [emulator test](#emu); `-Emu -Codecs sbc,ldac` tests only these codecs |
+| `-Release -Arch x64` or `-Release -Arch arm64` | Runs only the release script, see [Release Packages](#release-packages) |
+
+**Without the script** (what `build.ps1` runs):
 
 ```bash
-cargo build --release -p bluecaster-core-exe -p bluecaster-driver
-cd app/src/ui
-pnpm install --frozen-lockfile
-pnpm build
-cd ../../..
-cargo build --release -p bluecaster-ui
+cargo build --release -p bluecaster-core-exe -p bluecaster-driver -p bluecaster-ui
 ```
 
 ## If You Already Cloned Without `--recursive`
@@ -54,7 +70,8 @@ cargo build --release -p bluecaster-ui
 git submodule update --init --recursive
 ```
 
-Run it again after a pull that updates a library. The build stops when a library under `extern/` is not at the commit listed in `extern/versions.txt`, and the error message explains how to build another version anyway.
+- Run the command again after a pull that updates a library.
+- The build stops when a library under `extern/` is not at the commit listed in `extern/versions.txt`. The error message explains how to build another version anyway.
 
 ## Project Structure
 
@@ -63,11 +80,11 @@ BlueCaster/
 ├── app/
 │   ├── src/
 │   │   ├── core/           bluecaster-core.exe: resident core, tray, IPC server, --cli
-│   │   ├── ui/             bluecaster.exe: Tauri 2 + SolidJS (pnpm dev runs it in a browser with a mock core)
+│   │   ├── ui/             bluecaster.exe: the window and the tray flyout (GPUI)
 │   │   ├── driver/         bluecaster-driver.exe: WinUSB assign / restore (elevated)
 │   │   └── crates/         Libraries: btstack-sys, hci-transport, bt-host, codec, the codec -sys crates,
 │   │                       pipeline, audio-capture, win-sys, core (bluecaster-core), ipc, le-audio, lc3-sys,
-│   │                       aptx-adaptive (aptX Adaptive encoder)
+│   │                       aptx-adaptive (aptX Adaptive encoder), ui-model and ui-host (the window's logic)
 │   ├── lang/               Localization (en.json is the source; tools/check_lang.py checks the others)
 │   └── resources/          Icon and manifest
 ├── Cargo.toml              Cargo workspace
@@ -80,7 +97,8 @@ BlueCaster/
 │   ├── libopenaptx/        aptX / aptX HD / aptX LL encoder
 │   ├── fdk-aac/            Fraunhofer AAC encoder
 │   ├── lhdcv5-enc/         LHDC V5 encoder
-│   └── opus/               libopus (Opus encoder)
+│   ├── opus/               libopus (Opus encoder)
+│   └── ssc-enc/            SSC encoder (Samsung Scalable Codec)
 └── tools/
     ├── a2dp_decode/        bluecaster_decode: checks / decodes the media stream in an HCI capture (.pklg)
     ├── emu/                End-to-end test against a virtual Bluetooth sink (Python)
@@ -93,9 +111,20 @@ BlueCaster/
 cargo fmt --all --check
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
-cd app/src/ui && pnpm exec tsc --noEmit && pnpm exec vitest run
 python tools/check_lang.py
 ```
+
+`cargo test --workspace` also tests the window. `ui-model` holds the screens' rules, the translations and the formatting, and needs no window to run.
+
+### Screens without a core or an adapter
+
+Start `bluecaster.exe` with these environment variables:
+
+| Variable | Effect |
+|:---------|:-------|
+| `BLUECASTER_UI_DEMO` | Path of a JSON file with a snapshot of the core's state. `app/src/ui/src/demo.rs` describes the file |
+| `BLUECASTER_UI_ROUTE` | Opens one screen |
+| `BLUECASTER_UI_SIZE` | Sets the window size |
 
 ## Release Packages
 
@@ -103,11 +132,24 @@ python tools/check_lang.py
 pwsh installer/build-release.ps1 -Arch x64
 ```
 
-writes the installer (`BlueCaster-<version>-win64-setup.exe`), the portable zip, the symbols zip (`.pdb` files, for crash dumps) and the updater manifest to `target/dist`. It needs Inno Setup 7.1.0 (`winget install JRSoftware.InnoSetup.7 --version 7.1.0`). `installer/README.md` covers signing the in-app updates and other details.
+The script writes these files to `target/dist`:
+
+- The installer (`BlueCaster-<version>-win64-setup.exe`)
+- The portable zip
+- The symbols zip (`.pdb` files, for crash dumps)
+- The updater manifest
+
+**Requires** Inno Setup 7.1.0 (`winget install JRSoftware.InnoSetup.7 --version 7.1.0`).
+
+`installer/README.md` covers signing the in-app updates and other details.
 
 ## Testing Without Hardware (tools/emu) {#emu}
 
-`tools/emu` streams every codec from BlueCaster to a virtual Bluetooth sink on the same PC, with no adapter or headphones. It runs on Windows only and needs **Python 3.11 or later** and **CMake** (bundled with Visual Studio) for the decoder tool.
+`tools/emu` streams every codec from BlueCaster to a virtual Bluetooth sink on the same PC, with no adapter or headphones.
+
+- Runs on Windows only.
+- Needs **Python 3.11 or later**.
+- Needs **CMake** (bundled with Visual Studio) for the decoder tool.
 
 ```bash
 python tools/emu/setup_env.py                       # once: creates tools/emu/.venv with pinned packages
@@ -115,13 +157,24 @@ cmake -S tools/a2dp_decode -B build/a2dp_decode     # once: the decoder tool
 cmake --build build/a2dp_decode --config Release
 cargo build --release -p bluecaster-core-exe
 python tools/emu/run_test.py                        # every codec and negotiation case
+python tools/emu/run_test.py --jobs 8               # same, but 8 cases at a time
 ```
 
-How it works:
+### How it works
 
-- `emu_sink.py` runs two [Bumble](https://github.com/google/bumble) virtual controllers on an in-process link. BlueCaster connects to one as H4 over TCP (`127.0.0.1`). A Bumble A2DP sink uses the other; it offers SBC (SBC XQ capable), AAC, aptX, aptX HD, aptX LL, LDAC, LHDC V5, FastStream, Opus, Opus 05 and aptX Adaptive, and records its HCI traffic.
-- `run_test.py` runs `bluecaster-core.exe --cli` for each codec with development options: `--hci-tcp` (virtual controller instead of WinUSB), `--test-tone` (1 kHz left / 1.5 kHz right instead of system audio), `--duration`, `--hci-capture`. The environment variable `BLUECASTER_CONFIG_DIR` points BlueCaster at a separate config folder, so pairing with the virtual sink never touches your real link keys.
-- Both HCI captures are then checked with `bluecaster_decode` (the sink side with `--received`).
+1. `emu_sink.py` runs two [Bumble](https://github.com/google/bumble) virtual controllers on an in-process link.
+   - BlueCaster connects to one controller as H4 over TCP (`127.0.0.1`).
+   - A Bumble A2DP sink uses the other controller and records its HCI traffic.
+   - The sink offers SBC (SBC XQ capable), AAC, aptX, aptX HD, aptX LL, LDAC, LHDC V5, FastStream, Opus, Opus 05, aptX Adaptive and SSC.
+2. `run_test.py` runs `bluecaster-core.exe --cli` for each codec with development options:
+   - `--hci-tcp`: virtual controller instead of WinUSB
+   - `--test-tone`: 1 kHz left / 1.5 kHz right instead of system audio
+   - `--duration`
+   - `--hci-capture`
+   - The environment variable `BLUECASTER_CONFIG_DIR` points BlueCaster at a separate settings folder, so pairing with the virtual sink never touches your real link keys.
+3. `bluecaster_decode` then checks both HCI captures (the sink side with `--received`).
+
+### When a codec passes
 
 A codec passes when all of these hold:
 
@@ -130,9 +183,11 @@ A codec passes when all of these hold:
 - the sink received every media packet and frame BlueCaster sent, and at least 90% of the requested audio duration was sent
 - the decoded audio is identical on both sides and matches the test tone (except LDAC, LHDC V5 and aptX Adaptive, which have no open-source decoder)
 
+### Options
+
 | Option | Description |
 |:-------|:------------|
-| `--codecs sbc aac ...` | Test only these codecs (`sbc sbcxq aac aptx aptxhd aptxll ldac lhdcv5 faststream opus opus05`) or negotiation cases (sample rates, low bitpools, SBC frame setups, aptX Adaptive, ...; `-h` lists them); default: all |
+| `--codecs sbc aac ...` | Test only these codecs (`sbc sbcxq aac aptx aptxhd aptxll ldac lhdcv5 faststream opus opus05`) or negotiation cases (sample rates, low bitpools, SBC frame setups, aptX Adaptive, SSC, ...; `-h` lists them); default: all |
 | `--le-audio [case ...]` | Run the LE Audio cases instead (default: all of them) |
 | `--auracast [case ...]` | Run the Auracast cases instead (default: all of them) |
 | `--scan [case ...]` | Run the device scan cases instead (`eir`, `name-request`) |
@@ -145,20 +200,33 @@ A codec passes when all of these hold:
 | `--base-port <port>` | First TCP port (default 9101; LE Audio cases use +100); change it to run several tests at once |
 | `--out <dir>` | Output folder (default `tools/emu/out`) |
 
-For each codec, `tools/emu/out/<codec>/` holds the captures (`bluecaster.pklg`, `sink.pklg`), logs, the `bluecaster_decode` reports and the decoded WAV files. The exit code is 0 when every codec passed.
+### Results
+
+- For each codec, `tools/emu/out/<codec>/` holds the captures (`bluecaster.pklg`, `sink.pklg`), logs, the `bluecaster_decode` reports and the decoded WAV files.
+- The exit code is 0 when every codec passed.
 
 {: .note }
-The virtual link has no radio: it checks encoding, packetization, AVDTP / L2CAP signalling and interoperability with an independent Bluetooth stack (Bumble), but not radio conditions, timing on real hardware or how real headphones play the audio. The Bumble packages are test tooling only and are not part of BlueCaster (see THIRD_PARTY_LICENSES.md).
+The virtual link has no radio. The test checks encoding, packetization, AVDTP / L2CAP signaling and interoperability with an independent Bluetooth stack (Bumble). It does not check radio conditions, timing on real hardware or how real headphones play the audio.
 
-`emu_vhci.py` does the same for the Linux Bluetooth stack: on Linux it attaches a virtual adapter to BlueZ through `/dev/vhci`, which the measuring receiver `tools/linux_sink` then uses like a real adapter. This tests the receiver without hardware, optionally with lost or held-back media packets (`--drop`, `--stall`). See `tools/linux_sink/README.md`.
+The Bumble packages are test tooling only and are not part of BlueCaster (see THIRD_PARTY_LICENSES.md).
+
+### Linux receiver (emu_vhci.py)
+
+`emu_vhci.py` does the same for the Linux Bluetooth stack.
+
+- On Linux, `emu_vhci.py` attaches a virtual adapter to BlueZ through `/dev/vhci`.
+- The measuring receiver `tools/linux_sink` then uses that adapter like a real one.
+- This tests the receiver without hardware, optionally with lost or held-back media packets (`--drop`, `--stall`).
+- See `tools/linux_sink/README.md`.
 
 ## Dependencies
 
-The C libraries are git submodules; Rust crates and the UI's npm packages are fetched by Cargo and pnpm (versions pinned in `Cargo.lock` and `app/src/ui/pnpm-lock.yaml`; `cargo deny check` checks their licences).
+- The C libraries are git submodules.
+- Cargo fetches the Rust crates. Their versions are pinned in `Cargo.lock`, and `cargo deny check` checks their licenses.
 
 | Library | Method | Pinned version | License |
 |:--------|:-------|:---------------|:--------|
-| BTstack | git submodule | v1.8.3 | BTstack License (BSD-3-Clause-style with a non-commercial clause) |
+| BTstack | git submodule | v1.8.3-39-g9edb5d82e | BTstack License (BSD-3-Clause-style with a non-commercial clause) |
 | Bluedroid SBC codec | encoder ported to Rust; the decoder (tests, tools) from BTstack's copy | as in BTstack | Apache-2.0 |
 | rijndael | bundled in BTstack (`3rd-party/rijndael`) | as in BTstack | Public domain |
 | liblc3 (lc3-google) | bundled in BTstack (`3rd-party/lc3-google`) | as in BTstack | Apache-2.0 |
@@ -168,7 +236,8 @@ The C libraries are git submodules; Rust crates and the UI's npm packages are fe
 | fdk-aac | git submodule | v3.0.0 | FDK AAC License |
 | LHDC V5 encoder | git submodule | as pinned | Apache-2.0 |
 | libopus | git submodule | v1.6.1 | BSD-3-Clause |
-| Tauri, SolidJS, Rust crates | Cargo / pnpm | `Cargo.lock`, `pnpm-lock.yaml` | MIT / Apache-2.0 and others (`licenses/third-party/rust-crates.txt` in the release) |
+| SSC encoder | git submodule | as pinned | BSD-3-Clause |
+| GPUI, Rust crates | Cargo | `Cargo.lock` | MIT / Apache-2.0 and others (`licenses/third-party/rust-crates.txt` in the release) |
 
 {: .warning }
 Because BTstack is linked in, any BlueCaster you build may only be used and redistributed for personal, non-commercial purposes, even though the BlueCaster source code itself is dual-licensed under Apache-2.0 or MIT.

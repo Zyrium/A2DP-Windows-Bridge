@@ -28,7 +28,9 @@
 //! anything), checks its size and format, rebuilds what it can, encrypts
 //! the secrets for its own account (win_sys::dpapi's service scope) and
 //! writes only files the service's folder does not have yet. The user's
-//! files are left as they are.
+//! files are left as they are. Each adapter's LE bonds file
+//! (`le_audio_bonds_<address>.tlv`) comes the same way, in a second answer:
+//! the agent names only the adapter's address, the core builds the path.
 //!
 //! Never moved by it: the keyboard and mouse list and their descriptors,
 //! and the feature's on state (a forged list would let a user-level
@@ -40,7 +42,7 @@
 
 use std::path::{Path, PathBuf};
 
-use session_host::migration::{Entry, Found, Item, from_hex};
+use session_host::migration::{AdapterLeBonds, Entry, Found, Item, MAX_ADAPTER_LE_BONDS, adapter_address, from_hex};
 
 /// The record that the move ran, in the service's folder
 pub const MARKER: &str = "migration.json";
@@ -78,6 +80,16 @@ const fn f(path: &'static str, place: Place, moved: Moved) -> DataFile {
     DataFile { path, place, moved }
 }
 
+/// The adapters' LE bonds files: this, the adapter's address, `.tlv`
+/// (bt_host::le_bond_file::adapter_file)
+pub const ADAPTER_LE_BONDS: &str = "pairing/le_audio_bonds_";
+
+/// The adapters' link key files: this, the adapter's address, `.txt`
+/// (bt_host::link_keys::adapter_file). Not moved: the shared file, which
+/// has the latest key of each device, is, and the service's stack makes
+/// each adapter's file from it.
+pub const ADAPTER_LINK_KEYS: &str = "pairing/link_keys_";
+
 /// Every file of crate::paths' layout, and where it lives in service mode
 pub const CLASSIFICATION: &[DataFile] = &[
     // Starts the stack and the keyboard and mouse feature; also holds the
@@ -93,8 +105,19 @@ pub const CLASSIFICATION: &[DataFile] = &[
     f("devices/hid_descriptors/", Place::Machine, Moved::NeedsConsent),
     f("pairing/link_keys.txt", Place::Machine, Moved::Yes),
     f("pairing/le_audio_bonds.tlv", Place::Machine, Moved::Yes),
+    // Each adapter's own bonds (le_audio_bonds_<address>.tlv): taken as
+    // le_audio_bonds.tlv is, which gets no new bonds once an adapter has
+    // its own file (session_host::migration::AdapterLeBonds)
+    f(ADAPTER_LE_BONDS, Place::Machine, Moved::Yes),
+    // The devices that turned down a key their LE pairing derived: learned
+    // again from one failed connection (before ADAPTER_LINK_KEYS, which
+    // would otherwise match it)
+    f("pairing/link_keys_refused.txt", Place::Machine, Moved::No),
+    f(ADAPTER_LINK_KEYS, Place::Machine, Moved::No),
     f("pairing/le_audio_csip.txt", Place::Machine, Moved::Yes),
     f("pairing/windows_le_keys.txt", Place::Machine, Moved::Yes),
+    // There only between a re-pair and the device's next connection
+    f("pairing/repair_backup.txt", Place::Machine, Moved::No),
     // A cache, read again at the next connection
     f("pairing/le_gatt_cache.txt", Place::Machine, Moved::No),
     // There only while the elevated helper runs
@@ -171,9 +194,66 @@ pub fn note_pending(root: &Path) -> std::io::Result<()> {
     if root.join(MARKER).exists() || root.join(PENDING).exists() {
         return Ok(());
     }
-    let there: Vec<&str> = Item::ALL.iter().filter(|i| item_path(root, **i).exists()).map(|i| i.name()).collect();
+    let mut there: Vec<String> =
+        Item::ALL.iter().filter(|i| item_path(root, **i).exists()).map(|i| i.name().to_string()).collect();
+    there.extend(
+        bt_host::le_bond_file::adapter_files(&item_path(root, Item::LeBonds)).iter().filter_map(|f| adapter_name(f)),
+    );
     let record = serde_json::json!({ "version": 1, "existing": there });
     write(&root.join(PENDING), false, record.to_string().as_bytes())
+}
+
+/// An adapter's LE bonds in [`note_pending`]'s record: "le_bonds_" and its
+/// address as in the file's name
+fn adapter_name(file: &Path) -> Option<String> {
+    let stem = file.file_stem()?.to_str()?;
+    let adapter = stem.get(stem.len().checked_sub(12)?..)?;
+    Some(format!("le_bonds_{}", adapter.to_ascii_uppercase()))
+}
+
+/// A service added again over the data an earlier one left (removed
+/// without its data): the move runs again with the next agent, and the
+/// user's files replace the old ones, because the user has worked in their
+/// own folder since. Files the user has no copy of stay, and so do the
+/// keyboard and mouse list and the elevated helpers' inputs, which the
+/// move never takes. Nothing to do while the move has not run.
+pub fn move_again(root: &Path) -> std::io::Result<bool> {
+    if !root.join(MARKER).exists() {
+        return Ok(false);
+    }
+    let record = serde_json::json!({ "version": 1, "existing": [] });
+    write(&root.join(PENDING), false, record.to_string().as_bytes())?;
+    std::fs::remove_file(root.join(MARKER))?;
+    Ok(true)
+}
+
+/// What the agent sent: the files of its list, then each adapter's LE bonds
+#[derive(Default)]
+pub struct Collected {
+    pub entries: Vec<Entry>,
+    pub adapter_le_bonds: Vec<AdapterLeBonds>,
+}
+
+impl From<Vec<Entry>> for Collected {
+    fn from(entries: Vec<Entry>) -> Collected {
+        Collected { entries, adapter_le_bonds: Vec::new() }
+    }
+}
+
+/// An answer's content
+enum Content {
+    Data(Vec<u8>),
+    /// Too large or not hex
+    Refused,
+    Missing,
+}
+
+fn content(found: Found, max_bytes: usize) -> Content {
+    match found {
+        Found::Data { hex } if hex.len() <= max_bytes * 2 => from_hex(&hex).map_or(Content::Refused, Content::Data),
+        Found::Data { .. } | Found::TooLarge => Content::Refused,
+        Found::Missing | Found::Unreadable => Content::Missing,
+    }
 }
 
 /// The files [`note_pending`] found; None without its record (a folder
@@ -184,18 +264,22 @@ fn existing_before(root: &Path) -> Option<Vec<String>> {
 }
 
 /// The move into `root` (the service's folder), once: `collect` asks the
-/// agent for the user's files (session_host::migration::collect). Err: no
+/// agent for the user's files (session_host::migration::collect, and
+/// collect_adapter_le_bonds for [`Collected::adapter_le_bonds`]). Err: no
 /// answer, or a file could not be written; the move is not recorded then
 /// and runs again with the next agent (files written already are kept). A
 /// file the service wrote itself before the move ([`note_pending`]) is
 /// replaced by the user's.
-pub fn migrate(root: &Path, collect: impl FnOnce() -> Result<Vec<Entry>, String>) -> Result<Outcome, String> {
+pub fn migrate<C: Into<Collected>>(
+    root: &Path,
+    collect: impl FnOnce() -> Result<C, String>,
+) -> Result<Outcome, String> {
     if root.join(MARKER).exists() {
         return Ok(Outcome { already_done: true, ..Outcome::default() });
     }
     let before = existing_before(root);
-    let replaceable = |item: Item| before.as_ref().is_some_and(|b| !b.iter().any(|n| n == item.name()));
-    let entries = collect()?;
+    let replaceable = |name: &str| before.as_ref().is_some_and(|b| !b.iter().any(|n| n == name));
+    let Collected { entries, adapter_le_bonds } = collect()?.into();
     let mut out = Outcome::default();
     let mut seen = Vec::new();
     for e in entries {
@@ -205,26 +289,20 @@ pub fn migrate(root: &Path, collect: impl FnOnce() -> Result<Vec<Entry>, String>
             continue;
         }
         seen.push(e.item);
-        let data = match e.found {
-            Found::Data { hex } if hex.len() <= e.item.max_bytes() * 2 => match from_hex(&hex) {
-                Some(d) => d,
-                None => {
-                    out.refused += 1;
-                    continue;
-                }
-            },
-            Found::Data { .. } | Found::TooLarge => {
+        let data = match content(e.found, e.item.max_bytes()) {
+            Content::Data(d) => d,
+            Content::Refused => {
                 out.refused += 1;
                 continue;
             }
-            Found::Missing | Found::Unreadable => {
+            Content::Missing => {
                 out.missing += 1;
                 continue;
             }
         };
         let path = item_path(root, e.item);
         let replacing = path.exists();
-        if replacing && !replaceable(e.item) {
+        if replacing && !replaceable(e.item.name()) {
             out.kept += 1;
             continue;
         }
@@ -239,6 +317,48 @@ pub fn migrate(root: &Path, collect: impl FnOnce() -> Result<Vec<Entry>, String>
         out.replaced += usize::from(replacing);
     }
     out.missing += Item::ALL.iter().filter(|i| !seen.contains(i)).count();
+    // Each adapter's LE bonds: the file's name from the address alone, the
+    // content checked as le_audio_bonds.tlv's
+    let shared = item_path(root, Item::LeBonds);
+    let mut adapters: Vec<[u8; 6]> = Vec::new();
+    for b in adapter_le_bonds {
+        // An address, once, and no more files than the agent may send
+        let Some(adapter) = adapter_address(&b.adapter).filter(|a| !adapters.contains(a)) else {
+            out.refused += 1;
+            continue;
+        };
+        if adapters.len() == MAX_ADAPTER_LE_BONDS {
+            out.refused += 1;
+            continue;
+        }
+        adapters.push(adapter);
+        let data = match content(b.found, Item::LeBonds.max_bytes()) {
+            Content::Data(d) => d,
+            Content::Refused => {
+                out.refused += 1;
+                continue;
+            }
+            Content::Missing => {
+                out.missing += 1;
+                continue;
+            }
+        };
+        let path = bt_host::le_bond_file::adapter_file(&shared, &adapter);
+        let replacing = path.exists();
+        if replacing && !adapter_name(&path).is_some_and(|name| replaceable(&name)) {
+            out.kept += 1;
+            continue;
+        }
+        let Some(checked) = check(Item::LeBonds, &data) else {
+            tracing::warn!("migration: an adapter's LE bonds file was refused (not in its format)");
+            out.refused += 1;
+            continue;
+        };
+        write(&path, true, &checked)
+            .map_err(|err| format!("cannot write an adapter's LE bonds file: {}", err.kind()))?;
+        out.taken += 1;
+        out.replaced += usize::from(replacing);
+    }
     let record = serde_json::json!({
         "version": 1,
         "taken": out.taken,
@@ -426,9 +546,12 @@ mod tests {
             crate::hid::descriptors_dir(r).join("x.bin"),
             paths::link_keys_file(r),
             paths::le_bonds_file(r),
+            bt_host::le_bond_file::adapter_file(&paths::le_bonds_file(r), &[0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6]),
+            bt_host::link_keys::adapter_file(&paths::link_keys_file(r), &[0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6]),
             paths::pairing_dir(r).join("le_audio_csip.txt"),
             paths::pairing_dir(r).join(bt_host::le_gatt_cache::FILE_NAME),
             paths::windows_le_keys_file(r),
+            paths::repair_backup_file(r),
             paths::keys_for_windows_file(r),
             paths::replaced_windows_keys_file(r),
             paths::adapter_caps_file(r),
@@ -461,11 +584,25 @@ mod tests {
 
     #[test]
     fn the_move_takes_exactly_the_agents_list() {
-        let moved: Vec<&str> = CLASSIFICATION.iter().filter(|e| e.moved == Moved::Yes).map(|e| e.path).collect();
+        // The agent's list, and each adapter's LE bonds beside the list's
+        let moved: Vec<&str> = CLASSIFICATION
+            .iter()
+            .filter(|e| e.moved == Moved::Yes && e.path != ADAPTER_LE_BONDS)
+            .map(|e| e.path)
+            .collect();
         let list: Vec<&str> = Item::ALL.iter().map(|i| i.relative_path()).collect();
         assert_eq!(moved, list);
-        // The same places as crate::paths
         let r = Path::new(r"C:\root");
+        let adapter = bt_host::le_bond_file::adapter_file(&item_path(r, Item::LeBonds), &[0xA1; 6]);
+        assert_eq!(rel(r, &adapter), format!("{ADAPTER_LE_BONDS}A1A1A1A1A1A1.tlv"));
+        assert_eq!(classify(&rel(r, &adapter)).unwrap().moved, Moved::Yes);
+        // The devices that turned a derived key down stay with the user
+        assert_eq!(classify("pairing/link_keys_refused.txt").unwrap().moved, Moved::No);
+        assert_eq!(
+            session_host::migration::adapter_of_le_bonds_file(adapter.file_name().unwrap().to_str().unwrap()),
+            Some("A1A1A1A1A1A1".into())
+        );
+        // The same places as crate::paths
         assert_eq!(item_path(r, Item::Settings), paths::settings_file(r));
         assert_eq!(item_path(r, Item::Profiles), paths::profiles_file(r));
         assert_eq!(item_path(r, Item::Devices), paths::devices_file(r));
@@ -523,7 +660,7 @@ mod tests {
         assert!(win_sys::dpapi::is_encrypted(&std::fs::read(paths::le_bonds_file(root)).unwrap()));
         assert!(root.join(MARKER).is_file());
         // Never twice: the agent is not even asked
-        let again = migrate(root, || panic!("asked again")).unwrap();
+        let again = migrate(root, || -> Result<Vec<Entry>, String> { panic!("asked again") }).unwrap();
         assert!(again.already_done);
     }
 
@@ -564,10 +701,48 @@ mod tests {
     }
 
     #[test]
+    fn a_service_added_again_takes_the_users_files_again() {
+        let t = TempDir::new("again");
+        let root = &t.0;
+        // Nothing moved yet: nothing to do
+        assert!(!move_again(root).unwrap());
+        migrate(root, || Ok(sample())).unwrap();
+        // The service's own file the user has no copy of
+        std::fs::write(
+            paths::devices_dir(root).join("hid_devices.txt"),
+            "kept
+",
+        )
+        .unwrap();
+        assert!(move_again(root).unwrap());
+        assert!(!root.join(MARKER).exists());
+        // Its next start records nothing over it
+        note_pending(root).unwrap();
+        let newer = vec![
+            data(Item::Settings, br#"{"language":"fr"}"#),
+            data(
+                Item::Devices,
+                b"00:A2:D0:00:00:03|Newer
+",
+            ),
+            Entry { item: Item::Profiles, found: Found::Missing },
+        ];
+        let out = migrate(root, || Ok(newer)).unwrap();
+        assert_eq!((out.taken, out.kept, out.replaced), (2, 0, 2));
+        let s: serde_json::Value = serde_json::from_slice(&std::fs::read(paths::settings_file(root)).unwrap()).unwrap();
+        assert_eq!(s["language"], "fr", "the user's settings since then");
+        assert!(std::fs::read_to_string(paths::devices_file(root)).unwrap().contains("Newer"));
+        // What the user has no copy of stays
+        assert!(std::fs::read_to_string(root.join("profiles.json")).unwrap().contains("p1"));
+        assert!(paths::devices_dir(root).join("hid_devices.txt").exists());
+        assert!(root.join(MARKER).is_file());
+    }
+
+    #[test]
     fn no_answer_records_nothing_and_runs_again() {
         let t = TempDir::new("noagent");
         let root = &t.0;
-        assert!(migrate(root, || Err("no agent".into())).is_err());
+        assert!(migrate(root, || Err::<Vec<Entry>, String>("no agent".into())).is_err());
         assert!(!root.join(MARKER).exists());
         assert_eq!(migrate(root, || Ok(sample())).unwrap().taken, 5);
     }
@@ -605,6 +780,80 @@ mod tests {
         }
         assert_eq!(win_sys::dpapi::read_secret(&paths::windows_le_keys_file(root)).unwrap(), b"ok\n");
         assert!(root.join(MARKER).is_file());
+    }
+
+    const BONDS: &[u8] = b"BTstack\0\0BTD\0\0\0\x02ab";
+
+    fn adapter_bonds(adapter: &str, bytes: &[u8]) -> AdapterLeBonds {
+        AdapterLeBonds { adapter: adapter.into(), found: Found::Data { hex: to_hex(bytes) } }
+    }
+
+    fn adapter_path(root: &Path, adapter: [u8; 6]) -> PathBuf {
+        bt_host::le_bond_file::adapter_file(&paths::le_bonds_file(root), &adapter)
+    }
+
+    #[test]
+    fn each_adapters_le_bonds_move_with_the_shared_file() {
+        let t = TempDir::new("adapters");
+        let root = &t.0;
+        let collected = Collected {
+            entries: sample(),
+            adapter_le_bonds: vec![
+                adapter_bonds("A1B2C3D4E5F6", BONDS),
+                // Lower case names the same adapter: once only
+                adapter_bonds("a1b2c3d4e5f6", b"BTstack\0"),
+                adapter_bonds("0011223344FF", BONDS),
+                // Not an address: no path is built from it
+                adapter_bonds("..\\..\\x", BONDS),
+                adapter_bonds("A1B2C3D4E5", BONDS),
+                // Not a bonds file
+                adapter_bonds("0A0B0C0D0E0F", b"Other\0\0\0"),
+                AdapterLeBonds { adapter: "0A0B0C0D0E10".into(), found: Found::Unreadable },
+            ],
+        };
+        let out = migrate(root, || Ok(collected)).unwrap();
+        assert_eq!((out.taken, out.refused), (5 + 2, 4));
+        for adapter in [[0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6], [0x00, 0x11, 0x22, 0x33, 0x44, 0xFF]] {
+            let path = adapter_path(root, adapter);
+            assert!(win_sys::dpapi::is_encrypted(&std::fs::read(&path).unwrap()));
+            assert_eq!(win_sys::dpapi::read_secret(&path).unwrap(), BONDS);
+        }
+        let files = bt_host::le_bond_file::adapter_files(&paths::le_bonds_file(root));
+        assert_eq!(files.len(), 2, "{files:?}");
+    }
+
+    #[test]
+    fn no_more_adapters_than_the_agent_may_send() {
+        let t = TempDir::new("many");
+        let root = &t.0;
+        let many = (0..MAX_ADAPTER_LE_BONDS + 3).map(|i| adapter_bonds(&format!("FF00000000{i:02X}"), BONDS)).collect();
+        let out = migrate(root, || Ok(Collected { entries: Vec::new(), adapter_le_bonds: many })).unwrap();
+        assert_eq!((out.taken, out.refused), (MAX_ADAPTER_LE_BONDS, 3));
+    }
+
+    /// An adapter's file the service wrote itself before the move (its
+    /// stack ran while nobody was signed in) is replaced by the user's; one
+    /// that was there before the service first ran is kept
+    #[test]
+    fn an_adapters_file_the_service_wrote_itself_is_replaced() {
+        let t = TempDir::new("adapter-defaults");
+        let root = &t.0;
+        let (admins, services) = ([0x0A; 6], [0x0B; 6]);
+        win_sys::dpapi::write_secret(&adapter_path(root, admins), b"BTstack\0").unwrap();
+        note_pending(root).unwrap();
+        win_sys::dpapi::write_secret(&adapter_path(root, services), b"BTstack\0").unwrap();
+        let bonds = vec![adapter_bonds("0A0A0A0A0A0A", BONDS), adapter_bonds("0B0B0B0B0B0B", BONDS)];
+        let out = migrate(root, || Ok(Collected { entries: Vec::new(), adapter_le_bonds: bonds })).unwrap();
+        assert_eq!((out.taken, out.kept, out.replaced), (1, 1, 1));
+        assert_eq!(win_sys::dpapi::read_secret(&adapter_path(root, admins)).unwrap(), b"BTstack\0");
+        assert_eq!(win_sys::dpapi::read_secret(&adapter_path(root, services)).unwrap(), BONDS);
+        // Without the record (a folder from before it) every file is kept
+        let t = TempDir::new("adapter-kept");
+        let root = &t.0;
+        win_sys::dpapi::write_secret(&adapter_path(root, services), b"BTstack\0").unwrap();
+        let bonds = vec![adapter_bonds("0B0B0B0B0B0B", BONDS)];
+        let out = migrate(root, || Ok(Collected { entries: Vec::new(), adapter_le_bonds: bonds })).unwrap();
+        assert_eq!((out.taken, out.kept), (0, 1));
     }
 
     #[test]

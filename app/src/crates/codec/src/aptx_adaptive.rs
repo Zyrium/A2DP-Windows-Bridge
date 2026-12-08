@@ -20,6 +20,10 @@
 //! a latency adjustment in ms, 0) and the SSRC = the sink's latency mode
 //! (0xA3 HQ, 0xA1 LL). So the encoder writes the whole RTP packet and the
 //! packetizer sends it as is (as FastStream, without BTstack's header).
+//! A source-timed stream (the profile's choice, `Asks::aptxad_source_timed`:
+//! the Bose QC Ultra drops a host-timed one) instead carries a time to play:
+//! the timestamp is the piconet clock in µs at which the packet plays, and
+//! the SSRC is 0xAE in either mode.
 //!
 //! Levels (bit rate, packet period) with an R1 sink in HQ: 2 = 318 kbps /
 //! 16 ms, 3 = 364 / 14 (the reference's start), 4 = 427 / 12, all 656-byte
@@ -38,6 +42,8 @@
 //! (see the crate's LEGAL.md); the codec may be covered by patents in some
 //! jurisdictions (THIRD_PARTY_LICENSES.md).
 
+use std::time::{Duration, Instant};
+
 use aptx_adaptive::{Config, DecoderLevel, Profile, Stream, packet_budget};
 
 use crate::abr::StallMemory;
@@ -53,6 +59,20 @@ const RTP_PAYLOAD_TYPE: u8 = 0x60;
 /// latency, the one a source without sideband feedback stays in
 pub const SSRC_HQ: u32 = 0x0000_00A3;
 pub const SSRC_LL: u32 = 0x0000_00A1;
+/// SSRC of a source-timed stream, either latency mode
+pub const SSRC_SOURCE_TIMED: u32 = 0x0000_00AE;
+/// How long after it is made a source-timed packet plays (as the target
+/// latencies of APTXAD_TTP_DEFAULTS: LL 60 ms, HQ 200 ms)
+const TTP_LEAD_LL_US: u32 = 60_000;
+const TTP_LEAD_HQ_US: u32 = 200_000;
+/// A source-timed stream's times to play start over from the clock when
+/// they stayed off it this long: audio dropped before the encoder, or the
+/// audio clock drifting from the piconet's, moved them for good (audio held
+/// back for a full send queue catches up by itself)
+const TTP_RESEED_AFTER: Duration = Duration::from_secs(2);
+/// ... and at once when they are this far off: another clock (a role
+/// change), or the reading wrapped
+const TTP_RESEED_NOW_US: u32 = 1_000_000;
 
 /// The rate BlueCaster streams by default, to every sink
 pub const SAMPLE_RATE: u32 = 48000;
@@ -92,6 +112,15 @@ pub struct AptxAdaptiveEncoder {
     pcm: Vec<i32>,
     seq: u16,
     ssrc: u32,
+    /// Source-timed: the time to play of the next packet (piconet µs)
+    next_play_time: Option<u32>,
+    /// Source-timed: the piconet clock and when it was read (the last
+    /// reading: [`Encoder::link_clock`])
+    clock: Option<(u32, Instant)>,
+    /// Source-timed: how long after it is made a packet plays
+    lead_us: u32,
+    /// Source-timed: since when the times to play are off the clock
+    off_since: Option<Instant>,
     /// The level the quality asks for: fixed, or ABR's start and ceiling
     level: u8,
     abr: Option<Abr>,
@@ -162,8 +191,25 @@ impl AptxAdaptiveEncoder {
         }
         let abr = (config.abr && profile == Profile::Hq).then(Abr::default);
         let frames_per_encode = (sample_rate * ENCODE_MS / 1000) as usize;
+        let source_timed = config.peer.aptxad_source_timed;
+        if source_timed && config.peer.aptxad_link_clock.is_none() {
+            return unsupported("a source-timed sink needs a piconet clock reading".into());
+        }
+        if source_timed {
+            tracing::info!("aptX Adaptive: source-timed (time to play on the piconet clock)");
+        }
         let encoder = AptxAdaptiveEncoder {
-            ssrc: if profile == Profile::Ll { SSRC_LL } else { SSRC_HQ },
+            next_play_time: None,
+            clock: config.peer.aptxad_link_clock.filter(|_| source_timed),
+            lead_us: if profile == Profile::Ll { TTP_LEAD_LL_US } else { TTP_LEAD_HQ_US },
+            off_since: None,
+            ssrc: if source_timed {
+                SSRC_SOURCE_TIMED
+            } else if profile == Profile::Ll {
+                SSRC_LL
+            } else {
+                SSRC_HQ
+            },
             stream,
             channels: config.channels as usize,
             frames_per_encode,
@@ -191,6 +237,42 @@ impl AptxAdaptiveEncoder {
     /// timestamp's low 16 bits)
     fn packet_frames(&self) -> u32 {
         (self.stream.samples_per_packet() / 2) as u32
+    }
+
+    /// Source-timed: the time to play of the packet made at `now`, `clock`
+    /// the piconet clock's reading. The first packet plays the lead after
+    /// `now`, each next one a period after the one before, so the times stay
+    /// as even as the audio. They start over from the clock once they are
+    /// off it for good ([`TTP_RESEED_AFTER`], [`TTP_RESEED_NOW_US`]): half
+    /// the lead gone, or the latency doubled.
+    fn play_time(&mut self, clock: (u32, Instant), now: Instant, period_us: u32) -> u32 {
+        let since_reading = now.saturating_duration_since(clock.1).as_micros() as u32;
+        let due = clock.0.wrapping_add(since_reading).wrapping_add(self.lead_us);
+        let play = match self.next_play_time {
+            None => due,
+            Some(next) => {
+                // Wrapping: both are the low 32 bits of a time
+                let ahead = next.wrapping_sub(due) as i32;
+                let limit = if ahead < 0 { self.lead_us / 2 } else { self.lead_us };
+                if ahead.unsigned_abs() < limit {
+                    self.off_since = None;
+                    next
+                } else if ahead.unsigned_abs() >= TTP_RESEED_NOW_US
+                    || now.saturating_duration_since(*self.off_since.get_or_insert(now)) >= TTP_RESEED_AFTER
+                {
+                    tracing::info!(
+                        "aptX Adaptive: times to play {} ms off the piconet clock, starting over from it",
+                        ahead / 1000
+                    );
+                    self.off_since = None;
+                    due
+                } else {
+                    next
+                }
+            }
+        };
+        self.next_play_time = Some(play.wrapping_add(period_us));
+        play
     }
 
     fn request(&mut self, level: u8, why: std::fmt::Arguments<'_>) {
@@ -251,6 +333,7 @@ impl Encoder for AptxAdaptiveEncoder {
         // The period of the packet this call may emit: a level change takes
         // effect after it
         let frames = self.packet_frames();
+        let period_us = self.stream.row().period_ms * 1000;
         let written = self
             .stream
             .push(&self.pcm, &mut out[RTP_HEADER_LEN..])
@@ -262,9 +345,13 @@ impl Encoder for AptxAdaptiveEncoder {
         h[0] = RTP_V2;
         h[1] = RTP_PAYLOAD_TYPE;
         h[2..4].copy_from_slice(&self.seq.to_be_bytes());
-        // Latency adjustment 0 (the sink corrects drift itself), samples per
-        // channel never 0
-        h[4..8].copy_from_slice(&frames.min(u32::from(u16::MAX)).to_be_bytes());
+        // Host-timed: latency adjustment 0 (the sink corrects drift itself),
+        // samples per channel never 0. Source-timed: the packet's time to play
+        let timestamp = match self.clock {
+            Some(clock) => self.play_time(clock, Instant::now(), period_us),
+            None => frames.min(u32::from(u16::MAX)),
+        };
+        h[4..8].copy_from_slice(&timestamp.to_be_bytes());
         h[8..12].copy_from_slice(&self.ssrc.to_be_bytes());
         self.seq = self.seq.wrapping_add(1);
         Ok(Encoded { bytes: RTP_HEADER_LEN + written, frames: 1 })
@@ -272,6 +359,16 @@ impl Encoder for AptxAdaptiveEncoder {
 
     fn bitrate_kbps(&self) -> u32 {
         self.stream.row().bitrate / 1000
+    }
+
+    fn wants_link_clock(&self) -> bool {
+        self.clock.is_some()
+    }
+
+    fn link_clock(&mut self, reading: (u32, Instant)) {
+        if self.clock.is_some() {
+            self.clock = Some(reading);
+        }
     }
 
     /// One step per call (every 100 ms): down one level while the queue
@@ -409,6 +506,70 @@ mod tests {
         assert!(packets.iter().all(|p| p.len() == 12 + 656 && ts(p) == 576));
         let mobile = AptxAdaptiveEncoder::new(&config(Quality::Mobile, false, false, 2)).unwrap();
         assert_eq!(mobile.bitrate_kbps(), 318);
+    }
+
+    #[test]
+    fn source_timed_packets_play_a_period_apart() {
+        for (quality, step) in [(Quality::High, 12_000), (Quality::LowLatency, 10_000)] {
+            let mut cfg = config(quality, true, true, 2);
+            cfg.peer.aptxad_source_timed = true;
+            assert!(AptxAdaptiveEncoder::new(&cfg).is_err());
+            cfg.peer.aptxad_link_clock = Some((0, std::time::Instant::now()));
+            let mut encoder = AptxAdaptiveEncoder::new(&cfg).unwrap();
+            let packets = run(&mut encoder, &tone(4800, 2));
+            assert!(packets.len() >= 2);
+            assert!(packets.iter().all(|p| p[8..12] == SSRC_SOURCE_TIMED.to_be_bytes()));
+            for pair in packets.windows(2) {
+                assert_eq!(ts(&pair[1]).wrapping_sub(ts(&pair[0])), step);
+            }
+        }
+    }
+
+    #[test]
+    fn source_timed_packets_start_over_from_the_clock_once_they_are_off_it() {
+        let mut cfg = config(Quality::LowLatency, true, true, 2);
+        cfg.peer.aptxad_source_timed = true;
+        let t0 = Instant::now();
+        cfg.peer.aptxad_link_clock = Some((1_000_000, t0));
+        let mut e = AptxAdaptiveEncoder::new(&cfg).unwrap();
+        let ms = Duration::from_millis;
+        let clock = (1_000_000, t0);
+        // The first packet plays the lead (LL: 60 ms) after it is made
+        assert_eq!(e.play_time(clock, t0 + ms(5), 10_000), 1_065_000);
+        assert_eq!(e.play_time(clock, t0 + ms(15), 10_000), 1_075_000);
+        // 100 ms of audio never reached the encoder: the next packets would
+        // play in the past. Kept even for a while (held audio catches up) ...
+        for i in 0..200 {
+            assert_eq!(e.play_time(clock, t0 + ms(125 + 10 * i), 10_000), 1_085_000 + 10_000 * i as u32);
+        }
+        // ... then from the clock again
+        assert_eq!(e.play_time(clock, t0 + ms(2125), 10_000), 3_185_000);
+        assert_eq!(e.play_time(clock, t0 + ms(2135), 10_000), 3_195_000);
+        // Late for a moment, then caught up (here: one long packet): nothing
+        // starts over
+        assert_eq!(e.play_time(clock, t0 + ms(2245), 110_000), 3_205_000);
+        assert!(e.off_since.is_some());
+        assert_eq!(e.play_time(clock, t0 + ms(2255), 10_000), 3_315_000);
+        assert!(e.off_since.is_none());
+        // A later reading replaces the first (drift between the PC's clock
+        // and the controller's); one of another clock (a role change, or
+        // the reading wrapped) starts the times over at once
+        e.next_play_time = None;
+        assert_eq!(e.play_time(clock, t0 + ms(5000), 10_000), 6_060_000);
+        assert!(e.wants_link_clock());
+        e.link_clock((500_000_000, t0 + ms(5000)));
+        assert_eq!(e.play_time(e.clock.unwrap(), t0 + ms(5010), 10_000), 500_070_000);
+        // Where the 32 bits wrap, the times go on
+        e.next_play_time = None;
+        let wrap = (u32::MAX - 30_000, t0);
+        assert_eq!(e.play_time(wrap, t0, 10_000), 29_999);
+        assert_eq!(e.play_time(wrap, t0 + ms(10), 10_000), 39_999);
+        // Host-timed: no clock is asked for
+        cfg.peer.aptxad_source_timed = false;
+        let mut host = AptxAdaptiveEncoder::new(&cfg).unwrap();
+        assert!(!host.wants_link_clock());
+        host.link_clock(clock);
+        assert_eq!(host.clock, None);
     }
 
     #[test]

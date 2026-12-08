@@ -162,7 +162,11 @@ fn main() {
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.extension().is_some_and(|x| x == "c"))
         .filter(|p| !CORE_EXCLUDE.contains(&p.file_name().unwrap().to_str().unwrap()))
-        .map(|p| if p.file_name().is_some_and(|n| n == "hci.c") { patched_hci(&btstack) } else { p })
+        .map(|p| match p.file_name().and_then(|n| n.to_str()) {
+            Some("hci.c") => patched_hci(&btstack),
+            Some("l2cap.c") => patched_l2cap(&btstack),
+            _ => p,
+        })
         .collect();
     core.sort();
     build.files(&core);
@@ -179,6 +183,8 @@ fn main() {
     build.file(patched_att_server(&btstack));
     build.files(CLASSIC.iter().map(|f| match *f {
         "a2dp.c" => patched_a2dp(&btstack),
+        "avdtp.c" => patched_avdtp(&btstack),
+        "avdtp_acceptor.c" => patched_avdtp_acceptor(&btstack),
         "avdtp_initiator.c" => patched_avdtp_initiator(&btstack),
         "avrcp_target.c" => patched_avrcp_target(&btstack),
         "hfp_ag.c" => patched_hfp_ag(&btstack),
@@ -309,6 +315,228 @@ fn patched_hci(btstack: &Path) -> PathBuf {
              build.rs (patched_hci), never created */\n"
         ),
     );
+    patch_hci_media_flush(&mut source);
+    let path = PathBuf::from(env::var("OUT_DIR").unwrap()).join(FILE);
+    std::fs::write(&path, source).unwrap();
+    path
+}
+
+/// Media flush, part of [`patched_hci`]: `bluecaster_enable_media_flush`
+/// sets the controller's automatic flush timeout for the ACL links opened
+/// from then on, so a media packet the radio could not deliver within it is
+/// dropped instead of arriving late (with [`patched_l2cap`] and
+/// [`patched_avdtp`] only the A2DP media channel's packets are flushable).
+///
+/// BTstack sends every classic L2CAP packet non-flushable unless its link
+/// watchdog sets a flush timeout, and then it makes every packet flushable
+/// and drops the link on the first flush. With neither, a stall of the
+/// radio queues the audio of the stall in the controller and delivers it
+/// late in one go; the headphones keep it, and the delay it adds stays
+/// while sound plays (Realme Buds Air 8 Pro: 300 ms before walking away
+/// from the PC, ~755 ms after, with AAC; Windows' own stack does not do it).
+/// Here a flush keeps the link (logged at most once a second), and the
+/// timeout is written only if the controller takes non-flushable packets,
+/// so the signaling, AVRCP and HFP channels are never flushed.
+fn patch_hci_media_flush(source: &mut String) {
+    const FILE: &str = "hci.c";
+    let proto = "static void hci_cis_handle_created(hci_iso_stream_t * iso_stream, uint8_t status);\n";
+    replace_once(
+        source,
+        FILE,
+        proto,
+        &format!(
+            "{proto}/* BlueCaster: patched by btstack-sys build.rs (patch_hci_media_flush) */\n\
+             static bool bluecaster_media_flush;\n\
+             static uint32_t bluecaster_flush_count;\n\
+             static uint32_t bluecaster_flush_logged_ms;\n"
+        ),
+    );
+    let disconnect = "                log_info(\"Flush occurred, disconnect 0x%04x\", handle);\n\
+                      \x20               conn->state = SEND_DISCONNECT;\n";
+    replace_once(
+        source,
+        FILE,
+        disconnect,
+        &format!(
+            "                if (bluecaster_media_flush) {{\n\
+             \x20                   /* BlueCaster: patched by btstack-sys build.rs (patch_hci_media_flush): stale audio */\n\
+             \x20                   /* dropped by the controller, the link stays */\n\
+             \x20                   bluecaster_flush_count++;\n\
+             \x20                   uint32_t bluecaster_now = btstack_run_loop_get_time_ms();\n\
+             \x20                   if ((bluecaster_flush_logged_ms == 0u) || ((bluecaster_now - bluecaster_flush_logged_ms) >= 1000u)) {{\n\
+             \x20                       bluecaster_flush_logged_ms = bluecaster_now;\n\
+             \x20                       log_info(\"BlueCaster: the controller dropped stale audio on 0x%04x (%u packet(s) so far)\",\n\
+             \x20                           handle, (unsigned int) bluecaster_flush_count);\n\
+             \x20                   }}\n\
+             \x20                   break;\n\
+             \x20               }}\n\
+             {disconnect}"
+        ),
+    );
+    replace_once(
+        source,
+        FILE,
+        "if (hci_stack->automatic_flush_timeout != 0){",
+        "if ((hci_stack->automatic_flush_timeout != 0)\n\
+         \x20                       && (!bluecaster_media_flush || hci_non_flushable_packet_boundary_flag_supported())){ \
+         /* BlueCaster: patched by btstack-sys build.rs (patch_hci_media_flush) */",
+    );
+    let watchdog = "void gap_enable_link_watchdog(uint16_t timeout_ms){\n";
+    replace_once(
+        source,
+        FILE,
+        watchdog,
+        &format!(
+            "/* BlueCaster: patched by btstack-sys build.rs (patch_hci_media_flush) */\n\
+             void bluecaster_enable_media_flush(uint16_t timeout_ms){{\n\
+             \x20   hci_stack->automatic_flush_timeout = btstack_min(timeout_ms, 1279) * 8 / 5; // divide by 0.625\n\
+             \x20   bluecaster_media_flush = timeout_ms != 0u;\n\
+             \x20   bluecaster_flush_count = 0;\n\
+             \x20   bluecaster_flush_logged_ms = 0;\n\
+             }}\n\
+             bool bluecaster_media_flush_enabled(void){{\n\
+             \x20   return bluecaster_media_flush;\n\
+             }}\n\
+             uint32_t bluecaster_flush_occurred_count(void){{\n\
+             \x20   return bluecaster_flush_count;\n\
+             }}\n\
+             {watchdog}"
+        ),
+    );
+}
+
+/// Media flush, part of [`patched_l2cap`]: flushable packets on the channels
+/// BlueCaster names (see [`patch_hci_media_flush`]).
+///
+/// With media flush on, the classic packet boundary flag is "non-flushable"
+/// (0x00) for every channel but those marked with
+/// `bluecaster_l2cap_set_flushable` (the A2DP media channel, by
+/// [`patched_avdtp`]), which go out "automatically flushable" (0x02). A
+/// channel is unmarked when it is freed, so a reused CID starts plain.
+fn patch_l2cap_media_flush(source: &mut String) {
+    const FILE: &str = "l2cap.c";
+    replace_once(
+        source,
+        FILE,
+        "static uint8_t l2cap_classic_packet_boundary_flag(void){\n\
+         \x20   return (hci_non_flushable_packet_boundary_flag_supported() && (hci_automatic_flush_timeout() == 0)) ? 0x00 \
+         : 0x02;\n\
+         }\n",
+        "/* BlueCaster: patched by btstack-sys build.rs (patched_l2cap) */\n\
+         bool bluecaster_media_flush_enabled(void);\n\
+         #define BLUECASTER_FLUSHABLE_CIDS 8\n\
+         static uint16_t bluecaster_flushable_cids[BLUECASTER_FLUSHABLE_CIDS];\n\
+         void bluecaster_l2cap_set_flushable(uint16_t local_cid, bool flushable){\n\
+         \x20   int i;\n\
+         \x20   if (local_cid == 0) return;\n\
+         \x20   for (i = 0; i < BLUECASTER_FLUSHABLE_CIDS; i++){\n\
+         \x20       if (bluecaster_flushable_cids[i] == local_cid){\n\
+         \x20           if (!flushable) bluecaster_flushable_cids[i] = 0;\n\
+         \x20           return;\n\
+         \x20       }\n\
+         \x20   }\n\
+         \x20   if (!flushable) return;\n\
+         \x20   for (i = 0; i < BLUECASTER_FLUSHABLE_CIDS; i++){\n\
+         \x20       if (bluecaster_flushable_cids[i] == 0){\n\
+         \x20           bluecaster_flushable_cids[i] = local_cid;\n\
+         \x20           log_info(\"BlueCaster: L2CAP cid 0x%04x sends flushable packets (media flush %u)\", local_cid,\n\
+         \x20               (unsigned int) bluecaster_media_flush_enabled());\n\
+         \x20           return;\n\
+         \x20       }\n\
+         \x20   }\n\
+         }\n\
+         static bool bluecaster_l2cap_is_flushable(uint16_t local_cid){\n\
+         \x20   int i;\n\
+         \x20   for (i = 0; i < BLUECASTER_FLUSHABLE_CIDS; i++){\n\
+         \x20       if ((local_cid != 0) && (bluecaster_flushable_cids[i] == local_cid)) return true;\n\
+         \x20   }\n\
+         \x20   return false;\n\
+         }\n\
+         static uint8_t l2cap_classic_packet_boundary_flag(void){\n\
+         \x20   if (bluecaster_media_flush_enabled()){\n\
+         \x20       // only the channels marked flushable may be flushed\n\
+         \x20       return hci_non_flushable_packet_boundary_flag_supported() ? 0x00 : 0x02;\n\
+         \x20   }\n\
+         \x20   return (hci_non_flushable_packet_boundary_flag_supported() && (hci_automatic_flush_timeout() == 0)) ? 0x00 \
+         : 0x02;\n\
+         }\n\
+         static uint8_t bluecaster_l2cap_packet_boundary_flag(uint16_t local_cid){\n\
+         \x20   if (bluecaster_media_flush_enabled() && bluecaster_l2cap_is_flushable(local_cid)){\n\
+         \x20       return 0x02;\n\
+         \x20   }\n\
+         \x20   return l2cap_classic_packet_boundary_flag();\n\
+         }\n",
+    );
+    replace_once(
+        source,
+        FILE,
+        "    uint8_t packet_boundary_flag = l2cap_classic_packet_boundary_flag();\n",
+        "    uint8_t packet_boundary_flag = bluecaster_l2cap_packet_boundary_flag(channel->local_cid); /* BlueCaster */\n",
+    );
+    let free = "static void l2cap_free_channel_entry(l2cap_channel_t * channel){\n";
+    replace_once(
+        source,
+        FILE,
+        free,
+        &format!(
+            "{free}    bluecaster_l2cap_set_flushable(channel->local_cid, false); /* BlueCaster: patched_l2cap */\n"
+        ),
+    );
+}
+
+/// src/classic/avdtp.c marking the A2DP media channel flushable when it
+/// opens, written to OUT_DIR (see [`patch_hci_media_flush`])
+fn patched_avdtp(btstack: &Path) -> PathBuf {
+    const FILE: &str = "avdtp.c";
+    let mut source = std::fs::read_to_string(btstack.join("src/classic").join(FILE)).unwrap().replace("\r\n", "\n");
+    let include = "#include \"classic/sdp_util.h\"\n";
+    replace_once(
+        &mut source,
+        FILE,
+        include,
+        &format!(
+            "{include}/* BlueCaster: patched by btstack-sys build.rs (patched_avdtp) */\n\
+             void bluecaster_l2cap_set_flushable(uint16_t local_cid, bool flushable);\n"
+        ),
+    );
+    let opened = "stream_endpoint->l2cap_media_cid = l2cap_event_channel_opened_get_local_cid(packet);";
+    replace_once(
+        &mut source,
+        FILE,
+        opened,
+        &format!("{opened} bluecaster_l2cap_set_flushable(stream_endpoint->l2cap_media_cid, true); /* BlueCaster */"),
+    );
+    let path = PathBuf::from(env::var("OUT_DIR").unwrap()).join(FILE);
+    std::fs::write(&path, source).unwrap();
+    path
+}
+
+/// l2cap.c with an outgoing SDP channel that asks for authentication and
+/// encryption first when the shim says so (`bluecaster_secure_sdp_to`): a
+/// connect then authenticates before its SDP query, as Windows does (issue
+/// #602). BTstack's own switch for this is global and cannot be turned off.
+/// Also flushable media packets ([`patch_l2cap_media_flush`]).
+fn patched_l2cap(btstack: &Path) -> PathBuf {
+    const FILE: &str = "l2cap.c";
+    let mut source = std::fs::read_to_string(btstack.join("src").join(FILE)).unwrap().replace("\r\n", "\n");
+    let proto = "static int l2cap_security_level_0_allowed_for_PSM(uint16_t psm);\n";
+    replace_once(
+        &mut source,
+        FILE,
+        proto,
+        &format!("{proto}int bluecaster_secure_sdp_to(const uint8_t * address, uint16_t psm);\n"),
+    );
+    replace_once(
+        &mut source,
+        FILE,
+        "\tconst gap_security_level_t security_level = l2cap_security_level_0_allowed_for_PSM(psm) ? LEVEL_0 : \
+         gap_get_security_level();\n\tlog_info(\"create channel addr",
+        "\t/* BlueCaster: patched by btstack-sys build.rs (patched_l2cap) */\n\
+         \tconst gap_security_level_t security_level = (l2cap_security_level_0_allowed_for_PSM(psm)\n\
+         \t    && !bluecaster_secure_sdp_to(address, psm)) ? LEVEL_0 : gap_get_security_level();\n\
+         \tlog_info(\"create channel addr",
+    );
+    patch_l2cap_media_flush(&mut source);
     let path = PathBuf::from(env::var("OUT_DIR").unwrap()).join(FILE);
     std::fs::write(&path, source).unwrap();
     path
@@ -346,6 +574,38 @@ fn patched_realtek(btstack: &Path) -> PathBuf {
 fn replace_n(source: &mut String, file: &str, from: &str, to: &str, n: usize) {
     assert_eq!(source.matches(from).count(), n, "{file} patch: `{from}` not found {n} time(s) (BTstack changed?)");
     *source = source.replace(from, to);
+}
+
+/// src/classic/avdtp_acceptor.c with its answer to a headset's stream
+/// endpoint discovery sized for every endpoint, written to OUT_DIR.
+///
+/// BTstack 1.8.3 builds that answer in a buffer on the stack for
+/// AVDTP_MAX_NUM_SEPS (10) endpoints and writes all the local ones into it
+/// without a bounds check. BlueCaster registers 12 (btstack_config.h): a
+/// headset that opens the A2DP connection itself and asks for them made the
+/// process end with a stack buffer overrun. The buffer holds 62 here, every
+/// SEID there is (0x01 - 0x3E), and the loop stops at its end.
+fn patched_avdtp_acceptor(btstack: &Path) -> PathBuf {
+    const FILE: &str = "avdtp_acceptor.c";
+    // LF patterns: a checkout with core.autocrlf (CI) has CRLF
+    let mut source = std::fs::read_to_string(btstack.join("src/classic").join(FILE)).unwrap().replace("\r\n", "\n");
+    replace_once(
+        &mut source,
+        FILE,
+        "    uint8_t command[2+2*AVDTP_MAX_NUM_SEPS];\n",
+        "    /* BlueCaster: patched by btstack-sys build.rs (patched_avdtp_acceptor) */\n\
+         \x20   uint8_t command[2+2*62];\n",
+    );
+    replace_once(
+        &mut source,
+        FILE,
+        "        command[pos++] = (stream_endpoint->sep.seid << 2) | (stream_endpoint->sep.in_use<<1);\n",
+        "        if ((pos + 2) > (int) sizeof(command)) break;\n\
+         \x20       command[pos++] = (stream_endpoint->sep.seid << 2) | (stream_endpoint->sep.in_use<<1);\n",
+    );
+    let path = PathBuf::from(env::var("OUT_DIR").unwrap()).join(FILE);
+    std::fs::write(&path, source).unwrap();
+    path
 }
 
 /// src/classic/avdtp_initiator.c taking only the response to the command it

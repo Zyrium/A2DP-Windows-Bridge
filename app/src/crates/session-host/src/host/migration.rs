@@ -10,6 +10,10 @@
 //!
 //! Only what [`Item`] names crosses: the request has no paths, and the
 //! agent cannot offer anything else (an unknown item fails to decode).
+//! The LE bonds of each adapter follow in a second request
+//! ([`Request::CollectAdapterLeBonds`]): the same kind of file as
+//! [`Item::LeBonds`], one per adapter, named by the adapter's address
+//! alone ([`AdapterLeBonds`]).
 //! The keyboard and mouse list and the feature's state are not on the list
 //! on purpose: a user-level process must not be able to add a keyboard to
 //! the service. Neither are inputs of the elevated helpers or firmware.
@@ -112,6 +116,40 @@ impl Item {
 pub enum Request {
     /// Reply: `Vec<Entry>`, one per [`Item::ALL`]
     Collect,
+    /// Reply: `Vec<AdapterLeBonds>`, at most [`MAX_ADAPTER_LE_BONDS`]
+    CollectAdapterLeBonds,
+}
+
+/// The most adapters' LE bonds files the move takes. Together they fit one
+/// frame (ipc::MAX_FRAME) as hex.
+pub const MAX_ADAPTER_LE_BONDS: usize = 8;
+
+/// The LE bonds of one adapter (`pairing/le_audio_bonds_<adapter>.tlv`,
+/// bt_host::le_bond_file::adapter_file), checked and encrypted as
+/// [`Item::LeBonds`]. The one part of the move that is not a fixed list:
+/// the adapter's address is all the agent chooses, and it must be one
+/// ([`adapter_address`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdapterLeBonds {
+    /// The adapter's address as in the file's name: 12 hex digits
+    pub adapter: String,
+    #[serde(flatten)]
+    pub found: Found,
+}
+
+/// The address `adapter` names; None unless it is 12 hex digits
+pub fn adapter_address(adapter: &str) -> Option<[u8; 6]> {
+    if adapter.len() != 12 {
+        return None;
+    }
+    from_hex(adapter)?.try_into().ok()
+}
+
+/// The adapter of a bonds file's name (`le_audio_bonds_<12 hex digits>.tlv`,
+/// in upper case); None for any other name
+pub fn adapter_of_le_bonds_file(name: &str) -> Option<String> {
+    let adapter = name.strip_prefix("le_audio_bonds_")?.strip_suffix(".tlv")?;
+    adapter_address(adapter).map(|_| adapter.to_ascii_uppercase())
 }
 
 /// What the agent found for one item
@@ -175,11 +213,17 @@ pub fn from_hex(hex: &str) -> Option<Vec<u8>> {
 pub trait MigrationHost {
     /// The user's data of the fixed list. Err: no agent, or it failed.
     fn migration_collect(&self) -> Result<Vec<Entry>, crate::HostError>;
+    /// The user's LE bonds of each adapter. Err: no agent, or it failed.
+    fn migration_collect_adapter_le_bonds(&self) -> Result<Vec<AdapterLeBonds>, crate::HostError>;
 }
 
 impl MigrationHost for LocalHost {
     /// In-process there is no other folder to move from
     fn migration_collect(&self) -> Result<Vec<Entry>, crate::HostError> {
+        Ok(Vec::new())
+    }
+
+    fn migration_collect_adapter_le_bonds(&self) -> Result<Vec<AdapterLeBonds>, crate::HostError> {
         Ok(Vec::new())
     }
 }
@@ -188,11 +232,21 @@ impl MigrationHost for RemoteHost {
     fn migration_collect(&self) -> Result<Vec<Entry>, crate::HostError> {
         self.call(GROUP, &Request::Collect)
     }
+
+    fn migration_collect_adapter_le_bonds(&self) -> Result<Vec<AdapterLeBonds>, crate::HostError> {
+        self.call(GROUP, &Request::CollectAdapterLeBonds)
+    }
 }
 
 /// [`MigrationHost::migration_collect`] of this process's host
 pub fn collect() -> Result<Vec<Entry>, crate::HostError> {
     crate::host().migration_collect()
+}
+
+/// [`MigrationHost::migration_collect_adapter_le_bonds`] of this process's
+/// host
+pub fn collect_adapter_le_bonds() -> Result<Vec<AdapterLeBonds>, crate::HostError> {
+    crate::host().migration_collect_adapter_le_bonds()
 }
 
 #[cfg(test)]
@@ -224,5 +278,31 @@ mod tests {
         assert!(!format!("{e:?}").contains("0a0b"));
         // Something not on the list does not decode
         assert!(serde_json::from_str::<Entry>(r#"{"item":"hid_devices","state":"missing"}"#).is_err());
+    }
+
+    #[test]
+    fn an_adapters_bonds_are_named_by_its_address_only() {
+        let total = MAX_ADAPTER_LE_BONDS * (Item::LeBonds.max_bytes() * 2 + 64);
+        assert!(total < ipc::MAX_FRAME, "{total}");
+        assert_eq!(adapter_address("A1B2C3D4E5F6"), Some([0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6]));
+        for bad in ["", "A1B2C3D4E5", "A1B2C3D4E5F6A7", "A1B2C3D4E5FX", "..\\..\\x.tlv", "A1:B2:C3:D4:"] {
+            assert_eq!(adapter_address(bad), None, "{bad}");
+        }
+        assert_eq!(adapter_of_le_bonds_file("le_audio_bonds_a1b2c3d4e5f6.tlv").as_deref(), Some("A1B2C3D4E5F6"));
+        for other in [
+            "le_audio_bonds.tlv",
+            "le_audio_bonds_A1B2C3D4E5F6.tmp",
+            "le_audio_bonds_A1B2.tlv",
+            "le_audio_bonds_A1B2C3D4E5FX.tlv",
+            "le_audio_csip.txt",
+        ] {
+            assert_eq!(adapter_of_le_bonds_file(other), None, "{other}");
+        }
+        // The shape on the wire; the content never in Debug
+        let b = AdapterLeBonds { adapter: "A1B2C3D4E5F6".into(), found: Found::Data { hex: "0a0b".into() } };
+        let json = serde_json::to_string(&b).unwrap();
+        assert_eq!(json, r#"{"adapter":"A1B2C3D4E5F6","state":"data","hex":"0a0b"}"#);
+        assert_eq!(serde_json::from_str::<AdapterLeBonds>(&json).unwrap(), b);
+        assert!(!format!("{b:?}").contains("0a0b"));
     }
 }

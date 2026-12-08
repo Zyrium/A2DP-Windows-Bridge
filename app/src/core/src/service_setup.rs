@@ -652,6 +652,17 @@ impl Setup<'_> {
             (self.say)("the service was stopped");
         }
         let (committed, made) = self.copy(&sources)?;
+        // Added again over an earlier service's data: the user's files
+        // since then replace it (before the service starts and reads it)
+        if existing.is_none()
+            && let Some(d) = &self.data
+        {
+            match bluecaster_core::service_data::move_again(d) {
+                Ok(true) => (self.say)("the user's data will be copied again"),
+                Ok(false) => {}
+                Err(e) => (self.say)(&format!("the earlier data stays: {}", io_kind(&e))),
+            }
+        }
         let wanted = self.command_line();
         let registered = match &existing {
             None => self.scm.create(&crate::service_host::install_config(&self.core())).map(|()| true),
@@ -1283,6 +1294,26 @@ mod tests {
         // Again, with the data: nothing installed is fine
         s.remove(true).unwrap();
         assert!(!d.data().exists());
+    }
+
+    #[test]
+    fn added_again_over_kept_data_the_users_files_are_copied_again() {
+        let d = Dirs::new("readd");
+        let scm = FakeScm::default();
+        let v = FakeVerifier(Signature::Unsigned);
+        let marker = d.data().join(bluecaster_core::service_data::MARKER);
+        std::fs::create_dir_all(d.data()).unwrap();
+        std::fs::write(&marker, "{}").unwrap();
+        // Installed over a running service: its data stays as it is
+        *scm.command_line.borrow_mut() = Some("old".into());
+        setup(&d, &scm, &v, Policy::Unchecked).install().unwrap();
+        assert!(marker.exists());
+        // Removed without its data, then added again: copied again
+        let s = setup(&d, &scm, &v, Policy::Unchecked);
+        s.remove(false).unwrap();
+        s.install().unwrap();
+        assert!(!marker.exists());
+        assert!(d.data().join(bluecaster_core::service_data::PENDING).exists());
     }
 
     #[test]

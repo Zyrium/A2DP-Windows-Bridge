@@ -1,5 +1,5 @@
 name: Chip report
-description: An adapter BlueCaster cannot use yet (MediaTek, Qualcomm, …) — what its chip says, for whoever adds support
+description: What your adapter's chip says, whether BlueCaster works with it or not (MediaTek, Qualcomm, …)
 labels: ["chip support"]
 body:
   - type: markdown
@@ -7,6 +7,17 @@ body:
       value: |
         Thanks! This report is what a contributor needs to add support for your adapter's chip ([Adding Chip Support](https://seiyafunaokajp.github.io/BlueCaster/chip-support)).
         After **Read chip info** (Adapters screen, developer mode), **Report on GitHub** fills in most of this form, usually including the probe report.
+
+  - type: dropdown
+    id: result
+    attributes:
+      label: Does BlueCaster work with this adapter?
+      options:
+        - "Yes, it works (a confirmation)"
+        - "Partly: it connects, but with problems"
+        - "No: BlueCaster cannot use it"
+    validations:
+      required: true
 
   - type: input
     id: version
@@ -51,5 +62,5 @@ body:
   - type: textarea
     id: notes
     attributes:
-      label: Anything else
-      description: Does Windows' own Bluetooth work with it? The vendor's driver version (Device Manager), anything you tried.
+      label: What happens
+      description: "If it fails: the error message or what goes wrong. If it works: the headphones and codec you used. Also helpful: the vendor's driver version (Device Manager) and whether Windows' own Bluetooth works with it."

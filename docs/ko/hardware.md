@@ -8,9 +8,17 @@ nav_order: 2.5
 # 검증된 하드웨어
 {: .no_toc }
 
-BlueCaster에서 사용해 본 어댑터와 헤드폰입니다. 관리자가 직접 테스트한 결과와 이슈에 올라온 사용자 보고를 정리했습니다. ✅ 작동 · ⚠️ 제한이 있거나 일부만 작동 · ❌ 작동하지 않음 · ❓ 확인되지 않음.
+BlueCaster에서 사용해 본 어댑터와 헤드폰입니다. 관리자의 테스트 결과와 사용자 보고를 정리했습니다.
 
-다른 하드웨어로 BlueCaster를 사용해 보셨나요? [이슈](https://github.com/SeiyaFunaokaJP/BlueCaster/issues)(코덱은 [#11](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/11))로 알려 주세요. 이때 **진단 > 진단 정보 복사**로 복사한 텍스트를 붙여 주세요. 어댑터, 코덱, 비트레이트가 들어 있습니다.
+| 표시 | 의미 |
+|:--|:--|
+| ✅ | 작동 |
+| ⚠️ | 제한이 있거나 일부만 작동 |
+| ❌ | 작동하지 않음 |
+| ❓ | 확인되지 않음 |
+
+{: .note }
+다른 하드웨어를 사용해 보셨나요? [이슈](https://github.com/SeiyaFunaokaJP/BlueCaster/issues)(코덱은 [#11](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/11))로 알려 주세요. **진단 > 진단 정보 복사**로 복사한 텍스트도 붙여 주세요.
 
 ## 목차
 {: .no_toc .text-delta }
@@ -22,49 +30,49 @@ BlueCaster에서 사용해 본 어댑터와 헤드폰입니다. 관리자가 직
 
 | 어댑터 | 칩 | USB ID | 종류 | 결과 | 참고 | 출처 |
 |:--|:--|:--|:--|:--|:--|:--|
-| TP-Link UB500 | Realtek RTL8761BU | 2357:0604 | USB 동글 | ✅ 가장 많이 테스트됨 | 펌웨어 `rtl8761bu`. LE Audio 미지원(등시성 채널 없음) | 관리자; [#84](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/84), [#87](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/87) |
-| 범용 RTL8761B 동글 | Realtek RTL8761BU | 0BDA:A729 | USB 동글 | ✅ | 펌웨어 `rtl8761bu`. 2.0.2부터 자동 감지(이전 버전은 칩으로 RTL8761BU를 선택). LE Audio 미지원 | [#66](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/66), [#86](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/86) |
-| 노트북 내장 Realtek RTL8852BE | Realtek RTL8852BU | 0BDA:4853 | 내장 | ✅ | 펌웨어 `rtl8852bu`, 2.0.2-beta.1부터 인식. BlueCaster가 사용하는 동안에는 Windows에서 Bluetooth를 쓸 수 없음 | [#81](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/81) |
-| ASUS BT400 | Broadcom BCM20702 | 0B05:17CB | USB 동글 | ✅ | ROM 펌웨어로 작동해 파일이 필요 없음. v1(1.0.12–1.0.17)에서 보고 | [#18](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/18), [#27](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/27), [#30](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/30) |
-| "Realtek Bluetooth 6.0" 동글 | Realtek RTL8761B | 0BDA:A760 | USB 동글 | ✅ | 아직 자동 감지되지 않음(LMP 서브버전 0x8761). LE Audio 미지원 | [#208](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/208) |
+| TP-Link UB500 | Realtek RTL8761BU | 2357:0604 | USB 동글 | ✅ 가장 많이 테스트됨 | 펌웨어 `rtl8761bu`. LE Audio 미지원 | 관리자; [#84](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/84), [#87](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/87) |
+| 범용 RTL8761B 동글 | Realtek RTL8761BU | 0BDA:A729 | USB 동글 | ✅ | 펌웨어 `rtl8761bu`. LE Audio 미지원 | [#66](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/66), [#86](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/86) |
+| 노트북 내장 Realtek RTL8852BE | Realtek RTL8852BU | 0BDA:4853 | 내장 | ✅ | 펌웨어 `rtl8852bu` | [#81](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/81) |
+| ASUS BT400 | Broadcom BCM20702 | 0B05:17CB | USB 동글 | ✅ | 펌웨어 파일 불필요 | [#18](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/18), [#27](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/27), [#30](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/30) |
+| ASUS USB-BT600 | Realtek | 0B05:1D70 | USB 동글 | ✅ | LE Audio와 Auracast(동시에 최대 2개 브로드캐스트) | [#498](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/498) |
+| ASUS USB-BT540 | Realtek | 0B05:1BEF | USB 동글 | ✅ | LE Audio(마이크 포함) | [#498](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/498) |
+| "Realtek Bluetooth 6.0" 동글 | Realtek RTL8761B | 0BDA:A760 | USB 동글 | ✅ | 아직 자동 감지되지 않음. LE Audio 미지원 | [#208](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/208) |
 | CSR8510 A10 동글 | CSR8510 | 0A12:0001 | USB 동글 | ✅ | 펌웨어 파일 불필요 | [#32](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/32) |
-| Intel AX211 (내장 Wi-Fi / Bluetooth 카드) | Intel AX211 (TLV 부트로더) | 8087:0033 | 내장 | ✅ | linux-firmware `intel/`의 펌웨어를 부트로더 상태에서 1.5–1.7초 만에 로드: `ibt-0180-0041`(variant 0x1B) 또는 `ibt-1040-0041`(variant 0x19). 어느 파일인지는 로그에 표시됨. 페어링, AAC, LDAC 작동. BlueCaster가 사용하는 동안에는 Windows에서 Bluetooth를 쓸 수 없음 | [#261](https://github.com/SeiyaFunaokaJP/BlueCaster/pull/261), [#237](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/237) |
-| Intel AX200 (내장 Wi-Fi / Bluetooth 카드) | Intel AX200 | 8087:0029 | 내장 | ✅ | 보고 당시 펌웨어가 이미 실행 중이어서 파일을 로드하지 않음. LHDC V5 1000 kbps / 192 kHz 작동. BlueCaster가 사용하는 동안에는 Windows에서 Bluetooth를 쓸 수 없음 | [#237](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/237) |
-| MediaTek MT7925 (내장 Wi-Fi / Bluetooth 카드) | MediaTek MT7925 | 0E8D:7925 | 내장 | ✅ | 펌웨어는 MediaTek의 Windows 드라이버에서 읽음. A2DP 작동. LE Audio(실험적)는 일부 테스트에서만 재생되었고 아직 안정적으로 작동하지 않음 | [#86](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/86) |
-| MediaTek MT7921 (내장 Wi-Fi / Bluetooth 카드) | MediaTek MT7921 | 13D3:3606 | 내장 | ✅ | – | [#432](https://github.com/SeiyaFunaokaJP/BlueCaster/pull/432) |
-| "MA530" 어댑터 | 알 수 없음 | – | USB 동글 | ✅ | v1.0.9에서 보고 | [#3](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/3), [#9](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/9) |
-| UGREEN Bluetooth 5.4 및 6.0 동글 | 알 수 없음 | – | USB 동글 | ✅ | 2.0.1에서 보고 | [#11](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/11#issuecomment-6563908711) |
+| Intel AX211 | Intel AX211 | 8087:0033 | 내장 | ✅ | AAC와 LDAC. 펌웨어는 linux-firmware `intel/`의 `ibt-0180-0041` 또는 `ibt-1040-0041`(로그에 파일 이름 표시) | [#261](https://github.com/SeiyaFunaokaJP/BlueCaster/pull/261), [#237](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/237) |
+| Intel AX200 | Intel AX200 | 8087:0029 | 내장 | ✅ | LHDC V5 1000 kbps / 192 kHz | [#237](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/237) |
+| Intel Wireless-AC 9560 (9560NGW R) | Intel 9560 | 8087:0AAA | 내장 | ✅ | – | [#602](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/602) |
+| MediaTek MT7925 | MediaTek MT7925 | 0E8D:7925 | 내장 | ✅ | 펌웨어는 MediaTek의 Windows 드라이버에서 읽음. LE Audio는 아직 불안정 | [#86](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/86) |
+| MediaTek MT7921 | MediaTek MT7921 | 13D3:3606 | 내장 | ✅ | – | [#432](https://github.com/SeiyaFunaokaJP/BlueCaster/pull/432) |
+| "MA530" 어댑터 | 알 수 없음 | – | USB 동글 | ✅ | – | [#3](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/3), [#9](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/9) |
+| UGREEN Bluetooth 5.4 및 6.0 동글 | 알 수 없음 | – | USB 동글 | ✅ | – | [#11](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/11#issuecomment-6563908711) |
 
-Qualcomm 어댑터는 아직 보고가 없습니다. 어떻게 작동할지는 [권장 어댑터](setup#adapters)를 참고하세요.
+BlueCaster가 내장 어댑터를 사용하는 동안에는 Windows에서 Bluetooth를 쓸 수 없습니다. Qualcomm 어댑터는 아직 보고가 없습니다. [권장 어댑터](setup#adapters)를 참고하세요.
 
-## 헤드폰
+## 헤드폰 {#headphones}
 
 | 헤드폰 | 어댑터 | 코덱 | 참고 | 버전 | 출처 |
 |:--|:--|:--|:--|:--|:--|
 | Sony WH-1000XM4 | TP-Link UB500 | ✅ LDAC 990 kbps(최대 96 kHz) · ✅ AAC · ✅ SBC · ✅ SBC XQ 552 kbps | 이 모델은 aptX 미지원. 멀티포인트를 켜면 LDAC을 쓸 수 없음 | 1.0 – 2.0 | 관리자 |
 | Sony WH-1000XM4 | ASUS BT400 | ✅ LDAC 990 kbps, 48 kHz / 24비트 | Windows 10 22H2 | 1.0.12, 1.0.15 | [#18](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/18), [#27](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/27) |
-| Sony WH-1000XM6 | 내장 RTL8852BU | ✅ LDAC 990 kbps, 48 kHz / 24비트(5분, 손실 패킷 0) | 헤드폰의 LE Audio는 끈 상태. 처음 연결할 때는 페어링 모드가 필요 | 2.0.1, 2.0.2-beta.1 | [#81](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/81) |
+| Sony WH-1000XM6 | 내장 RTL8852BU | ✅ LDAC 990 kbps, 48 kHz / 24비트(5분간 손실 패킷 없음) | 헤드폰의 LE Audio를 끄세요. 처음 연결할 때는 페어링 모드를 사용하세요 | 2.0.1, 2.0.2-beta.1 | [#81](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/81) |
+| Sony ULT WEAR (WH-ULT900N) | 내장 Intel 9560 | ✅ LDAC 990 kbps, 48 kHz / 24비트 | ABR 끔 | 3.0.5-beta.10 | [#602](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/602) |
+| Samsung Galaxy Buds 2 | 내장 Intel AX211 | ✅ SSC 192 kbps, 48 kHz / 24비트 · ✅ AAC · ✅ SBC | 이어폰이 96 kHz 모드를 알리지 않음 | 3.0.5-beta.11 | [#700](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/700) |
 | EarFun Air Pro 4+ | RTL8761B (0BDA:A729) | ✅ LDAC · ✅ AAC · ✅ SBC · ✅ SBC XQ · ✅ aptX · ✅ aptX Adaptive | | 2.0.2-beta.1, 2.0.2-beta.6 | [#86](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/86) |
-| Grado GW100x | "MA530" | ✅ aptX | aptX Adaptive도 지원. 1.0.9에는 aptX Adaptive 인코더가 없어 기본 aptX로 전송함(이 모델에서 aptX Adaptive는 아직 시험하지 않음) | 1.0.9 | [#9](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/9) |
-| LHDC V5 헤드폰 (모델 미상) | RTL8761B | ✅ LHDC V5 1000 kbps / 192 kHz | 헤드폰 앱에서 192 kHz 모드로 설정. 96 kHz 모드에서는 400 kbps까지만 받음 | 1.1.1-beta.1 | [#50](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/50) |
-| OPPO Enco Free4 | Intel AX200 | ✅ LHDC V5 1000 kbps / 192 kHz(10분, 손실 패킷 0) | Hi-Res 요청 전에는 앱에서 Hi-Res를 켜도 최대 48 kHz, 400 kbps만 제공함. BlueCaster가 Hi-Res를 요청하고 다시 연결하면 비트레이트 제한 없이 최대 192 kHz를 제공함. 2.0.2-beta.18의 1회 요청 방식은 이 이어폰에서 아직 확인되지 않음 | 2.0.2-beta.17 | [#237](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/237) |
-| OPPO Enco X4 | Intel AX211 | ⚠️ LHDC V5 1000 kbps | 앱에서 Hi-Res를 켜면 비트레이트 제한 없이 최대 192 kHz를 제공해 BlueCaster가 요청할 필요가 없었음. 이 연결에서는 1000 kbps일 때 패킷이 누락됨(79개 채널 중 20개만 사용 가능, 근처 Wi-Fi 때문일 가능성이 높음). Standard 500 kbps는 아직 장시간 확인하지 않음 | 2.0.2-beta.18 | [#237](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/237) |
+| Grado GW100x | "MA530" | ✅ aptX | aptX Adaptive는 아직 시험하지 않음 | 1.0.9 | [#9](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/9) |
+| LHDC V5 헤드폰 (모델 미상) | RTL8761B | ✅ LHDC V5 1000 kbps / 192 kHz | 헤드폰 앱에서 192 kHz 모드로 설정하세요. 96 kHz 모드에서는 400 kbps까지만 받음 | 1.1.1-beta.1 | [#50](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/50) |
+| OPPO Enco Free4 | Intel AX200 | ✅ LHDC V5 1000 kbps / 192 kHz(10분간 손실 패킷 없음) | BlueCaster가 Hi-Res를 켜고 다시 연결함. Hi-Res가 없으면 이어폰이 48 kHz, 400 kbps까지만 허용 | 2.0.2-beta.17 | [#237](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/237) |
+| OPPO Enco X4 | Intel AX211 | ⚠️ LHDC V5 1000 kbps | 이어폰 앱에서 Hi-Res를 켜세요. 1000 kbps에서 패킷이 누락됨(근처 Wi-Fi 때문일 가능성이 높음) | 2.0.2-beta.18 | [#237](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/237) |
 | JBL Tune 510BT | TP-Link UB500 | ✅ SBC · ⚠️ AAC (무음) | AAC 수정([#89](https://github.com/SeiyaFunaokaJP/BlueCaster/pull/89))은 이 모델에서 아직 확인되지 않음 | 2.0.1 | [#43](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/43), [#84](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/84), [#87](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/87) |
-| Huawei FreeBuds Pro 4 | ASUS BT400 | ✅ AAC 256 kbps · ❓ LDAC | 1.0.16에서는 SBC와 AAC만 제공함. 현재 버전은 LDAC을 선택하면(자동 선택 끔) 이어폰을 "음질 우선" 모드로 바꾸고 다시 연결하며, 그래도 LDAC을 제공하지 않으면 원래 모드로 되돌림. 이 이어폰에서는 아직 확인되지 않음. L2HC는 독자 코덱 | 1.0.16 | [#30](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/30) |
-| Huawei FreeBuds 5i | RTL8761B (0BDA:A760) | ✅ LDAC 990 / 660 kbps · ✅ AAC 256 kbps · ✅ SBC | 일부 연결에서만 LDAC을 제공함. BlueCaster가 지원하지 않는 Huawei 코덱(0x027D/0x4C36)도 제공 | 2.0.1 | [#208](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/208) |
-| Huawei FreeBuds Neo | RTL8761B (0BDA:A760) | ✅ LDAC 990 kbps · ✅ AAC 256 kbps · ✅ SBC | 2.0.1에서는 SBC와 AAC만 제공함. 2.0.2-beta.13에서는 프로필에서 LDAC을 선택하면(자동 선택 끔) LDAC이 작동함. 2.4 GHz Wi-Fi가 혼잡한 환경에서는 AFH를 수동으로 공유기 채널에 맞출 때까지 소리가 끊겼음 | 2.0.2-beta.13 | [#208](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/208), [#30](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/30) |
-| EDIFIER W820NB (듀얼 골드 라벨) | CSR8510 A10 | ✅ SBC · ❓ LDAC | 1.0.16에서 LDAC이 실패해 1.0.17에서 수정함. 수정 후에는 확인되지 않음 | 1.0.16 | [#32](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/32) |
-| ROSESELSA Ceramics Ultra | UGREEN Bluetooth 5.4 / 6.0 | ✅ LDAC · ⚠️ LHDC V5 · ✅ AAC · ✅ SBC | LDAC의 연결 품질과 비트레이트가 가장 안정적이었음. LHDC V5는 가끔 끊길 수 있음 | 2.0.1 | [#11](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/11#issuecomment-6563908711) |
-
-## 테스트 장비
-
-| 장비 | 구성 | 코덱 | 결과 |
-|:--|:--|:--|:--|
-| 측정용 수신기 [`tools/linux_sink`](usage#receiver) | TP-Link UB500 → Ubuntu 26.04 (Intel AX201), 실제 무선 | SBC, AAC, aptX, aptX HD, aptX LL, LDAC | ✅ 손실 없이 수신 |
-| 가상 링크 `tools/emu` (Bumble) | 무선 없음 | 모든 코덱과 LE Audio | ✅ 엔드투엔드 테스트 통과 |
+| Huawei FreeBuds Pro 4 | ASUS BT400 | ✅ AAC 256 kbps · ❓ LDAC | 프로필에서 LDAC을 선택하면(자동 선택 끔) BlueCaster가 이어폰을 "음질 우선"으로 바꿈. 아직 확인되지 않음. L2HC(독자 코덱) 미지원 | 1.0.16 | [#30](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/30) |
+| Huawei FreeBuds 5i | RTL8761B (0BDA:A760) | ✅ LDAC 990 / 660 kbps · ✅ AAC 256 kbps · ✅ SBC | 일부 연결에서만 LDAC. Huawei 코덱(0x027D/0x4C36) 미지원 | 2.0.1 | [#208](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/208) |
+| Huawei FreeBuds Neo | RTL8761B (0BDA:A760) | ✅ LDAC 990 kbps · ✅ AAC 256 kbps · ✅ SBC | 프로필에서 LDAC을 선택하세요(자동 선택 끔). 2.4 GHz Wi-Fi가 혼잡하면 AFH를 수동으로 공유기 채널에 맞추세요 | 2.0.2-beta.13 | [#208](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/208), [#30](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/30) |
+| EDIFIER W820NB (듀얼 골드 라벨) | CSR8510 A10 | ✅ SBC · ❓ LDAC | LDAC 수정은 아직 확인되지 않음 | 1.0.16 | [#32](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/32) |
+| ROSESELSA Ceramics Ultra | UGREEN Bluetooth 5.4 / 6.0 | ✅ LDAC · ⚠️ LHDC V5 · ✅ AAC · ✅ SBC | LDAC이 가장 안정적이었음. LHDC V5는 가끔 끊길 수 있음 | 2.0.1 | [#11](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/11#issuecomment-6563908711) |
 
 ## 아직 검증되지 않음
 
 - **실제 헤드폰에서의 코덱**: aptX HD, aptX Low Latency, Opus, Opus 05, FastStream
-- **LE Audio** (실험적, 개발자 모드 전용): 에뮬레이터에서는 작동하지만 실제 어댑터에서는 아직 안정적으로 작동하지 않음(MediaTek MT7925에서 테스트)
-- **ARM64용 Windows**와 **Windows 10에서의 v2**(v1은 Windows 10 22H2에서 실행됨: [#18](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/18), [#30](https://github.com/SeiyaFunaokaJP/BlueCaster/issues/30))
+- **LE Audio** (실험적): 실제 어댑터에서는 아직 불안정
+- **ARM64용 Windows**와 **Windows 10에서의 v2 이상**
+
+[BlueCaster 테스트 방법](advanced#test-equipment)도 참고하세요.

@@ -151,6 +151,23 @@ impl Stack {
         mark(INIT_L2CAP);
     }
 
+    /// The controller drops an A2DP media packet it could not deliver
+    /// within `timeout_ms` (0: never, BTstack's default) instead of sending
+    /// it late; only the media channel's packets (build.rs
+    /// patch_hci_media_flush). Applies to the links opened afterwards.
+    pub fn enable_media_flush(&self, timeout_ms: u16) {
+        // SAFETY: on the BTstack thread, after hci_init; sets two statics
+        // of hci.c read when a link opens and when a packet is sent.
+        unsafe { ffi::bluecaster_enable_media_flush(timeout_ms) };
+    }
+
+    /// Media packets the controller dropped since [`Stack::enable_media_flush`]
+    /// (its Flush Occurred events; starts again at 0 there)
+    pub fn flush_occurred_count(&self) -> u32 {
+        // SAFETY: on the BTstack thread, which alone writes the counter.
+        unsafe { ffi::bluecaster_flush_occurred_count() }
+    }
+
     pub fn sdp_init(&self) {
         // SAFETY: on the BTstack thread, after l2cap_init.
         unsafe { ffi::sdp_init() };
@@ -345,6 +362,70 @@ impl Stack {
         unsafe { ffi::rfcomm_send(rfcomm_cid, data.as_ptr() as *mut u8, data.len() as u16) }
     }
 
+    // ---- classic L2CAP channels (after l2cap_init) ----
+
+    /// Opens a basic-mode channel to `psm` of the device, over its ACL link;
+    /// its events and data come as [`crate::Source::L2capClassic`]
+    /// (L2CAP_EVENT_CHANNEL_OPENED first). Returns the local cid, or
+    /// BTstack's status.
+    pub fn l2cap_create_channel(&self, addr: &[u8; 6], psm: u16, mtu: u16) -> Result<u16, u8> {
+        let mut cid = 0u16;
+        // SAFETY: on the BTstack thread after l2cap_init; the shim copies the
+        // 6 bytes; cid writable.
+        let status = unsafe { ffi::bluecaster_l2cap_create_channel(addr.as_ptr(), psm, mtu, &mut cid) };
+        tracing::debug!(target: "btstack", "l2cap create channel psm 0x{psm:04X}: 0x{status:02X}, cid 0x{cid:04X}");
+        if status == 0 { Ok(cid) } else { Err(status) }
+    }
+
+    /// Channels a device opens to `psm` come as
+    /// L2CAP_EVENT_INCOMING_CONNECTION ([`crate::Source::L2capClassic`]),
+    /// to [`Stack::l2cap_accept`] or [`Stack::l2cap_decline`]
+    pub fn l2cap_register_service(&self, psm: u16, mtu: u16) -> u8 {
+        // SAFETY: on the BTstack thread after l2cap_init.
+        let status = unsafe { ffi::bluecaster_l2cap_register_service(psm, mtu) };
+        tracing::debug!(target: "btstack", "l2cap register service psm 0x{psm:04X}: 0x{status:02X}");
+        status
+    }
+
+    pub fn l2cap_unregister_service(&self, psm: u16) -> u8 {
+        // SAFETY: on the BTstack thread after l2cap_init.
+        unsafe { ffi::l2cap_unregister_service(psm) }
+    }
+
+    pub fn l2cap_accept(&self, local_cid: u16) {
+        // SAFETY: on the BTstack thread, for a cid of an incoming connection.
+        unsafe { ffi::l2cap_accept_connection(local_cid) }
+    }
+
+    pub fn l2cap_decline(&self, local_cid: u16) {
+        // SAFETY: on the BTstack thread, for a cid of an incoming connection.
+        unsafe { ffi::l2cap_decline_connection(local_cid) }
+    }
+
+    /// L2CAP_EVENT_CAN_SEND_NOW follows once the channel can take a packet
+    pub fn l2cap_request_can_send_now(&self, local_cid: u16) -> u8 {
+        // SAFETY: on the BTstack thread.
+        unsafe { ffi::l2cap_request_can_send_now_event(local_cid) }
+    }
+
+    /// One packet of at most the peer's MTU; BTSTACK_ACL_BUFFERS_FULL: not
+    /// taken, ask for [`Stack::l2cap_request_can_send_now`]
+    pub fn l2cap_send(&self, local_cid: u16, data: &[u8]) -> u8 {
+        if data.len() > u16::MAX as usize {
+            return crate::consts::ERROR_CODE_INVALID_HCI_COMMAND_PARAMETERS;
+        }
+        // SAFETY: on the BTstack thread; a basic-mode channel copies the
+        // packet into its outgoing buffer during the call.
+        unsafe { ffi::l2cap_send(local_cid, data.as_ptr(), data.len() as u16) }
+    }
+
+    pub fn l2cap_disconnect(&self, local_cid: u16) -> u8 {
+        // SAFETY: on the BTstack thread.
+        let status = unsafe { ffi::l2cap_disconnect(local_cid) };
+        tracing::debug!(target: "btstack", "l2cap disconnect cid 0x{local_cid:04X}: 0x{status:02X}");
+        status
+    }
+
     /// Opens the service level connection to the headphones' HFP
     pub fn hfp_ag_connect(&self, addr: &[u8; 6]) -> u8 {
         // SAFETY: on the BTstack thread after hfp_ag_init; 6 bytes.
@@ -369,6 +450,17 @@ impl Stack {
         let status = unsafe { ffi::bluecaster_hfp_ag_audio_connect(acl) };
         tracing::debug!(target: "btstack", "hfp_ag_audio_connect acl 0x{acl:04X}: 0x{status:02X}");
         status
+    }
+
+    /// Why the HFP AG on `acl` sends nothing, for the log: its state,
+    /// codecs state, command, OK pending, audio connection asked for,
+    /// RFCOMM / ACL can send, HCI packet buffer taken, response pending.
+    /// None without a service level connection.
+    pub fn hfp_ag_send_state(&self, acl: u16) -> Option<[u8; 9]> {
+        let mut out = [0u8; 9];
+        // SAFETY: on the BTstack thread after hfp_ag_init; `out` holds 9.
+        let n = unsafe { ffi::bluecaster_hfp_ag_send_state(acl, out.as_mut_ptr(), out.len() as u8) };
+        (n as usize == out.len()).then_some(out)
     }
 
     /// Closes the HFP audio connection; HFP_SUBEVENT_AUDIO_CONNECTION_RELEASED
@@ -615,6 +707,11 @@ impl Stack {
         transport::set_raw(false);
     }
 
+    /// Release the physical USB handle before opening the shared transport after firmware bring-up.
+    pub fn close_installed_transport(&self) {
+        transport::close();
+    }
+
     // ---- HCI ----
 
     /// HCI_POWER_ON: opens the transport. Err if it could not be opened.
@@ -697,6 +794,11 @@ impl Stack {
         let status = unsafe { ffi::bluecaster_cmd_read_failed_contact_counter(con_handle) };
         tracing::trace!(target: "btstack", "read failed contact counter 0x{con_handle:04X}: 0x{status:02X}");
         status
+    }
+
+    pub fn cmd_read_clock(&self, handle: u16) -> u8 {
+        // SAFETY: called on the BTstack thread.
+        unsafe { ffi::bluecaster_cmd_read_clock(handle) }
     }
 
     pub fn cmd_read_link_quality(&self, con_handle: u16) -> u8 {
@@ -791,6 +893,13 @@ impl Stack {
     pub fn max_acl_data_packet_length(&self) -> u16 {
         // SAFETY: on the BTstack thread, after hci_init.
         unsafe { ffi::bluecaster_max_acl_data_packet_length() }
+    }
+
+    /// The next SDP channel to `addr` asks for authentication and encryption
+    /// before it opens (None: none does)
+    pub fn secure_next_sdp(&self, addr: Option<&[u8; 6]>) {
+        // SAFETY: on the BTstack thread; addr is 6 bytes or null.
+        unsafe { ffi::bluecaster_secure_next_sdp(addr.map_or(std::ptr::null(), |a| a.as_ptr())) }
     }
 
     /// Ends a page still running: its Connection Complete follows at once
@@ -909,6 +1018,34 @@ impl Stack {
                 s.put(addr, key, key_type);
             }
         });
+    }
+
+    /// After a failed classic authentication: when `addr`'s stored key is
+    /// one an LE pairing derived, the device is remembered as turning such
+    /// keys down (JBL Tour Pro 3 agree to it over LE, then refuse it over
+    /// BR/EDR) and true is returned
+    pub fn refuse_link_key_from_le(&self, addr: &[u8; 6]) -> bool {
+        LINK_KEYS.with(|s| {
+            let mut s = s.borrow_mut();
+            let Some(s) = s.as_mut() else { return false };
+            let from_le = s.is_from_le(addr);
+            if from_le {
+                s.refuse_from_le(addr);
+            }
+            from_le
+        })
+    }
+
+    /// Puts back the classic key an LE pairing replaced for `addr`
+    /// ([`LinkKeyStore::keep_replaced`]); false when none was kept
+    pub fn restore_replaced_link_key(&self, addr: &[u8; 6]) -> bool {
+        LINK_KEYS.with(|s| {
+            let mut s = s.borrow_mut();
+            let Some(s) = s.as_mut() else { return false };
+            let Some((key, key_type)) = s.take_replaced(addr) else { return false };
+            s.put(addr, &key, key_type);
+            true
+        })
     }
 
     // ---- A2DP source ----

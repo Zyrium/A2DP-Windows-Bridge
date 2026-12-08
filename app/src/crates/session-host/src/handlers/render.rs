@@ -6,7 +6,7 @@
 //! `voice_link`'s renderer (its own thread "voice-render" with the COM
 //! apartment, MMCSS, the prefill and the drift control beside WASAPI), fed
 //! through its lock-free queue; [`RenderTarget::Wav`], `voice_link`'s WAV
-//! writer.
+//! writer; [`RenderTarget::Signal`], `voice_link`'s signal player.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -139,6 +139,20 @@ impl Output for WavOut {
     fn discontinuity(&mut self, _lost: Option<u64>) {}
 }
 
+/// A test signal played beside the device; the channel's PCM is dropped
+struct SignalOut {
+    player: voice_link::SignalPlayer,
+}
+
+impl Output for SignalOut {
+    fn audio(&mut self, _data: &[u8], _frames: u32) {}
+    fn silence(&mut self, _frames: u32) {}
+    fn discontinuity(&mut self, _lost: Option<u64>) {}
+    fn ended(&self) -> Option<String> {
+        self.player.ended().then(|| self.player.end_error().unwrap_or("ended").to_string())
+    }
+}
+
 /// A render error's text without the device ID it may hold
 fn endpoint_error(e: &RenderError) -> String {
     match e {
@@ -163,6 +177,12 @@ fn output_for(target: &RenderTarget, format: Format) -> Result<Box<dyn Output>, 
                 .map_err(|e| OpenError { message: endpoint_error(&e), full: e.to_string() })?;
             let producer = renderer.producer();
             Ok(Box::new(EndpointOut { queue: VoiceQueue { producer, pcm: Vec::new() }, renderer }))
+        }
+        RenderTarget::Signal { device_id, signal } => {
+            let signal = audio_capture::signal::Signal::parse(signal).map_err(OpenError::both)?;
+            let player = voice_link::SignalPlayer::open(device_id, signal)
+                .map_err(|e| OpenError { message: endpoint_error(&e), full: e.to_string() })?;
+            Ok(Box::new(SignalOut { player }))
         }
         RenderTarget::Wav { path } => {
             let rate = voice("a WAV file")?;

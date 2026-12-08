@@ -21,7 +21,10 @@
 //! An SDU is dropped ("late") only once it can no longer be played in time:
 //! its interval plus the wait budget, the CIG's max transport latency (at
 //! least [`MIN_WAIT_BUDGET_MS`]), has passed. That also bounds the backlog
-//! of a CIS that never completes. Sequence numbers count SDU intervals, so a
+//! of a CIS that never completes. An SDU another CIS sent already is not
+//! dropped but goes late, for another budget at most, so every CIS keeps
+//! the same SDUs and stays in line ([`CisOut::droppable`]). Sequence
+//! numbers count SDU intervals, so a
 //! dropped SDU leaves a gap in the numbers (Core Vol 6 Part G 2: the
 //! controller uses them to place SDUs in their intervals).
 //!
@@ -37,10 +40,47 @@
 //! MediaTek controllers keep [`MEDIATEK_QUEUE_DEPTH`] or the Developer >
 //! Debug setting.
 //!
+//! Alignment: SDUs go without a time stamp, so the controller puts each
+//! one in the next event of its CIS. When one CIS's first SDUs (or those
+//! after an underrun) reach the controller just after its event while the
+//! others' make theirs, that CIS plays a frame later than the others for
+//! the rest of the stream: the sound of a set of earbuds moves to the other
+//! side. Every [`ALIGN_WINDOW_MS`] the low completion delay (the
+//! [`ALIGN_PERCENTILE`]th percentile: SDUs through at the first try, so
+//! retransmissions, which move the median by up to an interval, do not
+//! count) of each CIS is compared. In line, a CIS completes later than
+//! another by the difference of their places in the CIG event
+//! (CIG_Sync_Delay - CIS_Sync_Delay of LE CIS Established; seen on a
+//! WF-1000XM6: 3.1 ms, and the CIS that comes first a frame behind
+//! completing 7 ms after the other), so each low is taken from its place
+//! first. A CIS then more than [`ALIGN_THRESHOLD_PCT`] % of a frame later
+//! than the earliest one in [`ALIGN_CONFIRM`] windows in a row gets one SDU
+//! left out for every frame it is behind (it holds that many more in the
+//! controller than the others; [`ALIGN_FRAMES_MAX`] at most), which brings
+//! it back in line. Completions less than the rest of a frame apart are
+//! left alone whatever the places say: a controller that reports all CIS
+//! together shows no gap while in line. Developer > Debug turns the
+//! realignment off. A skew only comes from a start or
+//! an underrun, so only those arm the check: the first window after one is
+//! left out (the stream settling), and a realignment disarms it until the
+//! next. At most [`ALIGN_MAX`] times a stream.
+//!
+//! Standing queue: a controller that starts sending late finds the queue
+//! full and, completing one SDU per interval as we send one, keeps it full
+//! for the rest of the stream (a delay of the whole queue). Every window
+//! each CIS's fewest SDUs ahead after a completion (in the controller and
+//! waiting for room there) are compared with what the stream needs (the
+//! lead, one ISO event's SDUs and one more); [`TRIM_MARGIN`] or more above
+//! it on every CIS in [`TRIM_CONFIRM`] windows in a row, every CIS leaves
+//! out the excess from the next SDU on, by sequence number (the same SDUs,
+//! so they stay in line): waiting ones first, then ones not made yet. At
+//! most [`TRIM_MAX`] times a stream.
+//!
 //! Health: counters are published about once a second
 //! ([`BtHost::le_stream_stats`](crate::BtHost)); every 10 s an "LE stream
 //! health" line per CIS (SDUs per second, late SDUs, completion delay,
 //! queue peak). A CIS without a completion for [`STALL_MS`] while SDUs wait
+//! (before its first one on a MediaTek controller: [`STALL_FIRST_MS_MEDIATEK`])
 //! in the controller is stalled; when every CIS is, the stream is reported
 //! lost ([`IsoSender::take_stall`]), else the others play on and
 //! `LeStreamStats::cis_stalled` says how many do not.
@@ -133,6 +173,21 @@ fn pending_max(budget_ms: u32, frame_us: u32) -> usize {
 /// controller: the CIS is stalled
 pub const STALL_MS: u32 = 2000;
 
+/// On a MediaTek controller, before a CIS's first completion: how long it
+/// may wait for one (issue #86: an MT7925 completed the first SDU of a
+/// stream without a microphone 0.1 to 2 s after the first send, spread up
+/// to the 2 s limit; the starts that reached it were set up again, which
+/// cost more than the wait. Later, on the same adapter, 7 of 16 such starts
+/// took 0.7 to 7.8 s, and the three given up at 6 s completed 0.9 to 1.8 s
+/// after that. Streams with a microphone always completed at once.)
+pub const STALL_FIRST_MS_MEDIATEK: u32 = 10_000;
+
+/// How long a CIS may go without a completion: [`STALL_MS`], or
+/// [`STALL_FIRST_MS_MEDIATEK`] before the first one on a MediaTek controller
+fn stall_ms(mediatek: bool, completed: u64) -> u32 {
+    if mediatek && completed == 0 { STALL_FIRST_MS_MEDIATEK } else { STALL_MS }
+}
+
 /// Counters published this often
 const STATS_MS: u32 = 1000;
 
@@ -141,6 +196,37 @@ const HEALTH_MS: u32 = 10_000;
 
 /// Completion delays kept per CIS for one health line
 const DELAY_SAMPLES_MAX: usize = 4096;
+
+/// The window over which the CIS's completion delays are compared
+const ALIGN_WINDOW_MS: u32 = 2000;
+/// Completions a CIS needs in a window to be compared
+const ALIGN_MIN_SAMPLES: usize = 50;
+/// The percentile of a window's completion delays compared
+const ALIGN_PERCENTILE: usize = 10;
+/// A CIS whose low completion delay is this share of a frame (%) later
+/// than the earliest CIS's is a frame behind
+const ALIGN_THRESHOLD_PCT: u32 = 80;
+/// Windows in a row a CIS must be behind in
+const ALIGN_CONFIRM: u8 = 3;
+/// Realignments a stream gets at most
+const ALIGN_MAX: u32 = 4;
+/// SDUs one realignment leaves out at most (frames a CIS is behind)
+const ALIGN_FRAMES_MAX: u8 = 3;
+
+/// A standing queue is trimmed once the fewest SDUs left in the controller
+/// after a completion stay at least this many above what the stream needs
+const TRIM_MARGIN: usize = 3;
+/// Windows in a row a standing queue must be seen in
+const TRIM_CONFIRM: u8 = 2;
+/// Trims a stream gets at most
+const TRIM_MAX: u32 = 3;
+
+/// BIG rounds are counted over windows this long
+const RATE_WINDOW_MS: u32 = 1000;
+/// A window with fewer rounds than this share of its intervals (%) is slow
+const RATE_SLOW_PCT: u64 = 75;
+/// Slow windows in a row that count as slow sending (reported once)
+const RATE_SLOW_WINDOWS: u8 = 5;
 
 /// LE CIS Established parameters kept (the latest per handle)
 const LINKS_MAX: usize = 8;
@@ -224,6 +310,18 @@ pub(crate) fn depth_for_flush(ft: u8, iso_interval_us: u32, sdu_interval_us: u32
     (held + LEAD_SETS as u32 + 3).clamp(u32::from(MIN_CIS_QUEUE_DEPTH), u32::from(MAX_CIS_QUEUE_DEPTH)) as u8
 }
 
+/// Whether sequence number `a` comes no later than `b` (wrapping)
+fn seq_not_after(a: u16, b: u16) -> bool {
+    (b.wrapping_sub(a) as i16) >= 0
+}
+
+/// SDUs to leave out when at least `low` stood in the controller and the
+/// stream needs `keep`: all above `keep` once that is [`TRIM_MARGIN`] or
+/// more; 0: no trim
+fn backlog_trim(low: usize, keep: usize) -> u8 {
+    if low >= keep + TRIM_MARGIN { (low - keep).min(usize::from(MAX_CIS_QUEUE_DEPTH)) as u8 } else { 0 }
+}
+
 /// The depth a CIS stream uses: the share of the buffers, within the need
 /// of the flush timeout when known (MediaTek's: the share as it is)
 fn cis_depth(share: u8, mediatek: bool, flush_need: Option<u8>) -> u8 {
@@ -299,6 +397,15 @@ fn past(t: u32, deadline: u32) -> bool {
     (t.wrapping_sub(deadline) as i32) > 0
 }
 
+/// What keeps the CIS on the same SDUs ([`CisOut::droppable`]): the newest
+/// sequence number any CIS sent, and how long past its deadline an SDU
+/// another CIS sent may still go
+#[derive(Clone, Copy)]
+struct Lockstep {
+    sent_through: Option<u16>,
+    grace_ms: u32,
+}
+
 /// One CIS of the running stream
 struct CisOut {
     handle: u16,
@@ -321,6 +428,14 @@ struct CisOut {
     window_late: u64,
     window_peak: usize,
     delays_ms: Vec<u32>,
+    /// Completion delays of the alignment window
+    align_ms: Vec<u32>,
+    /// The next SDUs left out to bring the CIS back in line (or to trim a
+    /// standing queue)
+    skip: u8,
+    /// The fewest SDUs left in the controller after a completion in the
+    /// trim window (None: no completion)
+    low: Option<usize>,
 }
 
 impl CisOut {
@@ -340,14 +455,18 @@ impl CisOut {
             window_late: 0,
             window_peak: 0,
             delays_ms: Vec::with_capacity(256),
+            align_ms: Vec::with_capacity(512),
+            skip: 0,
+            low: None,
         }
     }
 
     /// The SDU of the next interval: waits for room in the controller
-    /// until `deadline_ms`; at most `max` wait (the oldest dropped beyond)
-    fn give(&mut self, seq: u16, sdu: &[u8], deadline_ms: u32, now: u32, max: usize) {
-        self.drop_expired(now);
-        if self.pending.len() >= max.max(1) {
+    /// until `deadline_ms`; at most `max` wait (the oldest dropped beyond,
+    /// see [`CisOut::droppable`])
+    fn give(&mut self, seq: u16, sdu: &[u8], deadline_ms: u32, now: u32, max: usize, lockstep: Lockstep) {
+        self.drop_expired(now, max, lockstep);
+        if self.pending.len() >= max.max(1) && self.droppable(now, max, lockstep) {
             self.drop_oldest();
         }
         let mut buf = self.free.pop().unwrap_or_default();
@@ -356,11 +475,26 @@ impl CisOut {
         self.pending.push_back(Pending { seq, sdu: buf, deadline_ms });
     }
 
-    /// Drops the waiting SDUs that can no longer be played in time
-    fn drop_expired(&mut self, now: u32) {
-        while self.pending.front().is_some_and(|p| past(now, p.deadline_ms)) {
+    /// Drops the waiting SDUs that can no longer be played in time (see
+    /// [`CisOut::droppable`])
+    fn drop_expired(&mut self, now: u32, max: usize, lockstep: Lockstep) {
+        while self.pending.front().is_some_and(|p| past(now, p.deadline_ms)) && self.droppable(now, max, lockstep) {
             self.drop_oldest();
         }
+    }
+
+    /// Whether the oldest waiting SDU may be dropped. Not while another CIS
+    /// sent it already: the controller plays SDUs as they come, so a CIS
+    /// that drops an SDU the others played moves a frame ahead of them for
+    /// the rest of the stream (issue #86: left and right 3 to 4 frames apart
+    /// after a late start). It goes late instead, for another wait budget
+    /// at most, and while fewer than twice `max` wait.
+    fn droppable(&self, now: u32, max: usize, lockstep: Lockstep) -> bool {
+        let Some(front) = self.pending.front() else { return false };
+        let sent_elsewhere = lockstep.sent_through.is_some_and(|s| (s.wrapping_sub(front.seq) as i16) >= 0);
+        !sent_elsewhere
+            || past(now, front.deadline_ms.wrapping_add(lockstep.grace_ms))
+            || self.pending.len() >= 2 * max.max(1)
     }
 
     fn drop_oldest(&mut self) {
@@ -375,11 +509,19 @@ impl CisOut {
     fn on_completed(&mut self, n: u16, now: u32) {
         for _ in 0..n {
             let Some(at) = self.in_flight.pop_front() else { break };
+            let delay = now.wrapping_sub(at);
             if self.delays_ms.len() < DELAY_SAMPLES_MAX {
-                self.delays_ms.push(now.wrapping_sub(at));
+                self.delays_ms.push(delay);
+            }
+            if self.align_ms.len() < DELAY_SAMPLES_MAX {
+                self.align_ms.push(delay);
             }
             self.completed += 1;
         }
+        // The delay ahead of the next SDU: those in the controller and those
+        // waiting for room there
+        let left = self.in_flight.len() + self.pending.len();
+        self.low = Some(self.low.map_or(left, |l| l.min(left)));
         self.progress_ms = now;
         if self.stalled {
             self.stalled = false;
@@ -394,9 +536,25 @@ impl CisOut {
         if idle > i32::MAX as u32 { 0 } else { idle }
     }
 
+    /// The low completion delay of the alignment window (None with too few
+    /// completions); starts the next window
+    fn take_align_low(&mut self) -> Option<u32> {
+        let mut d = std::mem::take(&mut self.align_ms);
+        let low = (d.len() >= ALIGN_MIN_SAMPLES).then(|| {
+            d.sort_unstable();
+            d[d.len() * ALIGN_PERCENTILE / 100]
+        });
+        d.clear();
+        self.align_ms = d;
+        low
+    }
+
     fn down(&mut self) {
         self.alive = false;
         self.stalled = false;
+        self.skip = 0;
+        self.low = None;
+        self.align_ms.clear();
         self.in_flight.clear();
         while let Some(p) = self.pending.pop_front() {
             self.free.push(p.sdu);
@@ -484,6 +642,25 @@ pub struct IsoSender {
     /// Every CIS stalled: why, until taken
     stall: Option<String>,
     stall_reported: bool,
+    /// Alignment: the last window's end, the CIS behind and in how many
+    /// windows in a row, whether a start or an underrun armed the check,
+    /// the windows still left out, the realignments of this stream
+    last_align_ms: u32,
+    align_suspect: Option<(u16, u8)>,
+    align_armed: bool,
+    align_settle: u8,
+    realigns: u32,
+    /// The newest sequence number any CIS sent (expired SDUs are dropped
+    /// on every CIS alike, [`CisOut::droppable`])
+    sent_through: Option<u16>,
+    /// Standing queue: the windows in a row it was seen in, the windows
+    /// still left out, the trims of this stream
+    trim_windows: u8,
+    trim_settle: u8,
+    trims: u32,
+    /// A trim: the last sequence number left out on every CIS (those not
+    /// made yet are left out as they come)
+    trim_through: Option<u16>,
     /// LE CIS Established of the recent CIS (any stream)
     links: Vec<LeCisEstablished>,
 
@@ -512,6 +689,14 @@ pub struct IsoSender {
     guard_waits: u64,
     guard_due_ms: Option<u32>,
     guard_late_ms: u32,
+    /// Round rate: the current window's start and its rounds, the slow
+    /// windows in a row, slow sending (why, until taken) and whether it
+    /// was reported for this start
+    rate_start_ms: Option<u32>,
+    rate_rounds: u64,
+    slow_windows: u8,
+    slow: Option<String>,
+    slow_reported: bool,
 }
 
 impl IsoSender {
@@ -606,6 +791,11 @@ impl IsoSender {
         self.guard_waits = 0;
         self.guard_due_ms = None;
         self.guard_late_ms = 0;
+        self.rate_start_ms = None;
+        self.rate_rounds = 0;
+        self.slow_windows = 0;
+        self.slow = None;
+        self.slow_reported = false;
         self.publish();
         out.set_queue(queue_depth);
         self.timer_resolution = Some(HighTimerResolution::new());
@@ -636,6 +826,23 @@ impl IsoSender {
         self.next_cis = 0;
         self.stall = None;
         self.stall_reported = false;
+        self.align_suspect = None;
+        self.align_armed = false;
+        self.align_settle = 0;
+        self.realigns = 0;
+        self.sent_through = None;
+        self.trim_windows = 0;
+        // The first window is the stream settling
+        self.trim_settle = 1;
+        self.trims = 0;
+        self.trim_through = None;
+    }
+
+    /// A start or an underrun: a CIS may have fallen a frame behind
+    fn arm_alignment(&mut self) {
+        self.align_armed = true;
+        self.align_settle = 1;
+        self.align_suspect = None;
     }
 
     /// Broadcast stop, first step: a round that only some BIS got goes on
@@ -733,6 +940,50 @@ impl IsoSender {
     /// the caller reports the stream lost
     pub(crate) fn take_stall(&mut self) -> Option<String> {
         self.stall.take()
+    }
+
+    /// BIG rounds well below the frame rate for [`RATE_SLOW_WINDOWS`]
+    /// windows in a row (the controller takes only some of the SDUs, the
+    /// jitter buffer drops the rest): why, once per start
+    pub(crate) fn take_slow(&mut self) -> Option<String> {
+        self.slow.take()
+    }
+
+    /// A round started at `now`: counted in the rate window
+    fn count_round(&mut self, now: u32) {
+        let Some(start) = self.rate_start_ms else {
+            self.rate_start_ms = Some(now);
+            self.rate_rounds = 0;
+            return;
+        };
+        self.rate_rounds += 1;
+        let span = now.wrapping_sub(start);
+        if span < RATE_WINDOW_MS {
+            return;
+        }
+        let intervals = u64::from(span) * 1000 / u64::from(self.frame_us.max(1));
+        let pct = self.rate_rounds * 100 / intervals.max(1);
+        if pct < RATE_SLOW_PCT {
+            self.slow_windows = self.slow_windows.saturating_add(1);
+            tracing::debug!(
+                "LE Audio: {} BIG round(s) in {span} ms ({pct} % of the intervals), {} slow window(s) in a row",
+                self.rate_rounds,
+                self.slow_windows
+            );
+        } else {
+            self.slow_windows = 0;
+        }
+        self.rate_start_ms = Some(now);
+        self.rate_rounds = 0;
+        if self.slow_windows >= RATE_SLOW_WINDOWS && !self.slow_reported && !self.stopping {
+            self.slow_reported = true;
+            let why = format!(
+                "BIG rounds at {pct} % of the frame rate for {} s",
+                u32::from(self.slow_windows) * RATE_WINDOW_MS / 1000
+            );
+            tracing::warn!("LE Audio: ISO sending slow: {why}");
+            self.slow = Some(why);
+        }
     }
 
     /// HCI events (all of them): LE CIS Established (logged and kept for
@@ -839,6 +1090,7 @@ impl IsoSender {
             }
             // First BIS of a round: the next frame interval for all BIS
             self.start_round();
+            self.count_round(out.time_ms());
         }
         self.bis_retry.retain(|&i| i != index);
         if !self.send_bis(out, index) {
@@ -941,6 +1193,7 @@ impl IsoSender {
         drop(q);
         if let Some(u) = underrun {
             tracing::warn!("{u}");
+            self.arm_alignment();
         }
         self.counters.sets_sent += 1;
         if self.counters.sets_sent.is_multiple_of(1000) {
@@ -1042,6 +1295,8 @@ impl IsoSender {
         self.t0_ms = Some(now);
         self.last_stats_ms = now;
         self.last_health_ms = now;
+        self.last_align_ms = now;
+        self.arm_alignment();
         for c in &mut self.cis {
             c.progress_ms = now;
         }
@@ -1087,11 +1342,28 @@ impl IsoSender {
         let deadline = t0.wrapping_add(interval_end_ms).wrapping_add(self.budget_ms);
         self.produced += 1;
         let set = self.take_set();
+        if let Some(through) = self.trim_through {
+            if seq_not_after(seq, through) {
+                // Trimmed: left out on every CIS
+                if seq == through {
+                    self.trim_through = None;
+                }
+                self.recycle(set);
+                return;
+            }
+            self.trim_through = None;
+        }
         if set.len() == self.cis.len() {
             let max = self.pending_max;
+            let lockstep = self.lockstep();
             for (c, sdu) in self.cis.iter_mut().zip(&set) {
+                if c.skip > 0 {
+                    // Left out: the CIS holds one SDU less from now on
+                    c.skip -= 1;
+                    continue;
+                }
                 if c.alive {
-                    c.give(seq, sdu, deadline, now, max);
+                    c.give(seq, sdu, deadline, now, max, lockstep);
                 }
             }
         } else {
@@ -1110,6 +1382,7 @@ impl IsoSender {
         let depth = usize::from(self.depth);
         let now = out.time_ms();
         let mut sent = false;
+        let mut lockstep = self.lockstep();
         loop {
             let mut any = false;
             for k in 0..n {
@@ -1118,7 +1391,7 @@ impl IsoSender {
                 if !c.alive || c.in_flight.len() >= depth {
                     continue;
                 }
-                c.drop_expired(now);
+                c.drop_expired(now, self.pending_max, lockstep);
                 let Some(p) = c.pending.front() else { continue };
                 let status = out.send(c.handle, p.seq, &p.sdu);
                 tracing::trace!(
@@ -1145,6 +1418,10 @@ impl IsoSender {
                     c.window_sent += 1;
                     self.counters.sdus_sent += 1;
                     self.bytes_sent += p.sdu.len() as u64;
+                    if self.sent_through.is_none_or(|s| (p.seq.wrapping_sub(s) as i16) > 0) {
+                        self.sent_through = Some(p.seq);
+                        lockstep.sent_through = self.sent_through;
+                    }
                 } else {
                     c.late += 1;
                     c.window_late += 1;
@@ -1165,14 +1442,22 @@ impl IsoSender {
         }
     }
 
+    fn lockstep(&self) -> Lockstep {
+        Lockstep { sent_through: self.sent_through, grace_ms: self.budget_ms }
+    }
+
     /// Stall watchdog, counters once a second, the health line every 10 s
     fn check(&mut self, now: u32) {
         let mut up = 0;
         let mut stalled = 0;
+        let mediatek = MEDIATEK.load(Ordering::Relaxed);
+        let mut limit_ms = 0;
         for c in self.cis.iter_mut().filter(|c| c.alive) {
             up += 1;
             let idle = c.idle_ms(now);
-            if !c.stalled && !c.in_flight.is_empty() && idle >= STALL_MS {
+            let limit = stall_ms(mediatek, c.completed);
+            limit_ms = limit_ms.max(limit);
+            if !c.stalled && !c.in_flight.is_empty() && idle >= limit {
                 c.stalled = true;
                 tracing::warn!(
                     "LE Audio: CIS 0x{:04X}: no SDU completed for {} s ({} SDU(s) in the controller)",
@@ -1185,11 +1470,16 @@ impl IsoSender {
         }
         if up > 0 && stalled == up && !self.stall_reported {
             self.stall_reported = true;
-            let why = format!("no SDU completed on any CIS for {} s", STALL_MS / 1000);
+            let why = format!("no SDU completed on any CIS for {} s", limit_ms / 1000);
             tracing::warn!("LE Audio: ISO sending stalled: {why}");
             self.stall = Some(why);
         } else if stalled > 0 && stalled < up && self.stall.is_none() {
             tracing::trace!("LE Audio: {stalled} of {up} CIS stalled, the others play on");
+        }
+        if now.wrapping_sub(self.last_align_ms) >= ALIGN_WINDOW_MS {
+            self.last_align_ms = now;
+            self.check_alignment();
+            self.check_backlog();
         }
         if now.wrapping_sub(self.last_stats_ms) >= STATS_MS {
             self.last_stats_ms = now;
@@ -1215,6 +1505,156 @@ impl IsoSender {
         }
     }
 
+    /// Alignment window over: a CIS a frame behind the earliest one in
+    /// [`ALIGN_CONFIRM`] windows in a row gets one SDU left out
+    fn check_alignment(&mut self) {
+        let lows: Vec<(usize, u32)> = self
+            .cis
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, c)| c.alive)
+            .filter_map(|(i, c)| c.take_align_low().map(|m| (i, m)))
+            .collect();
+        if lows.len() < 2 || !self.align_armed || self.realigns >= ALIGN_MAX || super::bap::realign_off() {
+            self.align_suspect = None;
+            return;
+        }
+        if self.align_settle > 0 {
+            self.align_settle -= 1;
+            return;
+        }
+        // In line, a CIS completes later than another by the difference of
+        // their places in the CIG event: each low is taken from its place
+        let frame_us = i64::from(self.frame_us);
+        let in_line: Vec<(usize, u32, i64)> = lows
+            .iter()
+            .map(|&(i, ms)| (i, ms, i64::from(ms) * 1000 - i64::from(self.anchor_offset_us(self.cis[i].handle))))
+            .collect();
+        let Some(&(_, earliest, first)) = in_line.iter().min_by_key(|&&(_, _, us)| us) else { return };
+        let Some(&(late, latest, last)) = in_line.iter().max_by_key(|&&(_, _, us)| us) else { return };
+        let threshold_us = (frame_us * i64::from(ALIGN_THRESHOLD_PCT) / 100).max(1000);
+        let handle = self.cis[late].handle;
+        let skew_us = last - first;
+        // A controller that reports the completions of all CIS together
+        // shows no gap while in line, whatever their places: completions
+        // that close together are left alone
+        let together = i64::from(latest.abs_diff(earliest)) * 1000 < frame_us - threshold_us;
+        if skew_us < threshold_us || together {
+            self.align_suspect = None;
+            return;
+        }
+        // Whole frames behind (a CIS may hold more than one SDU too many)
+        let frames = ((skew_us + frame_us / 2) / frame_us).clamp(1, i64::from(ALIGN_FRAMES_MAX)) as u8;
+        let windows = match self.align_suspect {
+            Some((h, n)) if h == handle => n + 1,
+            _ => 1,
+        };
+        if windows < ALIGN_CONFIRM {
+            tracing::debug!(
+                "LE Audio: CIS 0x{handle:04X} completes {:.1} ms later than in line with the earliest CIS ({latest} \
+                 vs {earliest} ms, p{ALIGN_PERCENTILE}, window {windows} of {ALIGN_CONFIRM})",
+                skew_us as f64 / 1000.0
+            );
+            self.align_suspect = Some((handle, windows));
+            return;
+        }
+        self.align_suspect = None;
+        self.align_armed = false;
+        self.realigns += 1;
+        self.cis[late].skip = frames;
+        tracing::info!(
+            "LE Audio: CIS 0x{handle:04X} plays {frames} frame(s) behind the others (completion {latest} vs \
+             {earliest} ms, p{ALIGN_PERCENTILE}, {:.1} ms later than in line): {frames} SDU(s) left out to bring it \
+             in line ({} of {ALIGN_MAX})",
+            skew_us as f64 / 1000.0,
+            self.realigns
+        );
+        if self.realigns == ALIGN_MAX {
+            tracing::warn!("LE Audio: CIS realigned {ALIGN_MAX} times: no further realignment in this stream");
+        }
+    }
+
+    /// Trim window over: when every CIS kept at least [`TRIM_MARGIN`] SDUs
+    /// more in the controller than the stream needs, at every completion,
+    /// in [`TRIM_CONFIRM`] windows in a row, every CIS leaves out as many
+    /// (the same ones, so they stay in line). Such a queue builds up when
+    /// the controller starts sending late (issue #86: an MT7925 that began
+    /// after the queue was full kept 12 SDUs, 100 ms, from then on).
+    fn check_backlog(&mut self) {
+        let lows: Vec<Option<usize>> = self.cis.iter_mut().filter(|c| c.alive).map(|c| c.low.take()).collect();
+        let busy = self.trim_through.is_some() || self.cis.iter().any(|c| c.alive && c.skip > 0);
+        let Some(low) = lows.iter().copied().min().flatten().filter(|_| !busy && self.trims < TRIM_MAX) else {
+            self.trim_windows = 0;
+            return;
+        };
+        if self.trim_settle > 0 {
+            self.trim_settle -= 1;
+            return;
+        }
+        let keep = self.backlog_keep();
+        let frames = backlog_trim(low, keep);
+        if frames == 0 {
+            self.trim_windows = 0;
+            return;
+        }
+        self.trim_windows += 1;
+        if self.trim_windows < TRIM_CONFIRM {
+            return;
+        }
+        self.trim_windows = 0;
+        // The next window still sees the queue as it was
+        self.trim_settle = 1;
+        self.trims += 1;
+        // From the next SDU to go on any CIS: those waiting first, then the
+        // ones not made yet, by sequence number (the same SDUs everywhere)
+        let made = self.produced as u16;
+        let next = self
+            .cis
+            .iter()
+            .filter(|c| c.alive)
+            .map(|c| c.pending.front().map_or(made, |p| p.seq))
+            .max_by_key(|&seq| made.wrapping_sub(seq))
+            .unwrap_or(made);
+        let through = next.wrapping_add(u16::from(frames) - 1);
+        for c in self.cis.iter_mut().filter(|c| c.alive) {
+            while c.pending.front().is_some_and(|p| seq_not_after(p.seq, through)) {
+                if let Some(p) = c.pending.pop_front() {
+                    c.free.push(p.sdu);
+                }
+            }
+        }
+        self.trim_through = (!seq_not_after(through, made.wrapping_sub(1))).then_some(through);
+        tracing::info!(
+            "LE Audio: at least {low} SDUs stood in the controller or waited per CIS (the stream needs {keep}): \
+             {frames} SDU(s) left out on every CIS, {} ms less delay ({} of {TRIM_MAX})",
+            u32::from(frames) * self.frame_us / 1000,
+            self.trims
+        );
+    }
+
+    /// SDUs a CIS needs in the controller: the lead, one ISO event's SDUs
+    /// (its burst number) and one more
+    fn backlog_keep(&self) -> usize {
+        let bn = self
+            .cis
+            .iter()
+            .filter_map(|c| self.links.iter().find(|l| l.cis_handle == c.handle))
+            .map(|l| usize::from(l.bn_c_to_p))
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        LEAD_SETS as usize + bn + 1
+    }
+
+    /// How long after the CIG event's start the events of the CIS `handle`
+    /// begin (LE CIS Established), us; 0 while not known
+    fn anchor_offset_us(&self, handle: u16) -> u32 {
+        self.links
+            .iter()
+            .find(|l| l.cis_handle == handle)
+            .map_or(0, |l| l.cig_sync_delay.saturating_sub(l.cis_sync_delay))
+    }
+
     fn refresh_queue_stats(&mut self) {
         if let Some(q) = &self.queue {
             let q = q.lock().unwrap_or_else(|e| e.into_inner());
@@ -1237,6 +1677,13 @@ impl IsoSender {
             prefill: self.prefill as u32,
             late_sdus: self.cis.iter().map(|c| c.late).sum(),
             cis_stalled: self.cis_stalled(),
+            transport_latency_us: self
+                .cis_handles
+                .iter()
+                .filter_map(|h| self.links.iter().find(|l| l.cis_handle == *h))
+                .map(|l| l.transport_latency_c_to_p)
+                .max()
+                .unwrap_or(0),
         }
     }
 
@@ -1667,6 +2114,251 @@ mod tests {
         assert_eq!((st.sets_sent, st.sdus_sent, st.silence_sets, st.sets_encoded, st.late_sdus), (6, 12, 2, 5, 0));
     }
 
+    /// Two CIS sending each SDU at once; the second's SDUs complete one
+    /// interval later than the first's (its stream a frame behind). The
+    /// sender, the fake, the second CIS's sequence numbers.
+    fn run_skewed(until_ms: u32) -> (IsoSender, Fake, Vec<u16>) {
+        let out = Fake::default();
+        let mut s = IsoSender::new(Arc::default());
+        s.start(&out, &[0x60, 0x61], queue(2), 10_000, 8, 100);
+        out.take();
+        let mut right = Vec::new();
+        let mut t = 10;
+        while t <= until_ms {
+            at(&mut s, &out, t);
+            for l in out.sends() {
+                if let Some(seq) = l.strip_prefix("send 61 #") {
+                    right.push(seq.split(' ').next().unwrap().parse().unwrap());
+                }
+            }
+            // One SDU leaves each controller queue an interval; the second
+            // CIS started an interval later (it holds one more SDU)
+            s.on_hci_event(&out, &completed(0x60, 1));
+            if t > 10 {
+                s.on_hci_event(&out, &completed(0x61, 1));
+            }
+            t += 10;
+        }
+        (s, out, right)
+    }
+
+    /// LE CIS Established of `handle` with its sync delays (us)
+    fn established(handle: u8, cig_sync_delay: u32, cis_sync_delay: u32) -> Vec<u8> {
+        let mut ev = vec![0x3E, 29, 0x19, 0x00, handle, 0x00];
+        ev.extend_from_slice(&cig_sync_delay.to_le_bytes()[..3]);
+        ev.extend_from_slice(&cis_sync_delay.to_le_bytes()[..3]);
+        ev.extend_from_slice(&[0x10, 0x27, 0x00, 0x10, 0x27, 0x00]); // 10 ms both ways
+        // BN 0: the queue depth stays the one given to start
+        ev.extend_from_slice(&[2, 2, 2, 0, 0, 1, 1, 155, 0, 0, 0, 8, 0]);
+        ev
+    }
+
+    /// 10 s of two CIS (0x60, 0x61) on a controller with a CIG event every
+    /// 10 ms, from when the host sends: the events of each CIS begin
+    /// `place_us` into it, and each event takes the oldest SDU the
+    /// controller holds for its CIS. A CIS `behind` by n frames had its
+    /// first n events without an SDU, so it holds n more from then on.
+    /// `together`: the controller reports the completions of both CIS at
+    /// the end of the CIG event instead of at each CIS's own events. The
+    /// sender and the SDUs left out of each CIS.
+    fn run_placed(place_us: [u32; 2], behind: [u32; 2], together: bool) -> (IsoSender, [usize; 2]) {
+        const HANDLES: [u8; 2] = [0x60, 0x61];
+        let cig_sync_delay = 10_000;
+        let out = Fake::default();
+        let mut s = IsoSender::new(Arc::default());
+        for (h, place) in HANDLES.iter().zip(place_us) {
+            s.on_hci_event(&out, &established(*h, cig_sync_delay, cig_sync_delay - place));
+        }
+        s.start(&out, &[0x60, 0x61], queue(2), 10_000, 8, 100);
+        out.take();
+        let mut held = [0u32; 2];
+        let mut last: [Option<u16>; 2] = [None; 2];
+        let mut left_out = [0usize; 2];
+        for t in 10..=10_000u32 {
+            if t.is_multiple_of(10) {
+                at(&mut s, &out, t);
+                for l in out.sends() {
+                    for (i, h) in HANDLES.iter().enumerate() {
+                        let Some(rest) = l.strip_prefix(&format!("send {h:x} #")) else { continue };
+                        let seq: u16 = rest.split(' ').next().unwrap().parse().unwrap();
+                        // Sequence numbers skipped are SDUs left out
+                        left_out[i] += last[i].map_or(0, |n| usize::from(seq - n - 1));
+                        last[i] = Some(seq);
+                        held[i] += 1;
+                    }
+                }
+            }
+            for i in 0..2 {
+                let event_ms = if together { 9 } else { place_us[i] / 1000 };
+                let first = 10 + 10 * behind[i] + event_ms;
+                if t >= first && (t - event_ms).is_multiple_of(10) && held[i] > 0 {
+                    held[i] -= 1;
+                    out.now.set(t);
+                    s.on_hci_event(&out, &completed(u16::from(HANDLES[i]), 1));
+                }
+            }
+        }
+        (s, left_out)
+    }
+
+    #[test]
+    fn a_standing_queue_is_trimmed_on_every_cis_alike() {
+        // The controller began 6 frames late on both CIS: the queue stays
+        // full (8) and with the one waiting at least 8 SDUs stand at every
+        // completion, the stream needs 4 (lead 2, BN 1, one more)
+        let (s, left_out) = run_placed([0, 0], [6, 6], false);
+        assert_eq!(s.trims, 1);
+        assert_eq!(left_out, [4, 4]);
+        assert_eq!(s.realigns, 0);
+    }
+
+    #[test]
+    fn a_trim_also_takes_the_sdus_waiting_for_room() {
+        // 9 frames late: the controller queue (8) is full and SDUs wait for
+        // room behind it. Trimming only what comes next would leave those
+        // in the way (the delay of beta.12 stayed 120 ms after a trim)
+        let (s, left_out) = run_placed([0, 0], [9, 9], false);
+        assert!(s.trims >= 1, "{}", s.trims);
+        assert_eq!(left_out[0], left_out[1]);
+        for c in &s.cis {
+            let ahead = c.in_flight.len() + c.pending.len();
+            assert!(ahead <= 4 + TRIM_MARGIN, "{ahead} SDUs ahead of the next one");
+        }
+    }
+
+    #[test]
+    fn a_short_queue_is_not_trimmed() {
+        let (s, left_out) = run_placed([0, 0], [1, 1], false);
+        assert_eq!((s.trims, left_out), (0, [0, 0]));
+    }
+
+    #[test]
+    fn backlog_trim_keeps_what_the_stream_needs() {
+        assert_eq!(backlog_trim(6, 4), 0);
+        assert_eq!(backlog_trim(7, 4), 3);
+        assert_eq!(backlog_trim(11, 4), 7);
+        // BN 3 (a 30 ms ISO interval of 10 ms SDUs): 6 needed
+        assert_eq!(backlog_trim(8, 6), 0);
+        assert_eq!(backlog_trim(10, 6), 4);
+    }
+
+    #[test]
+    fn a_cis_a_frame_behind_is_brought_in_line_once() {
+        let (s, _, right) = run_skewed(10_000);
+        // A window left out, three behind: one SDU of the second CIS left
+        // out (its numbers skip one), then they are in line and stay so
+        assert_eq!(s.realigns, 1);
+        let gaps: Vec<u16> = right.windows(2).filter(|w| w[1] != w[0] + 1).map(|w| w[1]).collect();
+        assert_eq!(gaps.len(), 1, "{gaps:?}");
+        assert!((790..=810).contains(&gaps[0]), "{gaps:?}");
+    }
+
+    #[test]
+    fn cis_are_compared_from_their_places_in_the_cig_event() {
+        // As measured with a WF-1000XM6: the second CIS's events begin
+        // 3.1 ms after the first one's. In line: it completes 3 ms later
+        let place = [0, 3147];
+        let (s, left_out) = run_placed(place, [0, 0], false);
+        assert_eq!((s.realigns, left_out), (0, [0, 0]));
+        // The CIS that comes first a frame behind completes only 7 ms after
+        // the other one, under 80 % of a frame, and is a frame from its
+        // place all the same
+        let (s, left_out) = run_placed(place, [1, 0], false);
+        assert_eq!((s.realigns, left_out), (1, [1, 0]));
+        // The one that comes later a frame behind: 13 ms after
+        let (s, left_out) = run_placed(place, [0, 1], false);
+        assert_eq!((s.realigns, left_out), (1, [0, 1]));
+        // A place of most of a frame is not a frame behind
+        let (s, left_out) = run_placed([0, 9000], [0, 0], false);
+        assert_eq!((s.realigns, left_out), (0, [0, 0]));
+    }
+
+    #[test]
+    fn a_cis_two_frames_behind_gets_two_sdus_left_out_at_once() {
+        let (s, left_out) = run_placed([0, 3147], [2, 0], false);
+        assert_eq!((s.realigns, left_out), (1, [2, 0]));
+    }
+
+    #[test]
+    fn completions_reported_together_are_not_taken_from_their_places() {
+        // Both CIS complete at the end of the CIG event, whatever their
+        // places: no gap, so nothing is behind, even with places most of a
+        // frame apart
+        let (s, left_out) = run_placed([0, 9000], [0, 0], true);
+        assert_eq!((s.realigns, left_out), (0, [0, 0]));
+        let (s, left_out) = run_placed([0, 3147], [0, 0], true);
+        assert_eq!((s.realigns, left_out), (0, [0, 0]));
+    }
+
+    #[test]
+    fn retransmissions_do_not_count_as_a_frame_behind() {
+        // The second CIS's SDUs often need the next event (FT 2): its
+        // median completion moves an interval later, its first tries not
+        let out = Fake::default();
+        let mut s = IsoSender::new(Arc::default());
+        s.start(&out, &[0x60, 0x61], queue(2), 10_000, 8, 100);
+        out.take();
+        let mut held = 0u16;
+        for i in 1..=1500u32 {
+            at(&mut s, &out, i * 10);
+            s.on_hci_event(&out, &completed(0x60, 1));
+            // 6 of 10 SDUs through a retry an interval later
+            let retried = i % 10 < 6;
+            let n = held + u16::from(!retried);
+            if n > 0 {
+                s.on_hci_event(&out, &completed(0x61, n));
+            }
+            held = u16::from(retried);
+        }
+        assert_eq!(s.realigns, 0);
+    }
+
+    #[test]
+    fn a_realignment_waits_for_the_next_underrun() {
+        let (mut s, _, _) = run_skewed(10_000);
+        assert_eq!(s.realigns, 1);
+        assert!(!s.align_armed);
+        s.arm_alignment();
+        assert!(s.align_armed && s.align_settle == 1);
+    }
+
+    #[test]
+    fn cis_in_line_are_left_alone() {
+        let out = Fake::default();
+        let mut s = IsoSender::new(Arc::default());
+        s.start(&out, &[0x60, 0x61], queue(2), 10_000, 8, 100);
+        out.take();
+        for i in 1..=1000u32 {
+            at(&mut s, &out, i * 10);
+            s.on_hci_event(&out, &completed(0x60, 1));
+            s.on_hci_event(&out, &completed(0x61, 1));
+        }
+        assert_eq!(s.realigns, 0);
+        assert_eq!(s.cis[0].sent, s.cis[1].sent);
+    }
+
+    #[test]
+    fn an_sdu_another_cis_sent_is_not_dropped() {
+        // Both CIS full (queue 4) at the start; the left gets room just in
+        // time for SDU #4, the right only once #4 expired (its interval
+        // plus the 40 ms budget: 90 ms)
+        let out = Fake::default();
+        let mut s = IsoSender::new(Arc::default());
+        s.start(&out, &[0x60, 0x61], queue(2), 10_000, 4, 40);
+        for t in (10..=80).step_by(10) {
+            at(&mut s, &out, t);
+        }
+        out.now.set(89);
+        s.on_hci_event(&out, &completed(0x60, 1));
+        out.now.set(95);
+        s.on_hci_event(&out, &completed(0x61, 1));
+        let sends = out.sends();
+        assert!(sends.iter().any(|l| l.starts_with("send 60 #4 ")), "{sends:?}");
+        // Late, but the right CIS sends it too: both stay on the same SDUs
+        assert!(sends.iter().any(|l| l.starts_with("send 61 #4 ")), "{sends:?}");
+        assert_eq!((s.cis[0].late, s.cis[1].late), (0, 0));
+    }
+
     #[test]
     fn a_cis_that_never_completes_does_not_stop_the_other() {
         let out = Fake::default();
@@ -1689,12 +2381,12 @@ mod tests {
         assert_eq!(right.len(), 2, "{right:?}");
         let left = s.cis[0].sent;
         assert!(left >= 100, "{left}");
-        // Its SDUs wait as long as they could still be played (100 ms past
-        // their interval), older ones are dropped as late; the numbers of
-        // the right one keep counting intervals
-        assert!(s.cis[1].late >= 80, "{}", s.cis[1].late);
+        // The left CIS sent them: its SDUs wait past the time they could
+        // still be played, for another 100 ms (the wait budget), older
+        // ones are dropped as late; the numbers keep counting intervals
+        assert!(s.cis[1].late >= 70, "{}", s.cis[1].late);
         let seqs: Vec<u16> = s.cis[1].pending.iter().map(|p| p.seq).collect();
-        assert_eq!(seqs, (89..=101).collect::<Vec<u16>>());
+        assert_eq!(seqs, (79..=101).collect::<Vec<u16>>());
         // 2 s without a completion: stalled, the other plays on (no failure)
         at(&mut s, &out, 2010);
         assert!(s.take_stall().is_none());
@@ -1801,6 +2493,13 @@ mod tests {
         assert_eq!(s.take_stall().as_deref(), Some("no SDU completed on any CIS for 2 s"));
         at(&mut s, &out, 2600);
         assert!(s.take_stall().is_none());
+    }
+
+    #[test]
+    fn a_mediatek_cis_waits_longer_for_its_first_completion() {
+        assert_eq!(stall_ms(true, 0), 10_000);
+        assert_eq!(stall_ms(true, 1), STALL_MS);
+        assert_eq!(stall_ms(false, 0), STALL_MS);
     }
 
     #[test]
@@ -2000,5 +2699,67 @@ mod tests {
         );
         let st = s.stats();
         assert_eq!((st.underruns, st.silence_sets), (1, 3));
+    }
+
+    /// One BIG round of two BIS at `ms`; the slow report, if any
+    fn round_at(s: &mut IsoSender, out: &Fake, ms: u32) -> Option<String> {
+        out.now.set(ms);
+        s.on_bis_can_send_now(out, &bis_can_send(0, 0, 0x10));
+        s.on_bis_can_send_now(out, &bis_can_send(0, 1, 0x11));
+        s.take_slow()
+    }
+
+    #[test]
+    fn big_rounds_at_the_frame_rate_are_not_slow() {
+        let out = Fake::default();
+        let mut s = IsoSender::new(Arc::default());
+        s.start_big(&out, 0, &[0x10, 0x11], queue(2), 10_000, 2);
+        for i in 0..2000u32 {
+            assert_eq!(round_at(&mut s, &out, i * 10), None, "at {i}");
+        }
+        s.stop(&out);
+    }
+
+    #[test]
+    fn big_rounds_at_half_the_rate_are_reported_once_after_five_seconds() {
+        let out = Fake::default();
+        let mut s = IsoSender::new(Arc::default());
+        s.start_big(&out, 0, &[0x10, 0x11], queue(2), 10_000, 2);
+        let mut reports = Vec::new();
+        for i in 0..1000u32 {
+            if let Some(why) = round_at(&mut s, &out, i * 20) {
+                reports.push((i * 20, why));
+            }
+        }
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        let (at, why) = &reports[0];
+        assert_eq!(*at, 5000);
+        assert_eq!(why, "BIG rounds at 50 % of the frame rate for 5 s");
+        // A new start reports again
+        s.stop(&out);
+        s.start_big(&out, 0, &[0x10, 0x11], queue(2), 10_000, 2);
+        let n = (0..400u32).filter_map(|i| round_at(&mut s, &out, 30_000 + i * 20)).count();
+        assert_eq!(n, 1);
+        s.stop(&out);
+    }
+
+    #[test]
+    fn a_few_slow_seconds_between_full_rate_ones_are_not_reported() {
+        let out = Fake::default();
+        let mut s = IsoSender::new(Arc::default());
+        s.start_big(&out, 0, &[0x10, 0x11], queue(2), 10_000, 2);
+        let mut t = 0;
+        for _ in 0..5 {
+            // 4 s at half the rate, then 1 s at the full rate
+            for _ in 0..200 {
+                assert_eq!(round_at(&mut s, &out, t), None, "at {t}");
+                t += 20;
+            }
+            for _ in 0..100 {
+                assert_eq!(round_at(&mut s, &out, t), None, "at {t}");
+                t += 10;
+            }
+        }
+        s.stop(&out);
     }
 }

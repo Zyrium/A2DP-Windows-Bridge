@@ -1,0 +1,23 @@
+[package]
+name = "ssc-sys"
+description = "Samsung Scalable Codec (SSC) encoder (BSD-3-Clause) built from extern/ssc-enc, with the FFI and a small safe layer"
+version.workspace = true
+edition.workspace = true
+# The wrapper code in this crate; the C library it builds is BSD-3-Clause
+# (extern/ssc-enc/LICENSE, THIRD_PARTY_LICENSES.md)
+license.workspace = true
+publish.workspace = true
+links = "ssc_encoder"
+build = "build.rs"
+
+[features]
+# The decoder copy the encoder's own tests use (extern/ssc-enc/tests/decoder),
+# for round-trip tests; not part of the app
+decoder = []
+
+[build-dependencies]
+cc.workspace = true
+extern-version.workspace = true
+
+[lints]
+workspace = true

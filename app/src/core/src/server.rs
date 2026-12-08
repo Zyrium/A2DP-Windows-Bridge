@@ -216,7 +216,7 @@ async fn session(state: Arc<CoreState>, mut pipe: NamedPipeServer, service: bool
         tokio::select! {
             msg = read_frame::<_, serde_json::Value>(&mut rd) => {
                 let msg = match msg.map(|m| m.map(|v| parse(&client, v))) {
-                    Ok(Some(Ok(Frame::Message(m)))) => Ok(Some(m)),
+                    Ok(Some(Ok(Frame::Message(m)))) => Ok(Some(*m)),
                     Ok(Some(Ok(Frame::Unreadable(answer)))) => {
                         if let Err(e) = write_frame(&mut wr, &answer).await { break Err(e); }
                         continue;
@@ -354,7 +354,8 @@ pub(crate) fn clients() -> Vec<String> {
 
 /// A client's frame after the hello
 enum Frame {
-    Message(ClientMessage),
+    /// Boxed: a request is far larger than an answer
+    Message(Box<ClientMessage>),
     /// A request this core cannot read: the answer to it
     Unreadable(ServerMessage),
 }
@@ -368,7 +369,7 @@ fn parse(client: &str, v: serde_json::Value) -> Result<Frame, serde_json::Error>
         .flatten();
     let method = v.get("method").and_then(|m| m.as_str()).unwrap_or("?").to_owned();
     match serde_json::from_value::<ClientMessage>(v) {
-        Ok(m) => Ok(Frame::Message(m)),
+        Ok(m) => Ok(Frame::Message(Box::new(m))),
         Err(e) => {
             let Some(id) = id else { return Err(e) };
             // serde lists every method it knows: not for the client
@@ -582,7 +583,8 @@ mod tests {
         let v = serde_json::json!({"type": "request", "id": 8, "method": "rfcomm.close", "params": {}});
         assert!(matches!(parse("t", v), Ok(Frame::Unreadable(ServerMessage::Response { id: 8, .. }))));
         let v = serde_json::json!({"type": "request", "id": 9, "method": "state.snapshot"});
-        assert!(matches!(parse("t", v), Ok(Frame::Message(ClientMessage::Request { id: 9, .. }))));
+        let Ok(Frame::Message(m)) = parse("t", v) else { panic!("not read") };
+        assert!(matches!(*m, ClientMessage::Request { id: 9, .. }));
         assert!(parse("t", serde_json::json!({"type": "goodbye"})).is_err());
         assert!(parse("t", serde_json::json!({"type": "request", "method": "x"})).is_err());
     }

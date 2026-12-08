@@ -22,9 +22,9 @@ use bt_host::chips;
 use sha2::{Digest, Sha256};
 
 /// The linux-firmware commit the files and hashes are from
-pub const LINUX_FIRMWARE_COMMIT: &str = "9a80a04181713da7f8187ec928c15160137f3262";
+pub const LINUX_FIRMWARE_COMMIT: &str = "2f74cccbce855de867b985cb4add48390570ab9d";
 const PLAIN: &str = "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/rtl_bt";
-/// The firmware files are 40-130 kB
+/// The firmware files are 40-200 kB
 const MAX_FILE: u64 = 1 << 20;
 const TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -49,7 +49,7 @@ const fn src(name: &'static str, sha256: &'static str) -> Source {
     Source { name, sha256 }
 }
 
-/// Every chip of the table but Custom (linux-firmware 9a80a04)
+/// Every chip of the table but Custom (linux-firmware 2f74ccc)
 const SOURCES: &[ChipSource] = &[
     ChipSource {
         pid: 0x8771, // RTL8761BU
@@ -83,7 +83,7 @@ const SOURCES: &[ChipSource] = &[
     },
     ChipSource {
         pid: 0xB85B, // RTL8852BU
-        firmware: src("rtl8852bu_fw.bin", "c2b0d34a4ff8a8ea136993f0dc4ba657522d84231b4094c2a53cda39afc91c57"),
+        firmware: src("rtl8852bu_fw.bin", "cab2be475f16080a8ac79f054f39b4bac1f95495b04a60a65d2986b9708f50fd"),
         config: None,
     },
     ChipSource {
@@ -356,7 +356,7 @@ mod tests {
         assert_eq!(sha256_hex(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
         assert_eq!(
             url("rtl8822b_fw.bin"),
-            "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/rtl_bt/rtl8822b_fw.bin?id=9a80a04181713da7f8187ec928c15160137f3262"
+            "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/rtl_bt/rtl8822b_fw.bin?id=2f74cccbce855de867b985cb4add48390570ab9d"
         );
     }
 

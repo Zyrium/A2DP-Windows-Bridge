@@ -4,7 +4,7 @@
 //!   [`Encoder::pcm_frames_per_encode`] PCM frames.
 //! - [`sbc`]: the SBC encoder, ported from Bluedroid to Rust (bit-exact).
 //! - LDAC, aptX family, AAC, LHDC V5, Opus (Android's and PipeWire's Opus
-//!   05): safe wrappers of the C encoders
+//!   05), SSC: safe wrappers of the C encoders
 //!   (crates `*-sys`), behind cargo features.
 //! - [`aptx_adaptive`]: aptX Adaptive, a pure-Rust encoder (crate
 //!   `aptx-adaptive`), behind a cargo feature too.
@@ -17,6 +17,7 @@
 pub mod abr;
 pub mod caps;
 pub mod dev;
+pub mod g722;
 pub mod sbc;
 
 #[cfg(feature = "aac")]
@@ -33,6 +34,8 @@ pub mod ldac;
 pub mod lhdcv5;
 #[cfg(feature = "opus")]
 pub mod opus;
+#[cfg(feature = "ssc")]
+pub mod ssc;
 
 use std::fmt;
 
@@ -60,6 +63,11 @@ pub enum CodecKind {
     /// stereo, HQ or low latency ([`Quality::LowLatency`]); Auto's choice
     /// after LHDC V5 and LDAC (issue #86, confirmed on an EarFun Air Pro 4+)
     AptxAdaptive,
+    /// Samsung Scalable Codec, in its 24-bit modes the Samsung Seamless
+    /// Codec (vendor 0x00000075 / codec 0x0103): Galaxy Buds. 44.1 / 48 kHz
+    /// 16-bit, 48 kHz 24-bit, 96 kHz 24-bit, stereo. Only in developer mode
+    /// and never Auto's choice: not verified with Galaxy Buds (issue #700)
+    Ssc,
 }
 
 /// A device's codec order (its profile's `codec_order`, issue #86 round 8):
@@ -100,13 +108,13 @@ impl AutoOrder {
         self.0 == CodecKind::AUTO_PRIORITY
     }
 
-    /// Where the codec stands (0 = first). Opus 05 stands with Opus and
-    /// FastStream after the last.
+    /// Where the codec stands (0 = first). Opus 05 stands with Opus,
+    /// FastStream and SSC after the last.
     pub fn rank(&self, kind: CodecKind) -> usize {
         let at = |k: CodecKind| self.0.iter().position(|&c| c == k).unwrap_or(0);
         match kind {
             CodecKind::Opus05 => at(CodecKind::Opus),
-            CodecKind::FastStream => self.0.len(),
+            CodecKind::FastStream | CodecKind::Ssc => self.0.len(),
             k => at(k),
         }
     }
@@ -118,7 +126,7 @@ impl AutoOrder {
 }
 
 impl CodecKind {
-    pub const ALL: [CodecKind; 12] = [
+    pub const ALL: [CodecKind; 13] = [
         CodecKind::Ldac,
         CodecKind::AptxHd,
         CodecKind::AptxLl,
@@ -131,6 +139,7 @@ impl CodecKind {
         CodecKind::Opus05,
         CodecKind::FastStream,
         CodecKind::AptxAdaptive,
+        CodecKind::Ssc,
     ];
 
     /// The choice of "Auto", highest sound quality first (issue #86): LHDC
@@ -143,7 +152,7 @@ impl CodecKind {
     /// worse than SBC, so it is used only when chosen. Neither is Opus 05:
     /// only PipeWire implements it (as a sink too), it is not verified with
     /// one, and a PipeWire sink offers Android's Opus as well from PipeWire
-    /// 1.2 on.
+    /// 1.2 on. Nor SSC: not verified with Galaxy Buds (issue #700).
     pub const AUTO_PRIORITY: [CodecKind; 10] = [
         CodecKind::LhdcV5,
         CodecKind::Ldac,
@@ -158,7 +167,7 @@ impl CodecKind {
     ];
 
     /// Where the codec stands in [`CodecKind::AUTO_PRIORITY`] (0 = best).
-    /// Opus 05 stands with Opus and FastStream below SBC, so a fallback from
+    /// Opus 05 stands with Opus, FastStream and SSC below SBC, so a fallback from
     /// them still goes down the list.
     pub fn quality_rank(self) -> usize {
         AutoOrder::default().rank(self)
@@ -179,6 +188,7 @@ impl CodecKind {
             CodecKind::Opus05 => "Opus 05",
             CodecKind::FastStream => "FastStream",
             CodecKind::AptxAdaptive => "aptX Adaptive",
+            CodecKind::Ssc => "SSC",
         }
     }
 
@@ -197,6 +207,7 @@ impl CodecKind {
             CodecKind::Opus05 => "opus05",
             CodecKind::FastStream => "faststream",
             CodecKind::AptxAdaptive => "aptxad",
+            CodecKind::Ssc => "ssc",
         }
     }
 
@@ -233,7 +244,7 @@ impl CodecKind {
     /// Highest capture sample rate the codec takes
     pub fn max_sample_rate(self) -> u32 {
         match self {
-            CodecKind::Ldac | CodecKind::AptxAdaptive => 96000,
+            CodecKind::Ldac | CodecKind::AptxAdaptive | CodecKind::Ssc => 96000,
             CodecKind::LhdcV5 => 192000,
             _ => 48000,
         }
@@ -257,6 +268,7 @@ impl CodecKind {
             CodecKind::LhdcV5 => cfg!(feature = "lhdcv5"),
             CodecKind::Opus | CodecKind::Opus05 => cfg!(feature = "opus"),
             CodecKind::AptxAdaptive => cfg!(feature = "aptx-adaptive"),
+            CodecKind::Ssc => cfg!(feature = "ssc"),
         }
     }
 }
@@ -273,7 +285,7 @@ impl fmt::Display for CodecKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Quality {
     /// LDAC 990 kbps, SBC bitpool 53, SBC XQ ~552 kbps, AAC 256 kbps,
-    /// LHDC V5 1000 kbps, Opus 256 kbps
+    /// LHDC V5 1000 kbps, Opus 256 kbps, SSC 192 kbps (96 kHz: 584 kbps)
     #[default]
     High,
     /// LDAC 660 kbps, SBC bitpool 35, SBC XQ ~505 kbps, AAC 192 kbps, Opus
@@ -391,9 +403,19 @@ pub struct PeerParams {
     /// aptX Adaptive: the sink is R2 (its codec information has the
     /// capability extension), which changes the bitstream and the tables
     pub aptxad_r2: bool,
+    /// aptX Adaptive configured source-timed (the RTP
+    /// timestamp is a time to play on the piconet clock, SSRC
+    /// [`aptx_adaptive::SSRC_SOURCE_TIMED`])
+    pub aptxad_source_timed: bool,
+    /// aptX Adaptive, source-timed: the piconet clock in µs and when it was
+    /// read (None: no reading, the encoder is unavailable)
+    pub aptxad_link_clock: Option<(u32, std::time::Instant)>,
     /// LHDC V5: low latency is in the configuration (asked for and listed
     /// by the sink): the encoder runs every 10 ms instead of 20
     pub lhdcv5_low_latency: bool,
+    /// SSC: the configuration has the unlimited-bit-rate flag (the sink
+    /// lists it): up to 192 kbps at 44.1 / 48 kHz instead of 128
+    pub ssc_unlimited: bool,
 }
 
 /// Encoder setup, fixed for a stream
@@ -406,9 +428,9 @@ pub struct EncoderConfig {
     /// Media payload size per packet, RTP header excluded (the stream's MTU
     /// after the media packet size limit)
     pub mtu: u16,
-    /// 16 or 24: LDAC, aptX HD and LHDC V5 take 24-bit PCM (as I32)
+    /// 16 or 24: LDAC, aptX HD, LHDC V5 and SSC take 24-bit PCM (as I32)
     pub bits_per_sample: u8,
-    /// Adaptive bit rate (LDAC, LHDC V5, SBC and SBC XQ: the bitpool)
+    /// Adaptive bit rate (LDAC, LHDC V5, SSC, SBC and SBC XQ: the bitpool)
     pub abr: bool,
     pub peer: PeerParams,
 }
@@ -485,6 +507,17 @@ pub trait Encoder: Send {
     fn bitrate_capped(&self) -> bool {
         false
     }
+
+    /// The packets are timed by the link's clock (aptX Adaptive
+    /// source-timed): the encode thread then hands each reading of it to
+    /// [`Encoder::link_clock`]
+    fn wants_link_clock(&self) -> bool {
+        false
+    }
+
+    /// A later reading of the link's clock than
+    /// [`PeerParams::aptxad_link_clock`]: its µs and when it was read
+    fn link_clock(&mut self, _reading: (u32, std::time::Instant)) {}
 
     /// Adaptive bit rate step with the send queue depth (packets waiting);
     /// called by the encode thread when [`EncoderConfig::abr`] is set
@@ -563,6 +596,8 @@ fn create_inner(kind: CodecKind, config: &EncoderConfig) -> Result<Box<dyn Encod
         CodecKind::Opus | CodecKind::Opus05 => Ok(Box::new(opus::OpusEncoder::new(kind, config)?)),
         #[cfg(feature = "aptx-adaptive")]
         CodecKind::AptxAdaptive => Ok(Box::new(aptx_adaptive::AptxAdaptiveEncoder::new(config)?)),
+        #[cfg(feature = "ssc")]
+        CodecKind::Ssc => Ok(Box::new(ssc::SscEncoder::new(config)?)),
         #[allow(unreachable_patterns)]
         _ => Err(EncoderError::NotAvailable(kind)),
     }
@@ -586,7 +621,9 @@ mod tests {
         for q in [Standard, Mobile, MediumHigh] {
             assert_eq!(q.for_codec(CodecKind::AptxAdaptive), High, "{q:?}");
         }
-        for kind in [CodecKind::Aac, CodecKind::Sbc, CodecKind::SbcXq, CodecKind::Opus, CodecKind::Opus05] {
+        for kind in
+            [CodecKind::Aac, CodecKind::Sbc, CodecKind::SbcXq, CodecKind::Opus, CodecKind::Opus05, CodecKind::Ssc]
+        {
             for q in [Standard, Mobile, MediumHigh, LowLatency] {
                 assert_eq!(q.for_codec(kind), High, "{kind:?} {q:?}");
             }
