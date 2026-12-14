@@ -54,6 +54,11 @@ pub fn access(m: &Method) -> Access {
         | Method::StreamSetVolume { .. }
         | Method::StreamVolumeStep { .. }
         | Method::StreamSetNoiseControl { .. }
+        | Method::StreamSetEqPreset { .. }
+        | Method::StreamSetEqGains { .. }
+        | Method::StreamSetMultipoint { .. }
+        | Method::StreamSetChannelShift { .. }
+        | Method::StreamSetMono { .. }
         | Method::StreamResync => Open,
         Method::DeviceScan { .. }
         | Method::DeviceScanStop
@@ -82,9 +87,10 @@ pub fn access(m: &Method) -> Access {
         | Method::ProfileSetActive { .. } => Open,
         // For tools: a switch of a saved profile, by its name. No path, no
         // device, nothing an ordinary client could not set with the window
-        Method::ProfileSetHeadsetMic { .. } | Method::ProfileSetMicMuted { .. } | Method::ProfileSetMediaEq { .. } => {
-            Open
-        }
+        Method::ProfileSetHeadsetMic { .. }
+        | Method::ProfileSetMicMuted { .. }
+        | Method::ProfileSetMediaEq { .. }
+        | Method::ProfileSetEarbudsLowLatency { .. } => Open,
         // Developer mode only, as stream.start_broadcast: the mix of a
         // broadcast, its source and whether its volume follows Windows
         Method::AuracastMixGet { .. }
@@ -107,9 +113,17 @@ pub fn access(m: &Method) -> Access {
         | Method::MeasureSpectrum { .. }
         | Method::MeasureRecord { .. }
         | Method::MeasureSecondOutput { .. }
+        | Method::MeasureMicMonitor { .. }
+        | Method::MeasureMicRecord { .. }
         | Method::AuracastReceivers => Open,
         // Developer mode and what it sets, the chip and firmware settings
         Method::SettingsSet { .. } => Depends,
+        // Files at a path the client names, and the service's protected
+        // folder replaced or emptied
+        Method::SettingsBackup { .. }
+        | Method::SettingsInspectBackup { .. }
+        | Method::SettingsRestore { .. }
+        | Method::SettingsReset => NotInService,
         Method::AdapterList
         | Method::AdapterWindowsDevices { .. }
         | Method::AdapterRestart
@@ -120,6 +134,8 @@ pub fn access(m: &Method) -> Access {
         | Method::AdapterDownloadFirmware { .. } => Open,
         Method::AdapterAssignWinusb { .. }
         | Method::AdapterRestoreDriver { .. }
+        // Enables, restarts or resets a device, or moves its driver
+        | Method::AdapterRepair { .. }
         // Raw commands to the chip
         | Method::AdapterProbe { .. }
         | Method::AdapterRunScript { .. } => Admin,
@@ -148,6 +164,20 @@ pub fn access(m: &Method) -> Access {
         // Connects the service to any host the client names
         Method::ReceiverConnect { .. } => Admin,
         Method::ReceiverDisconnect | Method::ReceiverConfigure { .. } | Method::ReceiverStatus => Open,
+        // Makes the PC discoverable and lets any device pair and play to it
+        Method::SinkStart { .. } => Admin,
+        // The way out, and what it shows
+        Method::SinkStop | Method::SinkStatus => Open,
+        // PC audio link: asking the local networks who receives, closing
+        // pairing and forgetting a PC change nothing others could use
+        Method::PcLinkScan { .. } | Method::PcLinkPairingClose | Method::PcLinkForget { .. } => Open,
+        // Lets another PC pair and then play to this one; pairs the
+        // service with any PC the client names
+        Method::PcLinkPairingOpen | Method::PcLinkPair { .. } => Admin,
+        // Connects the service to any device the client names
+        Method::OutputsAdd { .. } => Admin,
+        // Only headphones added already
+        Method::OutputsRemove { .. } | Method::OutputsOffset { .. } | Method::OutputsCodec { .. } => Open,
         Method::MicTestRecord
         | Method::MicTestStop
         | Method::MicTestPlay

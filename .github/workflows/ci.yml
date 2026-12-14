@@ -61,9 +61,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+      # The Rust in rust-toolchain.toml, with its components and targets
+      - name: Rust
+        run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       # opus-sys takes libopus's version from `git describe` of the
       # submodule; the shallow checkout has no tags
@@ -90,7 +90,8 @@ jobs:
         shell: pwsh
         run: |
           # nusb: vendored 0.2.8 (third-party USB crate, one accessor added)
-          $allowed = 'btstack-sys','ldac-sys','openaptx-sys','fdkaac-sys','lhdcv5-sys','opus-sys','ssc-sys','lc3-sys','win-sys','nusb'
+          # gpui-pre-windows: vendored 0.3.14 (GPUI's Windows backend, resize on restore)
+          $allowed = 'btstack-sys','ldac-sys','openaptx-sys','fdkaac-sys','lhdcv5-sys','opus-sys','ssc-sys','lc3-sys','win-sys','nusb','gpui-pre-windows'
           # a counting GlobalAlloc (unsafe impl by definition) in a test
           $allowedFiles = 'crates/pipeline/tests/le_no_alloc.rs'
           $src = (Resolve-Path app/src).Path
@@ -145,7 +146,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-      - uses: dtolnay/rust-toolchain@stable
+      # The Rust in rust-toolchain.toml, with its components and targets
+      - name: Rust
+        run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-python@v5
         with:

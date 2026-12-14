@@ -49,10 +49,20 @@ le_rtn_c_to_p?: number | null, le_rtn_p_to_c?: number | null,
  */
 le_interleaved: boolean, 
 /**
- * LE Audio jitter buffer: frames over the controller queue at the
+ * LE Audio jitter buffer: frames over the prefill base at the
  * start (0..=7); None: the default (3)
  */
 le_buffer_margin?: number | null, 
+/**
+ * LE Audio jitter buffer: gives back what it holds beyond its first
+ * prefill
+ */
+le_buffer_trim: boolean, 
+/**
+ * LE Audio: SDU sets the CIS sender runs ahead of real time (1..=4);
+ * 0: the default (2)
+ */
+le_send_lead: number, 
 /**
  * LE Audio: a CIS that plays a frame behind the others is not
  * realigned
@@ -71,7 +81,27 @@ le_media_preset: string,
  */
 le_game_context: boolean, 
 /**
+ * Without low latency, the Game context next to the microphone for one
+ * stereo headset of any controller, not only Qualcomm's
+ */
+le_mic_game_any_chip: boolean, 
+/**
  * A stream with the microphone that failed is retried without it on
  * the same link
  */
-le_mic_retry_same_link: boolean, };
+le_mic_retry_same_link: boolean, 
+/**
+ * Game Mode (vendor codec, experimental) offered to headphones that
+ * list it (a build with the le-game-codec feature only)
+ */
+le_game_mode: boolean, 
+/**
+ * Game Mode's flush timeout C->P in ISO intervals (1..=8); 0: the
+ * default ([`LE_GAME_FLUSH_TIMEOUT_DEFAULT`])
+ */
+le_game_flush_timeout: number, 
+/**
+ * Game Mode's presentation delay in ms, kept within what the
+ * headphones take; 0: the preset's (10 ms, 13 for true wireless)
+ */
+le_game_presentation_ms: number, };

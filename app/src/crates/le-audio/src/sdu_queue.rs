@@ -10,7 +10,9 @@
 //! Buffering: before audio starts and after an underrun the queue holds
 //! sets back until it has `prefill` of them: queue depth + 3 at first, one
 //! more after each underrun up to queue depth + 7. A full queue
-//! ([`CAPACITY`]) drops the oldest set. While nothing can be popped the
+//! ([`CAPACITY`]) drops the oldest set. With [`SduQueue::set_trim`] the
+//! buffer also drops a set once it held at least its first prefill for
+//! [`TRIM_WINDOW`] sets on end, and buffers one set less again. While nothing can be popped the
 //! sender sends the encoded silence set ([`SduQueue::silence`]).
 //!
 //! The guard keeps the broadcast's rounds at most queue depth + 2
@@ -48,6 +50,10 @@ pub const PREFILL_EXTRA: usize = 3;
 /// The most a margin set by hand may be
 pub const PREFILL_EXTRA_MAX: u8 = 7;
 const PREFILL_GROWTH: usize = 4;
+
+/// [`SduQueue::set_trim`]: the sets sent without an underrun (a minute of 10
+/// ms frames) before a set the buffer never needed in that time is dropped
+pub const TRIM_WINDOW: u32 = 6000;
 
 /// Spare sets kept beyond [`CAPACITY`]: the one being encoded, the one
 /// being sent and the one the sender holds back for a CIS that is late
@@ -138,6 +144,7 @@ impl SendCounters {
 /// The jitter buffer
 #[derive(Debug, Clone, Default)]
 pub struct SduQueue {
+    pacing_ppm: i32,
     sets: VecDeque<SduSet>,
     silence: SduSet,
     buffering: bool,
@@ -150,9 +157,30 @@ pub struct SduQueue {
     underrun: Option<Underrun>,
     /// The margin over the controller queue; None: PREFILL_EXTRA
     extra: Option<usize>,
+    /// A developer replay sent in place of the audio (crate::replay): its
+    /// sets, one per SDU interval, and the next one
+    feed: Option<(std::sync::Arc<Vec<SduSet>>, usize)>,
+    /// [`SduQueue::set_trim`]
+    trim: bool,
+    /// The prefill the stream started with
+    prefill_first: usize,
+    /// Sets popped since the last underrun or trim, and the fewest sets left
+    /// behind by one of those pops
+    window: u32,
+    low: usize,
+    trims: u64,
 }
 
 impl SduQueue {
+    /// Rate correction shared by the CIS sender and the PCM encoder.
+    pub fn pacing_ppm(&self) -> i32 {
+        self.pacing_ppm
+    }
+
+    pub fn set_pacing_ppm(&mut self, ppm: i32) {
+        self.pacing_ppm = ppm;
+    }
+
     pub fn new() -> SduQueue {
         SduQueue { buffering: true, ..SduQueue::default() }
     }
@@ -164,22 +192,38 @@ impl SduQueue {
         self.extra = extra.map(|e| usize::from(e.min(PREFILL_EXTRA_MAX)));
     }
 
+    /// Whether the buffer gives back what it holds beyond its first prefill
+    /// (after underruns made it buffer more, or the audio's clock ran ahead
+    /// of the controller's): once every pop of [`TRIM_WINDOW`] on end left
+    /// at least the first prefill behind, the oldest set is dropped, a frame
+    /// of audio skipped, and the prefill is one set less again. Off by
+    /// default. Taken by the next [`SduQueue::configure`]
+    pub fn set_trim(&mut self, on: bool) {
+        self.trim = on;
+    }
+
     /// For a new stream: empties the queue, resets the counters, sets the
-    /// silence set (one encoded silent SDU per CIS) and the prefill for the
-    /// controller queue depth (SDUs queued per CIS)
+    /// silence set (one encoded silent SDU per CIS) and the prefill for
+    /// `queue_depth`: the controller queue depth (SDUs queued per BIS or
+    /// CIS), or for CIS the sender's lead where bt-host is told to buffer
+    /// for that
     pub fn configure(&mut self, queue_depth: u8, silence: SduSet) {
+        self.pacing_ppm = 0;
         self.sets.clear();
         self.sets.reserve(CAPACITY);
         self.spares.clear();
         self.spares.reserve(CAPACITY + SPARE_EXTRA);
         self.spares.extend(std::iter::repeat_n(&silence, CAPACITY + SPARE_EXTRA).cloned());
         self.silence = silence;
+        self.feed = None;
         self.buffering = true;
-        // The controller queue takes queue_depth SDU sets at once and the
-        // host may run queue_depth + 2 sets ahead of real time: buffer more
-        // than that
+        // A broadcast's controller queue takes queue_depth SDU sets at once
+        // and the host may run queue_depth + 2 sets ahead of real time (the
+        // CIS sender: its lead): buffer more than that
         self.prefill = usize::from(queue_depth) + self.extra.unwrap_or(PREFILL_EXTRA);
         self.prefill_max = self.prefill + PREFILL_GROWTH;
+        self.prefill_first = self.prefill;
+        (self.window, self.low, self.trims) = (0, usize::MAX, 0);
         self.stats = QueueStats::default();
         self.underrun = None;
         tracing::debug!(
@@ -203,10 +247,31 @@ impl SduQueue {
         self.sets.push_back(set);
     }
 
+    /// Sends these sets, one per SDU interval and looping, in place of the
+    /// audio from now on (a vendor codec's developer replay: its frames must
+    /// follow one another, no silence in between); until the next
+    /// [`SduQueue::configure`]
+    pub fn set_feed(&mut self, sets: Vec<SduSet>) {
+        if !sets.is_empty() {
+            self.feed = Some((std::sync::Arc::new(sets), 0));
+        }
+    }
+
     /// BTstack thread: the next set, or None while buffering / empty (an
     /// underrun when audio was flowing: the prefill grows by one up to its
     /// maximum). The caller sends [`SduQueue::silence`] for None.
     pub fn pop(&mut self) -> Option<SduSet> {
+        if self.feed.is_some() {
+            // The audio is not used: the buffer stays empty
+            while let Some(old) = self.sets.pop_front() {
+                self.recycle(old);
+            }
+            let (sets, pos) = self.feed.as_mut()?;
+            let set = sets[*pos % sets.len()].clone();
+            *pos += 1;
+            self.stats.sets_popped += 1;
+            return Some(set);
+        }
         if self.buffering && self.sets.len() >= self.prefill {
             tracing::trace!("SDU queue: prefill of {} reached, sending", self.prefill);
             self.buffering = false;
@@ -215,11 +280,15 @@ impl SduQueue {
             && let Some(set) = self.sets.pop_front()
         {
             self.stats.sets_popped += 1;
+            if self.trim {
+                self.trim_unused();
+            }
             return Some(set);
         }
         if !self.buffering {
             self.buffering = true;
             self.stats.underruns += 1;
+            (self.window, self.low) = (0, usize::MAX);
             // The audio source jitters more than the buffer covers: buffer
             // one more set from now on (bounded)
             if self.prefill < self.prefill_max {
@@ -236,6 +305,30 @@ impl SduQueue {
         }
         self.stats.silence_sets += 1;
         None
+    }
+
+    /// After a pop of audio: counts it, and at the end of a window drops the
+    /// oldest set if no pop of the window left fewer than the first prefill
+    fn trim_unused(&mut self) {
+        self.low = self.low.min(self.sets.len());
+        self.window += 1;
+        if self.window < TRIM_WINDOW {
+            return;
+        }
+        if self.low >= self.prefill_first
+            && let Some(old) = self.sets.pop_front()
+        {
+            self.trims += 1;
+            self.prefill = (self.prefill - 1).max(self.prefill_first);
+            tracing::debug!(
+                "SDU queue: {} sets were the fewest waiting in {TRIM_WINDOW}, one dropped ({} so far), prefill {}",
+                self.low,
+                self.trims,
+                self.prefill
+            );
+            self.recycle(old);
+        }
+        (self.window, self.low) = (0, usize::MAX);
     }
 
     /// The underrun the last pop ran into, for the log (Some once per
@@ -409,6 +502,85 @@ mod tests {
     }
 
     #[test]
+    fn trimming_gives_back_what_an_underrun_added() {
+        let mut q = SduQueue::new();
+        q.set_trim(true);
+        q.configure(2, vec![vec![0xEE; 4], vec![0xEE; 4]]);
+        // One underrun: the prefill grows to 6
+        for tag in 0..5 {
+            q.push(set(tag));
+        }
+        for _ in 0..5 {
+            assert!(q.pop().is_some());
+        }
+        assert_eq!(q.pop(), None);
+        assert_eq!(q.prefill(), 6);
+        for tag in 0..6 {
+            q.push(set(tag));
+        }
+        // A window in which every pop leaves 5 sets: one more than needed
+        for n in 0..TRIM_WINDOW {
+            assert_eq!(q.len(), 6, "pop {n}");
+            assert!(q.pop().is_some());
+            q.push(set(9));
+        }
+        assert_eq!((q.len(), q.prefill()), (5, 5));
+        // From then on every pop leaves 4: nothing more is dropped
+        for _ in 0..2 * TRIM_WINDOW {
+            assert!(q.pop().is_some());
+            q.push(set(9));
+        }
+        assert_eq!((q.len(), q.prefill()), (5, 5));
+        assert_eq!(q.stats().underruns, 1);
+        assert_eq!(q.stats().overflows, 0);
+    }
+
+    #[test]
+    fn trimming_keeps_a_buffer_that_was_needed_and_is_off_by_default() {
+        let fill = |q: &mut SduQueue| {
+            for tag in 0..7 {
+                q.push(set(tag));
+            }
+        };
+        // Off: 7 sets waiting stay 7
+        let mut q = configured(2);
+        fill(&mut q);
+        for _ in 0..2 * TRIM_WINDOW {
+            assert!(q.pop().is_some());
+            q.push(set(9));
+        }
+        assert_eq!(q.len(), 7);
+        // On, but one pop of each window found the buffer nearly empty
+        let mut q = SduQueue::new();
+        q.set_trim(true);
+        q.configure(2, vec![vec![0xEE; 4], vec![0xEE; 4]]);
+        fill(&mut q);
+        for n in 0..2 * TRIM_WINDOW {
+            if n % TRIM_WINDOW == 100 {
+                for _ in 0..5 {
+                    assert!(q.pop().is_some());
+                }
+                for _ in 0..5 {
+                    q.push(set(9));
+                }
+            }
+            assert!(q.pop().is_some());
+            q.push(set(9));
+        }
+        assert_eq!(q.len(), 7);
+        // On, and never fewer than 6 left: back to 5 waiting, a set a window
+        let mut q = SduQueue::new();
+        q.set_trim(true);
+        q.configure(2, vec![vec![0xEE; 4], vec![0xEE; 4]]);
+        fill(&mut q);
+        for _ in 0..3 * TRIM_WINDOW {
+            assert!(q.pop().is_some());
+            q.push(set(9));
+        }
+        assert_eq!(q.len(), 5);
+    }
+
+    #[test]
     fn full_queue_drops_the_oldest() {
         let mut q = configured(2);
         for tag in 0..CAPACITY as u8 + 3 {
@@ -557,5 +729,21 @@ mod tests {
         assert!(!g.may_send(14999));
         assert!(g.may_send(15000));
         assert_eq!(SendGuard::new(10000, 4).next_due_us(), 0);
+    }
+
+    #[test]
+    fn a_feed_replaces_the_audio_one_set_per_pop_and_loops() {
+        let mut q = SduQueue::new();
+        q.configure(2, vec![vec![0; 2]]);
+        q.set_feed(vec![vec![vec![1, 1]], vec![vec![2, 2]]]);
+        q.push(vec![vec![9, 9]]);
+        // No prefill, no silence: the feed at once, the audio dropped
+        let got: Vec<u8> = (0..3).map(|_| q.pop().unwrap()[0][0]).collect();
+        assert_eq!(got, [1, 2, 1]);
+        assert_eq!(q.len(), 0);
+        assert_eq!(q.stats().silence_sets, 0);
+        // A new stream: no feed
+        q.configure(2, vec![vec![0; 2]]);
+        assert!(q.pop().is_none());
     }
 }

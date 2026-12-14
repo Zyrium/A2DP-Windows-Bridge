@@ -10,6 +10,8 @@
 //!   packet loss concealment.
 //! - [`WavSink`]: the microphone into a WAV file instead (developer CLI,
 //!   emulator tests).
+//! - [`StereoRenderer`]: the same render for stereo music (the A2DP sink
+//!   tool, developer mode).
 //! - [`MicTap`]: the microphone test's level, recording and playback.
 //! - [`MicDsp`]: the microphone's gain, noise suppression, noise gate
 //!   and limiter, run where the queue is read (the render thread, the WAV
@@ -31,9 +33,12 @@ mod tap;
 mod uplink;
 mod wav;
 
-pub use codec::{DecoderStats, EncoderStats, FirstSound, VoiceCodec, VoiceDecoder, VoiceEncoder};
+pub use codec::{DecoderStats, EncoderStats, FirstSound, VoiceCodec, VoiceDecoder, VoiceEncoder, set_decoded_tap};
 pub use process::{MicDsp, MicSettings};
-pub use render::{PcmConsumer, PcmProducer, RenderError, RenderStats, Renderer, pcm_channel};
+pub use render::{
+    PcmConsumer, PcmCopy, PcmProducer, RenderError, RenderStats, Renderer, StereoFrame, StereoProducer, StereoRenderer,
+    pcm_channel,
+};
 pub use signal_out::SignalPlayer;
 pub use tap::MicTap;
 pub use uplink::{UplinkConsumer, UplinkSink, UplinkStats, Watch};

@@ -40,6 +40,10 @@ pub enum TrayItem {
 pub struct TrayModel {
     pub tooltip: String,
     pub items: Vec<TrayItem>,
+    /// The streaming device's battery level, drawn as the icon (#807);
+    /// None: the app icon
+    #[serde(default)]
+    pub battery: Option<u8>,
 }
 
 impl TrayModel {
@@ -323,6 +327,7 @@ mod tests {
                 TrayItem::Separator,
                 TrayItem::Check { id: "profile:0".into(), label: "X".into(), enabled: true, checked: false },
             ],
+            battery: Some(80),
         };
         let json = serde_json::to_value(ToAgent::Tray { model: model.clone() }).unwrap();
         assert_eq!(json["op"], "tray");

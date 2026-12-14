@@ -219,6 +219,19 @@ pub fn day_file(logs: &Path, offset: time::UtcOffset) -> Result<DayLogFile, Stri
     Ok(DayLogFile::new(config_of(logs), LogFile::Core, offset, keep_days))
 }
 
+/// The A2DP sink tool's process on a second adapter (sink_child): plain
+/// "LEVEL message" lines on stderr, up to debug; the core that started it
+/// writes them into its own log at their level, with its own time
+pub fn init_child() {
+    let _ = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .without_time()
+        .with_target(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .try_init();
+}
+
 /// Installs the global subscriber: filter, files, console, broadcast. Call
 /// once, first thing in main (before other threads start: the local time
 /// offset is read here).

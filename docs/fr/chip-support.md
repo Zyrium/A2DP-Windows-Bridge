@@ -43,7 +43,7 @@ La [note pour les développeurs](../chip-bringup-dev) décrit la conception qui 
 
 ## Étape 1 : confier l'adaptateur à BlueCaster
 
-1. **Paramètres > Mode développeur** : activé
+1. **Paramètres > Avancé > Mode développeur** : activé
 2. **Adaptateur** : sur la carte de l'adaptateur, cliquez sur **Remplacer par le pilote WinUSB** (Windows demande l'autorisation de l'administrateur). Pour une puce que BlueCaster ne sait pas encore utiliser, ce bouton n'est actif qu'en mode développeur.
 3. Si la carte indique **Rebranchez ou redémarrez Windows**, faites-le.
 
@@ -141,7 +141,7 @@ Avant d'écrire un chargeur, essayez la séquence capturée sur l'adaptateur à 
 
 ### Exécuter un script
 
-1. En mode développeur, ouvrez **Développeur > Puce**.
+1. En mode développeur, ouvrez **Outils > Choisir les outils** et activez **Outils de la puce et adaptateurs non pris en charge**. Ouvrez ensuite **Outils > Puce**.
 2. Choisissez l'adaptateur (sous WinUSB).
 3. Saisissez le script ou ouvrez un fichier.
 4. Cliquez sur **Exécuter**. La réponse à chaque ligne s'affiche en dessous.

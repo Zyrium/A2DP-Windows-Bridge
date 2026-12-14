@@ -122,6 +122,9 @@ pub const CLASSIFICATION: &[DataFile] = &[
     f("pairing/le_gatt_cache.txt", Place::Machine, Moved::No),
     // There only while the elevated helper runs
     f("pairing/keys_for_windows.json", Place::Machine, Moved::No),
+    // PC audio link (developer mode): its PCs are paired again (the paired
+    // list in settings.json loses the PCs without a key)
+    f("pairing/pc_link_keys.txt", Place::Machine, Moved::No),
     // Written back to Windows by the elevated helper: its input
     f("pairing/replaced_windows_keys.json", Place::Machine, Moved::No),
     // A cache of what the adapters can do

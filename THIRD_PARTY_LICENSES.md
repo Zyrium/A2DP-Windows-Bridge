@@ -20,8 +20,8 @@ repository. The Rust crates are pinned in `Cargo.lock`.
 | Component | Pinned version | License (SPDX) | Copyright | Usage | In |
 |-----------|----------------|----------------|-----------|-------|----|
 | libldac (AOSP) | `android-15.0.0_r36-4-geeee1a3` (commit `eeee1a3`) | Apache-2.0 | Sony Corporation | LDAC audio encoding | `bluecaster-core.exe` |
-| libopenaptx | 0.2.0 (tag `0.2.0`, commit `2459ed4`) | LGPL-2.1-or-later | Aurelien Jacobs, Pali Rohár | aptX / aptX HD / aptX LL audio encoding (decoding in `bluecaster_decode`, §14) | `bluecaster-core.exe` |
-| fdk-aac | `v3.0.0` (commit `a68a51a`) | FDK-AAC | Fraunhofer-Gesellschaft | AAC-LC audio encoding (decoding in `bluecaster_decode`, §14) | `bluecaster-core.exe` |
+| libopenaptx | 0.2.0 (tag `0.2.0`, commit `2459ed4`) | LGPL-2.1-or-later | Aurelien Jacobs, Pali Rohár | aptX / aptX HD / aptX LL audio encoding, and decoding for the A2DP sink tool (developer mode; also in `bluecaster_decode`, §14) | `bluecaster-core.exe` |
+| fdk-aac | `v3.0.0` (commit `a68a51a`) | FDK-AAC | Fraunhofer-Gesellschaft | AAC-LC audio encoding, and decoding for the A2DP sink tool (developer mode; also in `bluecaster_decode`, §14) | `bluecaster-core.exe` |
 | BTstack | `v1.8.3-39-g9edb5d82e` (master, commit `9edb5d82e`) | LicenseRef-BTstack (BSD-3-Clause-style **with a non-commercial clause**) | BlueKitchen GmbH; Matthias Ringwald | User-mode Bluetooth stack | `bluecaster-core.exe` |
 | Bluedroid SBC encoder, ported to Rust | ported from BTstack `9edb5d82e` (`3rd-party/bluedroid/encoder/`) | Apache-2.0 | Broadcom Corporation | SBC audio encoding (`app/src/crates/codec/src/sbc/`) | `bluecaster-core.exe` |
 | Bluedroid SBC encoder and decoder (C, bundled in BTstack) | as in BTstack `9edb5d82e` (`3rd-party/bluedroid/`) | Apache-2.0 | Broadcom Corporation; The Android Open Source Project; Open Interface North America, Inc. | mSBC voice codec of the headset microphone, §5 | `bluecaster-core.exe` |
@@ -30,11 +30,14 @@ repository. The Rust crates are pinned in `Cargo.lock`.
 | liblc3 (lc3-google, bundled in BTstack) | as in BTstack `9edb5d82e` (`3rd-party/lc3-google/`) | Apache-2.0 | Google LLC | LC3 encoding for the experimental LE Audio support (decoding in `bluecaster_decode`, §14), §17 | `bluecaster-core.exe` |
 | micro-ecc (bundled in BTstack) | as in BTstack `9edb5d82e` (`3rd-party/micro-ecc/`) | BSD-2-Clause | Kenneth MacKay | P-256 for LE Secure Connections (experimental LE Audio), §18 | `bluecaster-core.exe` |
 | LHDC-V5-Encoder (C port of the AOSP LHDC V5 encoder) | commit `3f9d198` | Apache-2.0; `src/lhdcv5_fft.c` BSD-3-Clause | The Android Open Source Project; Mark Borgerding (KISS FFT) | LHDC V5 audio encoding, §8 | `bluecaster-core.exe` |
-| libopus | 1.6.1 (tag `v1.6.1`, commit `22244de`) | BSD-3-Clause | Xiph.Org, Skype Limited, Octasic, Jean-Marc Valin, Timothy B. Terriberry, CSIRO, Gregory Maxwell, Mark Borgerding, Erik de Castro Lopo, Mozilla, Amazon | Opus audio encoding (decoding in `bluecaster_decode`, §14), §16 | `bluecaster-core.exe` |
-| SSC encoder (samsung-ssc-encoder) | commit `94f1896` | BSD-3-Clause | William Ho; Xiph.Org, Skype Limited, Octasic, Jean-Marc Valin, Timothy B. Terriberry, CSIRO, Gregory Maxwell, Mark Borgerding, Erik de Castro Lopo (parts from libopus 1.1) | SSC (Samsung Scalable / Seamless Codec) audio encoding, developer mode only (decoding in `bluecaster_decode`, §14), §24 | `bluecaster-core.exe` |
+| libopus | 1.6.1 (tag `v1.6.1`, commit `22244de`) | BSD-3-Clause | Xiph.Org, Skype Limited, Octasic, Jean-Marc Valin, Timothy B. Terriberry, CSIRO, Gregory Maxwell, Mark Borgerding, Erik de Castro Lopo, Mozilla, Amazon | Opus audio encoding, and decoding for the A2DP sink tool (developer mode; also in `bluecaster_decode`, §14), §16 | `bluecaster-core.exe` |
+| SSC encoder (samsung-ssc-encoder) | commit `94f1896` | BSD-3-Clause | William Ho; Xiph.Org, Skype Limited, Octasic, Jean-Marc Valin, Timothy B. Terriberry, CSIRO, Gregory Maxwell, Mark Borgerding, Erik de Castro Lopo (parts from libopus 1.1) | SSC (Samsung Scalable / Seamless Codec) audio encoding, developer mode only, and decoding for the A2DP sink tool (developer mode; also in `bluecaster_decode`, §14), §24 | `bluecaster-core.exe` |
 | aptx-adaptive (AKS-Logic/aptx-adaptive-linux, vendored) | upstream commit `25099004b2d3` (2026-10-22), crate 0.1.0 | MIT | Prateek Mittal (AKS-Logic) | aptX Adaptive encoding (experimental), §19 | `bluecaster-core.exe` |
-| HFreebuds (protocol description, packet cutting and test vectors) | commit `dab1f7e` | MIT | N2K02 | Huawei earbuds' sound quality mode (`app/src/crates/core/src/vendor/huawei.rs`), §20 | `bluecaster-core.exe` |
+| HFreebuds (protocol description, packet cutting and test vectors) | commit `dab1f7e` | MIT | N2K02 | Huawei earbuds' sound quality and low latency modes (`app/src/crates/core/src/vendor/huawei.rs`), §20 | `bluecaster-core.exe` |
 | LHDC-Switch (protocol use, packet cutting and test vector) | commit `b33a758` | MIT | LHDC Switch contributors | OPPO earbuds' Hi-Res mode (`app/src/crates/core/src/vendor/oppo.rs`), §21 | `bluecaster-core.exe` |
+| vivo-tws (protocol description and packet cutting) | commit `1394938` | MIT | ex1side | vivo earbuds' game mode (`app/src/crates/core/src/vendor/vivo.rs`), §25 | `bluecaster-core.exe` |
+| SonyHeadphonesClient (protocol description) | branch `v1-compat` (December 2026) | MIT | mos9527, Amr Satrio and other contributors | Sony headphones' connection mode (`app/src/crates/core/src/vendor/sony.rs`), §26 | `bluecaster-core.exe` |
+| nada and nadamas (protocol descriptions) | as read in December 2026 | MIT | chukfinley (nada); SoaOaoS and ezvk (nadamas) | Nothing earbuds' hi-res codec setting (`app/src/crates/core/src/vendor/nothing.rs`), §27 | `bluecaster-core.exe` |
 | SpanDSP G.722 encoder, ported to Rust | `g722_encode.c` 1.14 (2006) | Public domain | Steve Underwood; CMU (Chengxiang Lu, Alex Hauptmann) | G.722 encoding for ASHA hearing aids (proof of concept, `app/src/crates/codec/src/g722.rs`), §23 | `bluecaster-core.exe` |
 | Rust crates (GPUI, tokio, serde, windows, nusb, wasapi, tray-icon, ...) | `Cargo.lock` | Apache-2.0, MIT and other permissive licenses; MPL-2.0 for one (§9) | their authors | Everything written in Rust that is not BlueCaster's own | all three programs |
 | Fluent UI System Icons | as copied into `app/src/ui/src/ui/icons.rs` | MIT | Microsoft Corporation | Icons of the window | `bluecaster.exe` |
@@ -469,8 +472,8 @@ interoperability feature.
 - **Where**: all three programs. The crates and their exact versions are in
   `Cargo.lock`; BlueCaster's own crates (`app/src/crates/*`, `app/src/core`,
   `app/src/ui`, `app/src/driver`) are `Apache-2.0 OR MIT` (§13),
-  except the vendored `app/src/crates/aptx-adaptive` (§19) and
-  `app/src/crates/nusb` (below)
+  except the vendored `app/src/crates/aptx-adaptive` (§19),
+  `app/src/crates/nusb` and `app/src/crates/gpui-pre-windows` (below)
 - **License texts**: `licenses/third-party/rust-crates.txt`, generated for each release by
   [cargo-about](https://github.com/EmbarkStudios/cargo-about)
   (`installer/build-release.ps1` with `about.toml` and `installer/about.hbs`):
@@ -491,7 +494,12 @@ capture), rtrb (lock-free rings), ureq and rustls (the update check), reqwest
 and minisign-verify (in-app updates), semver, ts-rs. `nusb` 0.2.8 (Apache-2.0 OR MIT, Kevin Mehall) is built from a vendored copy,
 `app/src/crates/nusb`, with one added accessor (the WinUSB interface handle, for the
 isochronous SCO pipes); `app/src/crates/nusb/SOURCE.txt` says what was changed, and its
-license files are unchanged. Crates under other licenses:
+license files are unchanged. GPUI's Windows backend, `gpui-pre-windows` 0.3.14
+(Apache-2.0, Zed Industries), is also built from a vendored copy,
+`app/src/crates/gpui-pre-windows`, with one change (the drawing area matches the
+window's size after a restore from the taskbar);
+`app/src/crates/gpui-pre-windows/SOURCE.txt` says what was changed, and the crate's
+license file is unchanged. Crates under other licenses:
 
 | License | Crates (at the time of writing) | Note |
 |---------|----------------------------------|------|
@@ -1137,6 +1145,107 @@ patent license. Samsung, Galaxy and Galaxy Buds are trademarks of Samsung
 Electronics Co., Ltd. BlueCaster is not affiliated with or endorsed by
 Samsung, and its SSC support has not been certified by Samsung. SSC support
 is an interoperability feature.
+
+---
+
+## 25. vivo-tws (vivo earbuds protocol)
+
+- **Source**: <https://github.com/ex1side/vivo-tws>
+- **Version**: commit `1394938`, `docs/superpowers/specs/2026-12-07-vivo-tws-design.md`
+  and `crates/proto/src/frame.rs`
+- **Path in project**: `app/src/crates/core/src/vendor/vivo.rs`: `Packets` follows its
+  `Decoder`; the service, channels, handshake, time answer and game mode commands come
+  from its protocol description. The rest is written in Rust for BlueCaster
+- **License**: MIT
+- **Copyright**: Copyright (c) 2026 ex1side
+
+```text
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+---
+
+## 26. SonyHeadphonesClient (Sony headphones protocol)
+
+- **Source**: <https://github.com/mos9527/SonyHeadphonesClient>
+- **Version**: branch `v1-compat` (December 2026), its `libmdr` protocol description
+- **Path in project**: `app/src/crates/core/src/vendor/sony.rs`: the control services, the
+  frame layout, escaping, checksum and acknowledgement rules, the two protocol generations,
+  the function list and the connection mode and alert commands come from its protocol
+  description. The code is written in Rust for BlueCaster
+- **License**: MIT
+- **Copyright**: Copyright (c) 2026 mos9527, Amr Satrio and other contributors
+
+```text
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+---
+
+## 27. nada and nadamas (Nothing earbuds protocol)
+
+- **Source**: <https://github.com/chukfinley/nada> (its `docs/PROTOCOL.md`) and
+  <https://github.com/ezvk/nadamas>
+- **Version**: as read in December 2026
+- **Path in project**: `app/src/crates/core/src/vendor/nothing.rs`: the control service, the
+  frame layout and CRC, the commands for the protocol version, session start, model code and
+  hi-res codec setting, the setting's values, and that every frame must carry the CRC come from
+  their protocol descriptions. The code is written in Rust for BlueCaster
+- **License**: MIT (both)
+- **Copyright**: nada: Copyright (c) 2026 chukfinley; nadamas: Copyright (c) 2026 SoaOaoS,
+  Copyright (c) 2026 ezvk (nadamas fork)
+
+```text
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
 
 ---
 

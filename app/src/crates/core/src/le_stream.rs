@@ -41,6 +41,7 @@ use voice_link::PcmProducer;
 
 use crate::messages::Msg;
 use crate::mute_output::OutputMute;
+use crate::pc_link::RemoteMic;
 use crate::service::Inner;
 use crate::stream::{
     DefaultDeviceGuard, DiscontinuityLog, SourceRequest, StreamInfo, StreamRequest, StreamState, VolumeSync,
@@ -80,6 +81,60 @@ const MEMBER_WAIT_RECONNECT: Duration = Duration::from_secs(1);
 /// stream is set up again once (a MediaTek controller waits up to 10 s for
 /// a CIS's first completion, bt_host's STALL_FIRST_MS_MEDIATEK)
 const STALLED_START: Duration = Duration::from_secs(12);
+
+/// Heavy loss can leave the earbuds playing different frames even when
+/// both controller queues are full and report the same completion delay.
+/// Wait for two clean sender reports before setting up both CIS together.
+/// Only loss that lasted counts ([`HEAVY_REPORTS`] reports in a row, one a
+/// second): a short burst is over before the set-up, which cuts the sound
+/// again, could help.
+#[derive(Default)]
+struct LossRecovery {
+    sets: u64,
+    late: u64,
+    heavy_reports: u8,
+    clean_reports_needed: u8,
+}
+
+/// Sender reports in a row with heavy loss before the stream is set up again
+const HEAVY_REPORTS: u8 = 3;
+
+impl LossRecovery {
+    fn observe(&mut self, sets: u64, late: u64, sinks: usize) -> bool {
+        if sinks < 2 || sets < self.sets || late < self.late {
+            *self = Self { sets, late, ..Self::default() };
+            return false;
+        }
+        let frames = sets - self.sets;
+        if frames == 0 {
+            return false;
+        }
+        let dropped = late - self.late;
+        self.sets = sets;
+        self.late = late;
+        // A quarter of the SDUs in a report, with enough frames to
+        // exclude short partial reports during stream setup.
+        if frames >= 50 && dropped * 4 >= frames * sinks as u64 {
+            self.heavy_reports = self.heavy_reports.saturating_add(1);
+            if self.heavy_reports >= HEAVY_REPORTS {
+                self.clean_reports_needed = 2;
+            }
+            return false;
+        }
+        if frames >= 50 {
+            self.heavy_reports = 0;
+        }
+        if self.clean_reports_needed > 0 {
+            if dropped > 0 {
+                self.clean_reports_needed = 2;
+            } else if frames >= 50 {
+                self.clean_reports_needed -= 1;
+                return self.clean_reports_needed == 0;
+            }
+        }
+        false
+    }
+}
 /// A member that left this recently may still advertise on its way off
 const JUST_LEFT: Duration = Duration::from_secs(5);
 /// How long the rest of a set is looked for when its last earbud left,
@@ -92,6 +147,12 @@ pub use le_audio::broadcast::{
 };
 /// The codec name the UI shows (v1)
 pub const CODEC_NAME: &str = "LC3 (LE Audio)";
+
+/// The codec name a stream reports: [`CODEC_NAME`], or a vendor codec's
+/// ("Game Mode (LE Audio)")
+fn codec_name(plan: &le_audio::plan::StreamPlan) -> String {
+    plan.preset.vendor.map_or_else(|| CODEC_NAME.into(), |v| format!("{} (LE Audio)", v.name))
+}
 
 /// The silence set of a plan for `BtHost::le_start_stream`: one encoded
 /// silent LC3 SDU per CIS
@@ -163,7 +224,12 @@ impl LeStreamDetails {
             low_latency: plan.preset.name.ends_with("_gr"),
             summary: status.summary.clone(),
             presentation_delay_us: plan.presentation_delay_us,
-            codec_delay_us: lc3_delay_us(plan.preset.frame_us.into()),
+            // A vendor codec (Game Mode): its frame (no LC3 look-ahead)
+            codec_delay_us: if plan.preset.vendor.is_some() {
+                plan.preset.frame_us.into()
+            } else {
+                lc3_delay_us(plan.preset.frame_us.into())
+            },
         }
     }
 }
@@ -212,6 +278,8 @@ impl LeAudioPath {
     pub(crate) fn capture_source(source: &SourceRequest) -> Result<Source, String> {
         match source {
             SourceRequest::TestTone => Ok(crate::measure::tone_source()),
+            SourceRequest::Received => Ok(Source::Received),
+            SourceRequest::PcLink => Ok(Source::PcLink),
             SourceRequest::SystemLoopback => Ok(Source::SystemLoopback),
             SourceRequest::VirtualDevice { id, .. } if !id.is_empty() => Ok(Source::RenderDevice { id: id.clone() }),
             SourceRequest::VirtualDevice { .. } => Err("no virtual device selected".into()),
@@ -240,7 +308,12 @@ impl LeAudioPath {
         let plan = &started.status.plan;
         let rate = plan.top_sampling_hz();
         let test_tone = matches!(source, SourceRequest::TestTone);
-        let options = CaptureOptions { preferred_rate: Some(rate), fill_silence: !test_tone, raw: false };
+        let options = CaptureOptions {
+            preferred_rate: Some(rate),
+            fill_silence: !test_tone,
+            raw: false,
+            silence_behind: codec::dev::overrides().silence_behind,
+        };
         let capture = Capture::open(&LeAudioPath::capture_source(source)?, &options).map_err(|e| e.to_string())?;
         let format = capture.format();
         let channel_mask = capture.channel_mask();
@@ -331,13 +404,20 @@ impl Drop for LeAudioPath {
 
 /// The le-decode thread's output: the voice link's queue in front of the
 /// [`MicOutput`] (the renderer's drift control absorbs the headset's clock;
-/// the decode thread has none of its own)
-struct ProducerOut(PcmProducer);
+/// the decode thread has none of its own), and the paired sending PCs that
+/// ask for the microphone (PC audio link; RemoteMic never waits)
+struct ProducerOut {
+    out: PcmProducer,
+    remote: Option<(Arc<RemoteMic>, u32)>,
+}
 
 impl PcmOut for ProducerOut {
     fn push(&mut self, mono_i16: &[i16]) {
+        if let Some((remote, rate)) = &self.remote {
+            remote.push(*rate, 1, mono_i16);
+        }
         // What does not fit counts as the queue's overflow
-        self.0.push(mono_i16);
+        self.out.push(mono_i16);
     }
 }
 
@@ -350,20 +430,31 @@ pub struct LeMicPath {
     target: MicTarget,
     rate: u32,
     frame_us: u32,
+    /// The codec key the UI shows: "lc3", or "le" for a vendor codec (Game
+    /// Mode's microphone)
+    codec: &'static str,
 }
 
 impl LeMicPath {
     /// Opens `target` at the stream's source rate and starts decoding into
-    /// it, through the processing `dsp` asks for
-    pub fn start(rx: LeRxHandle, target: &MicTarget, dsp: voice_link::MicDsp) -> Result<LeMicPath, String> {
+    /// it, through the processing `dsp` asks for (and into `remote`, the
+    /// PC audio link's sending PCs that ask for it)
+    pub fn start(
+        rx: LeRxHandle,
+        target: &MicTarget,
+        dsp: voice_link::MicDsp,
+        remote: Option<Arc<RemoteMic>>,
+    ) -> Result<LeMicPath, String> {
         let rate = rx.sample_rate;
         let frame_us = rx.frame_us;
+        let codec = if rx.vendor.is_some() { "le" } else { "lc3" };
         let mut output = MicOutput::open(target, rate)?;
         let mut producer = output.producer().ok_or("the microphone output has no producer")?;
         producer.set_processing(dsp, rate);
-        let pipeline = LeRxPipeline::start(rx, Box::new(ProducerOut(producer)))?;
+        let out = ProducerOut { out: producer, remote: remote.map(|r| (r, rate)) };
+        let pipeline = LeRxPipeline::start(rx, Box::new(out))?;
         tracing::info!("LE Audio: microphone to {target} at {rate} Hz");
-        Ok(LeMicPath { pipeline: Some(pipeline), output: Some(output), target: target.clone(), rate, frame_us })
+        Ok(LeMicPath { pipeline: Some(pipeline), output: Some(output), target: target.clone(), rate, frame_us, codec })
     }
 
     /// The microphone's sampling rate
@@ -378,7 +469,7 @@ impl LeMicPath {
     /// What the UI shows while it runs
     pub fn status(&self) -> ipc::VoiceStatus {
         ipc::VoiceStatus {
-            codec: "lc3".into(),
+            codec: self.codec.into(),
             link: "le".into(),
             rate: self.rate,
             mic_device_id: self.target.device_id().to_string(),
@@ -423,9 +514,10 @@ pub fn start_mic(
     target: &MicTarget,
     stream: u32,
     dsp: voice_link::MicDsp,
+    remote: Option<Arc<RemoteMic>>,
 ) -> Result<Option<LeMicPath>, String> {
     let Some(rx) = started.rx.take() else { return Ok(None) };
-    LeMicPath::start(rx, &target.nth(stream), dsp).map(Some).inspect_err(|e| {
+    LeMicPath::start(rx, &target.nth(stream), dsp, remote).map(Some).inspect_err(|e| {
         tracing::error!("LE Audio: microphone: {e}");
     })
 }
@@ -521,6 +613,18 @@ pub fn duplex_failed_line(why: &str) -> String {
     format!("the stream with the Game context next to the microphone failed ({why}): trying the usual configuration")
 }
 
+/// The log line of a stream that failed with LC3 LL's 7.5 ms presets put
+/// first (BtHost::le_short_frames_failed), before 10 ms frames are tried
+pub fn short_frames_failed_line(why: &str) -> String {
+    format!("the stream with 7.5 ms frames failed ({why}): trying 10 ms frames first")
+}
+
+/// The log line of a stream that failed with a device's channels over two
+/// CIS (BtHost::le_split_failed), before it is tried over one
+pub fn split_failed_line(why: &str) -> String {
+    format!("the stream over two CIS to one device failed ({why}): trying a preset that fits one CIS")
+}
+
 /// LC3 manual's Game context: the headphones at `sink` with the Game
 /// context next to the microphone at exactly `mic` (Conversational), as a
 /// whole or not at all. None: `mic` is not a preset.
@@ -531,7 +635,53 @@ pub fn manual_game_duplex(sink: &str, mic: &str) -> Option<le_audio::plan::Duple
         contexts: le_audio::defs::CONTEXT_GAME,
         source_rate,
         source_preset: Some(mic.to_owned()),
+        one_cis: false,
     })
+}
+
+/// The headphones' own "Game audio with the microphone": their profile's
+/// two presets as [`manual_game_duplex`]. Used whenever the profile has
+/// them, as its presets are: behind a developer feature's switch, the
+/// presets were used and this switch was not (PR #809).
+fn profile_game_duplex(le: &LeRequest) -> Option<le_audio::plan::DuplexSinks> {
+    if !le.call_game {
+        return None;
+    }
+    manual_game_duplex(le.preferred_call_preset.as_ref()?, le.preferred_mic_preset.as_ref()?)
+}
+
+/// The request with the microphone without the profile's presets for it
+/// (the automatic choice, or Developer > Debug's presets every device
+/// takes): what a stream is tried with after the profile's presets failed
+/// next to the microphone. None: the profile has none.
+fn automatic_call_request(le: &LeRequest, d: &LeDebug) -> Option<LeStreamRequest> {
+    if le.preferred_call_preset.is_none() && le.preferred_mic_preset.is_none() {
+        return None;
+    }
+    let (mut request, _) =
+        stream_request(&LeRequest { preferred_preset: None, preferred_mic_preset: None, ..le.clone() });
+    request.conversational = true;
+    apply_debug(&mut request, d);
+    Some(request)
+}
+
+/// The log line of a stream with the microphone that failed with the
+/// profile's presets, before it is tried with the automatic ones
+pub fn profile_presets_failed_line(why: &str) -> String {
+    format!("the stream with the profile's presets next to the microphone failed ({why}): trying the automatic ones")
+}
+
+/// Microphone SDUs after which a stream with the Game context next to the
+/// microphone is checked for a silent microphone (about 1.5 s of 10 ms
+/// frames)
+const GAME_MIC_CHECK_SDUS: u64 = 150;
+
+/// The microphone of a stream with the Game context on the sinks delivers
+/// nothing usable: SDUs arrive and not one frame was decoded (a
+/// WH-1000XM6 sends every SDU with a bad status then and works with
+/// Conversational, PR #809)
+fn game_mic_silent(c: &pipeline::le_rx::MicCounters) -> bool {
+    c.sdus >= GAME_MIC_CHECK_SDUS && c.decoded == 0
 }
 
 pub(crate) fn stream_request(le: &LeRequest) -> (LeStreamRequest, bool) {
@@ -554,9 +704,24 @@ pub(crate) fn stream_request(le: &LeRequest) -> (LeStreamRequest, bool) {
     }
     request.conversational = le.headset_mic == bt_host::HeadsetMic::On;
     request.source_rate = le.mic_rate;
+    request.source_side = le.mic_side;
     // The profile's choice (or --le-low-latency); a preset chosen wins
     let low_latency = le.low_latency && le.preset.is_none() && preferred.is_none();
     (request, low_latency)
+}
+
+/// The LC3 choice of `next` (LC3 or LC3 LL, the profile's presets) into the
+/// session's request `le`: what [`Service::change_le_codec`] changes in
+/// place. The devices, the microphone and its output stay the session's.
+///
+/// [`Service::change_le_codec`]: crate::service::Service::change_le_codec
+pub(crate) fn take_codec_choice(le: &mut LeRequest, next: &LeRequest) {
+    le.low_latency = next.low_latency;
+    le.preferred_preset = next.preferred_preset.clone();
+    le.preferred_call_preset = next.preferred_call_preset.clone();
+    le.call_game = next.call_game;
+    le.preferred_mic_preset = next.preferred_mic_preset.clone();
+    le.mic_side = next.mic_side;
 }
 
 /// How long nobody must record (after [`crate::voice::AutoWatch`]'s own
@@ -564,6 +729,10 @@ pub(crate) fn stream_request(le: &LeRequest) -> (LeStreamRequest, bool) {
 /// stream up again is a gap in the sound, so an app that opens the
 /// microphone again soon does not cost two (issue #86).
 const LE_AUTO_IDLE: Duration = Duration::from_secs(3);
+
+/// How often Auto looks up the microphone's output again while an app
+/// records and that output feeds the stream (issue #674)
+const AUTO_RECHECK: Duration = Duration::from_secs(2);
 
 /// Auto for an LE stream: the stream starts without the microphone and is
 /// set up again with it while an app records from the microphone's output,
@@ -689,26 +858,67 @@ pub(crate) fn run(inner: &Arc<Inner>, req: StreamRequest) {
 
     // The headset microphone: its output is checked before the stream asks
     // for the conversational configuration; refused, the stream plays
-    // without it and the status says why
+    // without it and the status says why. Auto checks again each time an
+    // app starts recording: the default output that fed the stream may have
+    // changed since (issue #674)
+    let auto = le.headset_mic == bt_host::HeadsetMic::Auto;
     let (mic_target, mic_note) = match le_mic_target(le.headset_mic.is_on(), le.mic_output.as_deref(), &req.source) {
         Ok(t) => (t, None),
+        Err(_) if auto => {
+            tracing::info!("LE Audio: auto: the microphone is checked again once an app records");
+            (None, None)
+        }
         Err(m) => (None, Some(m)),
     };
-    if mic_target.is_none() {
+    if mic_target.is_none() && !auto {
         le.headset_mic = bt_host::HeadsetMic::Off;
     }
+    // Auto: the microphone's output as last checked
+    let mic_target = std::cell::RefCell::new(mic_target);
+    // Auto: an app records, and the microphone's output feeds the stream
+    let mut auto_blocked = false;
+    // When that output was last looked up while it fed the stream
+    let mut auto_checked: Option<Instant> = None;
     let mut mic_note = mic_note;
-    let (mut request, low_latency) = stream_request(&le);
-    // With the microphone: the headphones' own preset for it
-    let (mut call_request, _) =
-        stream_request(&LeRequest { preferred_preset: le.preferred_call_preset.clone(), ..le.clone() });
-    call_request.conversational = true;
-    if req.developer_codecs
-        && le.call_game
-        && let (Some(sink), Some(mic)) = (&le.preferred_call_preset, &le.preferred_mic_preset)
-    {
-        call_request.duplex_sinks = manual_game_duplex(sink, mic);
-    }
+    let le_debug = debug();
+    // The requests without and with the microphone, and GMAP's low latency
+    // (also for the LC3 choice changed while it streams)
+    let requests = |le: &LeRequest| -> (LeStreamRequest, LeStreamRequest, Option<LeStreamRequest>, bool) {
+        let (mut request, low_latency) = stream_request(le);
+        // With the microphone: the headphones' own preset for it
+        let (mut call_request, _) =
+            stream_request(&LeRequest { preferred_preset: le.preferred_call_preset.clone(), ..le.clone() });
+        call_request.conversational = true;
+        call_request.duplex_sinks = profile_game_duplex(le);
+        // The microphone's earbud: a setting of developer mode, Auto outside it
+        if !inner.developer() {
+            request.source_side = le_audio::plan::MicSide::Auto;
+            call_request.source_side = le_audio::plan::MicSide::Auto;
+        }
+        // The headphones' own presets (their profile) win over the ones every
+        // device takes (the LC3 cards' Developer tab)
+        apply_debug(
+            &mut request,
+            &device_first(&le_debug, le.preferred_preset.as_ref(), le.preferred_mic_preset.as_ref()),
+        );
+        apply_debug(
+            &mut call_request,
+            &device_first(&le_debug, le.preferred_call_preset.as_ref(), le.preferred_mic_preset.as_ref()),
+        );
+        // Game Mode with its microphone (developer test, game_codec.json):
+        // Game Mode stays the sinks' preset next to the microphone. The
+        // planner tries it before the microphone's presets only where the
+        // table has its microphone; a group without Game Mode gets the usual
+        // LC3 stream with the microphone (the sinks following it)
+        if bt_host::game_mic().is_some() && request.preset_order.first().is_some_and(|p| p == le_audio::presets::GAME) {
+            call_request.preset_order.retain(|p| p != le_audio::presets::GAME);
+            call_request.preset_order.insert(0, le_audio::presets::GAME.into());
+        }
+        // A media preset from Developer > Debug is taken as it is
+        let low_latency = low_latency && le_debug.media_preset.is_empty();
+        (request, call_request, automatic_call_request(le, &le_debug), low_latency)
+    };
+    let (request, call_request, auto_call_request, low_latency) = requests(&le);
     // Auto: the microphone only while an app records from its output (the
     // classic stream's watcher), the stream set up again on the same links
     let mut auto_watch = (le.headset_mic == bt_host::HeadsetMic::Auto).then(crate::voice::AutoWatch::default);
@@ -721,16 +931,6 @@ pub(crate) fn run(inner: &Arc<Inner>, req: StreamRequest) {
             }
         })
     };
-    let le_debug = debug();
-    // The headphones' own presets (their profile) win over the ones every
-    // device takes (the LC3 cards' Developer tab)
-    apply_debug(&mut request, &device_first(&le_debug, le.preferred_preset.as_ref(), le.preferred_mic_preset.as_ref()));
-    apply_debug(
-        &mut call_request,
-        &device_first(&le_debug, le.preferred_call_preset.as_ref(), le.preferred_mic_preset.as_ref()),
-    );
-    // A media preset from Developer > Debug is taken as it is
-    let low_latency = low_latency && le_debug.media_preset.is_empty();
     if le_debug != LeDebug::default() {
         tracing::info!("LE Audio: Developer > Debug: {le_debug:?}");
     }
@@ -740,11 +940,34 @@ pub(crate) fn run(inner: &Arc<Inner>, req: StreamRequest) {
     // next to a 16 kHz microphone) failed: the usual configuration from
     // then on, where the sinks follow the microphone
     let duplex_refused = std::cell::Cell::new(false);
+    // A stream over two CIS to one device failed: one CIS from then on
+    // (two CIS to a WH-CH530 on a Realtek adapter: 0x3E, then the link
+    // went)
+    let one_cis = std::cell::Cell::new(false);
+    // A stream with the microphone failed with the profile's presets for
+    // it: the automatic ones from then on (an EchoBeatz on an Intel
+    // adapter: 48_5_1 + 32_1_1 over 2 CIS, Create CIS 0x0D with either
+    // context, where 32_2_2 + 32_2_2 streams)
+    let profile_refused = std::cell::Cell::new(false);
+    // A stream with LC3 LL's 7.5 ms presets first failed (headphones
+    // without a GMAP role, issue #828): 48_6_1 first from then on
+    let short_frames_refused = std::cell::Cell::new(false);
+    // The stream that plays has the Game context next to the microphone
+    // (duplex sinks planned): watched for a silent microphone
+    let duplex_live = std::cell::Cell::new(false);
+    // Without and with the microphone, and with it without the profile's
+    // presets (None: it has none): another LC3 choice while it streams
+    // replaces them
+    let asks = std::cell::RefCell::new((request, call_request, auto_call_request));
     // The request without or with the microphone
     let ask = |mic: bool| -> LeStreamRequest {
-        let mut r = if mic { call_request.clone() } else { request.clone() };
+        let asks = asks.borrow();
+        let automatic = asks.2.as_ref().filter(|_| mic && profile_refused.get());
+        let mut r = automatic.cloned().unwrap_or_else(|| if mic { asks.1.clone() } else { asks.0.clone() });
         r.conversational = mic;
         r.duplex_refused = duplex_refused.get();
+        r.one_cis_per_device = one_cis.get();
+        r.short_frames_refused = short_frames_refused.get();
         r
     };
     host.le_set_low_latency(low_latency);
@@ -759,9 +982,15 @@ pub(crate) fn run(inner: &Arc<Inner>, req: StreamRequest) {
     let mic_refused = std::cell::Cell::new(false);
     // The stream has (or asks for) the microphone now: On always, Auto while
     // an app records
-    let mic_live = std::cell::Cell::new(request.conversational);
+    let mic_live = std::cell::Cell::new(asks.borrow().0.conversational);
     // `skip`: members of the set on their way off, left out (they join later)
     let connect_and_stream = |how: SetUp, skip: &[[u8; 6]]| -> Result<LeStreamStarted, Msg> {
+        // The earbuds start anew: the shift set by ear was the last stream's.
+        // Mono, the help for setting it, stays until the next connection
+        pipeline::le::set_channel_shift(0);
+        if how == SetUp::First {
+            pipeline::le::set_mono(false);
+        }
         // (a rejoin keeps the status "earbud back" its caller shows)
         if how != SetUp::Rejoin {
             inner.notify(StreamState::Connecting, Msg::new("status.connecting_device"));
@@ -803,6 +1032,49 @@ pub(crate) fn run(inner: &Arc<Inner>, req: StreamRequest) {
             ids = new_link(ids)?;
             r = host.le_start_stream(ids.clone(), asked.clone(), &le_silence_set);
         }
+        // Two CIS to one device failed: a preset that fits one
+        if let Err(e) = &r
+            && host.le_split_failed()
+            && how != SetUp::Rejoin
+            && !stopped()
+        {
+            tracing::warn!("LE Audio: {}", split_failed_line(e));
+            host.le_stop_stream();
+            one_cis.set(true);
+            asked = ask(asked.conversational);
+            ids = new_link(ids)?;
+            r = host.le_start_stream(ids.clone(), asked.clone(), &le_silence_set);
+        }
+        // LC3 LL's 7.5 ms presets failed (after one CIS was tried, where
+        // that was the cause): 10 ms frames first
+        if let Err(e) = &r
+            && host.le_short_frames_failed()
+            && how != SetUp::Rejoin
+            && !stopped()
+        {
+            tracing::warn!("LE Audio: {}", short_frames_failed_line(e));
+            host.le_stop_stream();
+            short_frames_refused.set(true);
+            asked = ask(asked.conversational);
+            ids = new_link(ids)?;
+            r = host.le_start_stream(ids.clone(), asked.clone(), &le_silence_set);
+        }
+        // The profile's presets next to the microphone failed: the
+        // automatic ones, before the microphone is given up
+        if let Err(e) = &r
+            && asked.conversational
+            && !profile_refused.get()
+            && asks.borrow().2.is_some()
+            && how != SetUp::Rejoin
+            && !stopped()
+        {
+            tracing::warn!("LE Audio: {}", profile_presets_failed_line(e));
+            host.le_stop_stream();
+            profile_refused.set(true);
+            asked = ask(true);
+            ids = new_link(ids)?;
+            r = host.le_start_stream(ids.clone(), asked.clone(), &le_silence_set);
+        }
         if let Err(e) = &r
             && asked.conversational
             && how != SetUp::Rejoin
@@ -813,8 +1085,9 @@ pub(crate) fn run(inner: &Arc<Inner>, req: StreamRequest) {
             mic_refused.set(true);
             asked = ask(false);
             ids = new_link(ids)?;
-            r = host.le_start_stream(ids, asked, &le_silence_set);
+            r = host.le_start_stream(ids, asked.clone(), &le_silence_set);
         }
+        duplex_live.set(r.as_ref().is_ok_and(|s| asked.planned_duplex(&s.status.plan)));
         let r = r.map_err(|e| {
             tracing::debug!("le stream: start failed after {} ms: {e}", t.elapsed().as_millis());
             host.le_stop_stream();
@@ -835,9 +1108,10 @@ pub(crate) fn run(inner: &Arc<Inner>, req: StreamRequest) {
     // member back failed to join, or all of it again): nothing is looked
     // for or connected
     let stream_to = |ids: Vec<LeDeviceId>| -> Result<LeStreamStarted, Msg> {
+        pipeline::le::set_channel_shift(0);
         host.le_set_member_wait(Some(Duration::ZERO));
-        let asked = ask(mic_live.get() && !mic_refused.get());
-        let mut r = host.le_start_stream(ids.clone(), asked, &le_silence_set);
+        let mut asked = ask(mic_live.get() && !mic_refused.get());
+        let mut r = host.le_start_stream(ids.clone(), asked.clone(), &le_silence_set);
         // (on the same links, as everything here)
         if let Err(e) = &r
             && host.le_duplex_failed()
@@ -846,8 +1120,32 @@ pub(crate) fn run(inner: &Arc<Inner>, req: StreamRequest) {
             tracing::warn!("LE Audio: {}", duplex_failed_line(e));
             host.le_stop_stream();
             duplex_refused.set(true);
-            r = host.le_start_stream(ids, ask(true), &le_silence_set);
+            asked = ask(true);
+            r = host.le_start_stream(ids.clone(), asked.clone(), &le_silence_set);
         }
+        if let Err(e) = &r
+            && host.le_short_frames_failed()
+            && !stopped()
+        {
+            tracing::warn!("LE Audio: {}", short_frames_failed_line(e));
+            host.le_stop_stream();
+            short_frames_refused.set(true);
+            asked = ask(asked.conversational);
+            r = host.le_start_stream(ids.clone(), asked.clone(), &le_silence_set);
+        }
+        if let Err(e) = &r
+            && asked.conversational
+            && !profile_refused.get()
+            && asks.borrow().2.is_some()
+            && !stopped()
+        {
+            tracing::warn!("LE Audio: {}", profile_presets_failed_line(e));
+            host.le_stop_stream();
+            profile_refused.set(true);
+            asked = ask(true);
+            r = host.le_start_stream(ids, asked.clone(), &le_silence_set);
+        }
+        duplex_live.set(r.as_ref().is_ok_and(|s| asked.planned_duplex(&s.status.plan)));
         r.map_err(|e| {
             host.le_stop_stream();
             Msg::with("error.le_audio_stream", &[&e])
@@ -855,7 +1153,7 @@ pub(crate) fn run(inner: &Arc<Inner>, req: StreamRequest) {
     };
     // Where the microphone of a stream set up goes: none while the stream
     // has none
-    let mic_now = || mic_target.as_ref().filter(|_| mic_live.get() && !mic_refused.get());
+    let mic_now = || mic_target.borrow().clone().filter(|_| mic_live.get() && !mic_refused.get());
     let mut started = match connect_and_stream(SetUp::First, &[]) {
         Ok(s) => s,
         Err(m) => {
@@ -895,7 +1193,7 @@ pub(crate) fn run(inner: &Arc<Inner>, req: StreamRequest) {
     let mut switch_default_again = false;
     // The TWS matrix mixer (developer mode), when turned on: from the
     // stream's start on, its cells followed while it runs
-    crate::matrix_mix::set_developer(inner.developer());
+    crate::matrix_mix::set_tws_in_force(inner.tws_mixer());
     let tws_mix = crate::matrix_mix::tws_for_stream(inner.config_dir());
     let mut audio = match LeAudioPath::start(
         &source,
@@ -917,7 +1215,7 @@ pub(crate) fn run(inner: &Arc<Inner>, req: StreamRequest) {
     };
     // The headset microphone (a conversational stream)
     let mut mic_streams = 1;
-    let mut mic = open_mic(inner, &mut started, mic_now(), mic_streams, &mut mic_note);
+    let mut mic = open_mic(inner, &mut started, mic_now().as_ref(), mic_streams, &mut mic_note);
 
     let report =
         |started: &LeStreamStarted, audio: Option<&LeAudioPath>, note: Option<&Msg>, source: &SourceRequest| {
@@ -946,8 +1244,8 @@ pub(crate) fn run(inner: &Arc<Inner>, req: StreamRequest) {
             inner.set_le_stream(Some(details));
             inner.mic_rates(plan.source.as_ref().map(|s| s.rates.clone()).unwrap_or_default());
             inner.stream_info(StreamInfo {
-                codec: CODEC_NAME.into(),
-                bitrate_kbps: plan.preset.kbps_per_channel() * channels,
+                codec: codec_name(plan),
+                bitrate_kbps: plan.sink_kbps(),
                 sample_rate: rate,
                 channels,
                 bits: 0,
@@ -969,6 +1267,9 @@ pub(crate) fn run(inner: &Arc<Inner>, req: StreamRequest) {
     // The set first: the other earbud is never saved as a device of its own
     inner.learn_le_set(&host, &req.device, &started.status.devices, le.extra_devices.is_empty());
     inner.save_le_device(&addr, &req.device_name);
+    // Saved under a private address before its first pairing: under its
+    // identity from now on, one device with its classic side (issue #827)
+    inner.learn_le_identity(&host, &req.device, &started.status.devices);
 
     // Windows volume <-> headset volume through the VCP module
     let mut sync_volume = source != SourceRequest::TestTone && req.volume_sync != VolumeSync::Off;
@@ -1004,6 +1305,12 @@ pub(crate) fn run(inner: &Arc<Inner>, req: StreamRequest) {
     let mut stream_at = Instant::now();
     let mut rebuild = false;
     let mut rebuilt = false;
+    let mut recovery = LossRecovery::default();
+    let mut last_recovery: Option<Instant> = None;
+    // The set-up asked for is the one after heavy loss
+    let mut recovering = false;
+    // Another LC3 choice waits to be set up on the same links
+    let mut codec_switch = false;
     'session: while !stopped() {
         inner.wait_tick(Duration::from_millis(200));
         if stopped() {
@@ -1070,7 +1377,8 @@ pub(crate) fn run(inner: &Arc<Inner>, req: StreamRequest) {
         // The flag after the count: a stream lost ends its sending, which
         // looks like no stalled CIS and is no reason to say "Connected". The
         // devices after the flag: the one that ended the stream is in there.
-        let stalled = host.le_stream_stats().cis_stalled;
+        let stats = host.le_stream_stats();
+        let stalled = stats.cis_stalled;
         lost |= host.le_stream_lost();
         let dropped = host.le_stream_dropped();
         if stalled != shown_stalled && !lost {
@@ -1088,11 +1396,32 @@ pub(crate) fn run(inner: &Arc<Inner>, req: StreamRequest) {
             } else {
                 tracing::info!("LE Audio: every CIS gets audio through again");
                 rebuild = false;
+                recovering = false;
                 inner.notify(
                     StreamState::Streaming,
                     mic_note.clone().unwrap_or_else(|| set_status(&host, &started, &dropped, 0)),
                 );
             }
+        }
+        let sinks = started.status.plan.cis.iter().filter(|c| !c.channels.is_empty()).count();
+        let recovered = recovery.observe(stats.sets_sent, stats.late_sdus, sinks);
+        if (recovered || (sinks == 2 && stats.cis_resync_needed))
+            && !lost
+            && stalled == 0
+            && dropped.is_empty()
+            && joining.is_none()
+            && !codec_switch
+            && inner.auto_reconnect()
+            && last_recovery.is_none_or(|at| at.elapsed() >= Duration::from_secs(60))
+        {
+            if stats.cis_resync_needed {
+                tracing::warn!("LE Audio: CIS remain out of step after loss, restarting together");
+            } else {
+                tracing::warn!("LE Audio: delivery recovered after heavy loss, restarting the CIS together");
+            }
+            last_recovery = Some(Instant::now());
+            rebuild = true;
+            recovering = true;
         }
         if let Some(v) = volume.as_mut() {
             v.tick(sync_volume, &crate::volume_sync::LeHeadphones(&host));
@@ -1109,6 +1438,16 @@ pub(crate) fn run(inner: &Arc<Inner>, req: StreamRequest) {
             stop_mic(inner, &mut mic);
             mic_note = Some(Msg::new("status.headset_mic_output_failed"));
             inner.notify(StreamState::Streaming, Msg::new("status.headset_mic_output_failed"));
+        }
+        // The Game context next to the microphone, and the microphone
+        // delivers nothing: set up again the usual way, once
+        if duplex_live.get() && !lost && mic.as_ref().is_some_and(|m| game_mic_silent(&m.stats())) {
+            tracing::warn!(
+                "LE Audio: no microphone frame decoded with the Game context next to it: setting the stream up again the usual way"
+            );
+            duplex_live.set(false);
+            duplex_refused.set(true);
+            rebuild = true;
         }
         // With none left the stream is lost: the flag may have come after it
         // was read above, for the next time
@@ -1210,25 +1549,90 @@ pub(crate) fn run(inner: &Arc<Inner>, req: StreamRequest) {
             && let Some(w) = auto_watch.as_mut()
         {
             let now = Instant::now();
-            let recording = w.poll(le.mic_output.as_deref(), now, Some(&waker));
+            let remote = inner.pc_link.remote_mic().wanted();
+            let recording = w.poll(le.mic_output.as_deref(), now, Some(&waker), remote);
             switch_mic = auto_mic.switch(mic_live.get(), recording, now);
+            if switch_mic == Some(true) {
+                // Where the microphone goes now: an output that feeds the
+                // stream keeps it out (looked up at most every
+                // AUTO_RECHECK while it does)
+                let due = auto_checked.is_none_or(|t: Instant| now.duration_since(t) >= AUTO_RECHECK);
+                let checked = if due {
+                    auto_checked = Some(now);
+                    Some(le_mic_target(true, le.mic_output.as_deref(), &req.source))
+                } else {
+                    None
+                };
+                match checked {
+                    Some(Ok(t)) => {
+                        *mic_target.borrow_mut() = t;
+                        auto_blocked = false;
+                        auto_checked = None;
+                    }
+                    Some(Err(m)) => {
+                        switch_mic = None;
+                        if !std::mem::replace(&mut auto_blocked, true) {
+                            tracing::warn!(
+                                "LE Audio: auto: an app records, but the microphone output feeds the stream"
+                            );
+                            inner.notify(StreamState::Streaming, m.clone());
+                            mic_note = Some(m);
+                        }
+                    }
+                    None => switch_mic = None,
+                }
+            } else if !recording && std::mem::take(&mut auto_blocked) {
+                // Nobody records any more: the refusal no longer applies
+                auto_checked = None;
+                mic_note = None;
+                inner.notify(StreamState::Streaming, set_status(&host, &started, &[], 0));
+            }
         }
-        if !lost && !member_back && !rebuild && switch_mic.is_none() {
+        // Another LC3 choice (LC3 or LC3 LL, a preset) saved while it
+        // streams: the requests change now, the streams are set up again on
+        // the same links once nothing else does (a reconnect meanwhile
+        // takes them as they are)
+        if let Some(next) = inner.take_le_codec_change() {
+            tracing::info!(
+                "LE Audio: another LC3 choice: low latency {} -> {}, preset {:?} -> {:?}",
+                le.low_latency,
+                next.low_latency,
+                le.preferred_preset,
+                next.preferred_preset
+            );
+            take_codec_choice(&mut le, &next);
+            let (request, call_request, auto_call_request, low_latency) = requests(&le);
+            tracing::debug!("le stream: stream request {request:?}, low latency {low_latency}");
+            *asks.borrow_mut() = (request, call_request, auto_call_request);
+            duplex_refused.set(false);
+            profile_refused.set(false);
+            host.le_set_low_latency(low_latency);
+            codec_switch = true;
+        }
+        let switch_codec = codec_switch && !lost && !member_back && !rebuild && joining.is_none();
+        if !lost && !member_back && !rebuild && switch_mic.is_none() && !switch_codec {
             continue;
         }
 
         // Set up again with a member back, as it was (a CIS that got no audio
-        // through from the start), or with the microphone added or removed
-        // (Auto, on the same links)
-        if member_back || switch_mic.is_some() || (rebuild && !lost) {
+        // through from the start), with the microphone added or removed
+        // (Auto, on the same links) or with another LC3 choice (on the same
+        // links too)
+        if member_back || switch_mic.is_some() || switch_codec || (rebuild && !lost) {
             rebuild = false;
+            codec_switch = false;
+            if switch_codec {
+                tracing::info!("LE Audio: setting the stream up again with the LC3 choice saved");
+            }
+            // The microphone and the LC3 choice switch without a status:
+            // the stream stays Streaming, as for a short gap
             if let Some(on) = switch_mic {
                 tracing::info!(
                     "LE Audio: auto: setting the stream up again {} the microphone",
                     if on { "with" } else { "without" }
                 );
                 mic_live.set(on);
-            } else {
+            } else if !switch_codec {
                 inner.notify(
                     StreamState::Connecting,
                     Msg::new(if member_back { "status.le_set_member_back" } else { "status.connecting_device" }),
@@ -1244,7 +1648,10 @@ pub(crate) fn run(inner: &Arc<Inner>, req: StreamRequest) {
             host.le_stop_stream();
             stop_mic(inner, &mut mic);
             // A stall right after a microphone switch may set it up again once
-            rebuilt = !member_back && switch_mic.is_none();
+            // So may one after heavy loss: the stream played until now,
+            // and must not be left with a CIS that gets no audio through
+            rebuilt = !member_back && switch_mic.is_none() && !switch_codec && !recovering;
+            recovering = false;
             let again = match (member_back, lost) {
                 (true, false) => connect_and_stream(SetUp::Rejoin, &[]),
                 // Nothing plays meanwhile
@@ -1304,9 +1711,10 @@ pub(crate) fn run(inner: &Arc<Inner>, req: StreamRequest) {
                     (lost, shown_lost, let_go) = (false, false, false);
                     left.clear();
                     stream_at = Instant::now();
+                    recovery = LossRecovery::default();
                     rejoin.restored(Instant::now(), host.le_set_members_missing() == 0);
                     mic_streams += 1;
-                    mic = open_mic(inner, &mut started, mic_now(), mic_streams, &mut mic_note);
+                    mic = open_mic(inner, &mut started, mic_now().as_ref(), mic_streams, &mut mic_note);
                     audio = match LeAudioPath::start(
                         &source,
                         &started,
@@ -1464,10 +1872,11 @@ pub(crate) fn run(inner: &Arc<Inner>, req: StreamRequest) {
         (lost, shown_lost, let_go) = (false, false, false);
         left.clear();
         stream_at = Instant::now();
-        (rebuild, rebuilt) = (false, false);
+        recovery = LossRecovery::default();
+        (rebuild, rebuilt, codec_switch) = (false, false, false);
         tracing::info!("LE Audio stream restored: {}", started.status.summary);
         mic_streams += 1;
-        mic = open_mic(inner, &mut started, mic_now(), mic_streams, &mut mic_note);
+        mic = open_mic(inner, &mut started, mic_now().as_ref(), mic_streams, &mut mic_note);
         audio = match LeAudioPath::start(
             &source,
             &started,
@@ -1537,7 +1946,7 @@ fn open_mic(
     note: &mut Option<Msg>,
 ) -> Option<LeMicPath> {
     let target = target?;
-    match start_mic(started, target, stream, inner.mic_dsp.clone()) {
+    match start_mic(started, target, stream, inner.mic_dsp.clone(), Some(inner.pc_link.remote_mic())) {
         Ok(Some(m)) => {
             inner.voice_status(Some(m.status()));
             *note = None;
@@ -2305,6 +2714,9 @@ fn connect_devices(
                 look_for.retain(|a| !skip.contains(a));
             }
         }
+        // Addresses that were seen and gave no answer: another one first
+        let mut silent: Vec<[u8; 6]> = Vec::new();
+        let mut advert = String::new();
         for attempt in 1..=LINK_TRIES {
             let mut seen = false;
             // One connected already (the earbud that played on, one connected
@@ -2319,7 +2731,7 @@ fn connect_devices(
                 addr = d.addr.addr;
                 target = d.addr;
                 tracing::debug!("le connect: {} connected already as {:?}", bt_host::addr_str(&addr), d.id);
-            } else if let Some((which, found)) = host.le_find_any(&look_for, FIND_TIMEOUT) {
+            } else if let Some((which, found)) = host.le_find_any_avoiding(&look_for, &silent, FIND_TIMEOUT) {
                 seen = true;
                 addr = look_for[which];
                 if addr != asked {
@@ -2339,6 +2751,7 @@ fn connect_devices(
                 );
                 // The address it advertises now (an RPA of a bonded device)
                 target = found.addr;
+                advert = found.advert_kind();
                 if name.is_empty() {
                     name = found.name;
                 }
@@ -2365,8 +2778,18 @@ fn connect_devices(
                 }
                 Err(e) => {
                     tracing::debug!("le connect: {target} failed after {} ms: {e}", t.elapsed().as_millis());
+                    if e == bt_host::LE_NO_LINK && seen {
+                        tracing::info!("LE Audio: {target} was seen and gave no answer, its advert: {advert}");
+                        silent.push(target.addr);
+                    }
                     // At another address by now: looked for again
                     if e == bt_host::LE_NO_LINK && seen && attempt < LINK_TRIES && !stopped() {
+                        continue;
+                    }
+                    // Cut while the stored key secured it (the device busy
+                    // closing its classic link, a lost link): the key is
+                    // fine, once more
+                    if e.starts_with(bt_host::LE_SECURING_CUT) && attempt < LINK_TRIES && !stopped() {
                         continue;
                     }
                     // The device does not take the saved keys (paired with
@@ -2387,6 +2810,77 @@ fn connect_devices(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Three reports in a row with 50 late SDUs out of 200 sent across two
+    /// sinks (25 % loss); 300 sets and 150 late SDUs from there
+    fn after_heavy_loss() -> LossRecovery {
+        let mut recovery = LossRecovery::default();
+        for n in 1..=3 {
+            assert!(!recovery.observe(100 * n, 50 * n, 2));
+        }
+        recovery
+    }
+
+    #[test]
+    fn heavy_loss_recovers_after_two_fresh_clean_reports_once() {
+        let mut recovery = after_heavy_loss();
+
+        // A duplicate snapshot is not another clean report.
+        assert!(!recovery.observe(300, 150, 2));
+        assert!(!recovery.observe(400, 150, 2));
+        assert!(!recovery.observe(400, 150, 2));
+        assert!(recovery.observe(500, 150, 2));
+        assert!(!recovery.observe(600, 150, 2));
+    }
+
+    #[test]
+    fn a_short_burst_of_loss_does_not_set_the_stream_up_again() {
+        let mut recovery = LossRecovery::default();
+
+        // Two heavy reports, a clean one between them and the next two
+        for (sets, late) in [(100, 50), (200, 100), (300, 100), (400, 150), (500, 200)] {
+            assert!(!recovery.observe(sets, late, 2));
+        }
+        for sets in [600, 700, 800, 900] {
+            assert!(!recovery.observe(sets, 200, 2));
+        }
+    }
+
+    #[test]
+    fn a_new_late_sdu_restarts_the_clean_report_streak() {
+        let mut recovery = after_heavy_loss();
+
+        assert!(!recovery.observe(400, 150, 2));
+        // One new late SDU interrupts the first clean report.
+        assert!(!recovery.observe(500, 151, 2));
+        assert!(!recovery.observe(600, 151, 2));
+        assert!(recovery.observe(700, 151, 2));
+    }
+
+    #[test]
+    fn one_sink_does_not_arm_loss_recovery() {
+        let mut recovery = LossRecovery::default();
+
+        for n in 1..=3 {
+            assert!(!recovery.observe(100 * n, 50 * n, 1));
+        }
+        assert!(!recovery.observe(400, 150, 1));
+        assert!(!recovery.observe(500, 150, 2));
+        assert!(!recovery.observe(600, 150, 2));
+    }
+
+    #[test]
+    fn counter_resets_clear_loss_recovery() {
+        for (sets, late) in [(10, 160), (500, 0)] {
+            let mut recovery = after_heavy_loss();
+
+            assert!(!recovery.observe(400, 150, 2));
+            // Exercise a sets-counter reset and a late-counter reset.
+            assert!(!recovery.observe(sets, late, 2));
+            assert!(!recovery.observe(sets + 100, late, 2));
+            assert!(!recovery.observe(sets + 200, late, 2));
+        }
+    }
 
     #[test]
     fn a_broadcast_latency_reaches_both_presets_of_the_big() {
@@ -2650,6 +3144,54 @@ mod tests {
     }
 
     #[test]
+    fn profile_game_duplex_needs_the_switch_and_both_presets() {
+        let le = LeRequest {
+            preferred_call_preset: Some("48_5_1".into()),
+            preferred_mic_preset: Some("32_1_1".into()),
+            call_game: true,
+            ..LeRequest::default()
+        };
+        let duplex = profile_game_duplex(&le).unwrap();
+        assert_eq!(duplex.presets, ["48_5_1"]);
+        assert_eq!(duplex.contexts, le_audio::defs::CONTEXT_GAME);
+        assert_eq!((duplex.source_rate, duplex.source_preset.as_deref()), (32000, Some("32_1_1")));
+        assert_eq!(profile_game_duplex(&LeRequest { call_game: false, ..le.clone() }), None);
+        assert_eq!(profile_game_duplex(&LeRequest { preferred_call_preset: None, ..le.clone() }), None);
+        assert_eq!(profile_game_duplex(&LeRequest { preferred_mic_preset: None, ..le }), None);
+    }
+
+    #[test]
+    fn the_automatic_call_request_leaves_the_profiles_presets_out() {
+        let le = LeRequest {
+            preferred_preset: Some("48_4_2".into()),
+            preferred_call_preset: Some("48_5_1".into()),
+            preferred_mic_preset: Some("32_1_1".into()),
+            call_game: true,
+            headset_mic: bt_host::HeadsetMic::On,
+            ..LeRequest::default()
+        };
+        let auto = automatic_call_request(&le, &LeDebug::default()).unwrap();
+        let usual = LeStreamRequest { conversational: true, ..LeStreamRequest::default() };
+        assert_eq!(auto, usual);
+        // Developer > Debug's presets every device takes still apply
+        let d = LeDebug { mic_preset: "16_2_1".into(), ..LeDebug::default() };
+        assert_eq!(automatic_call_request(&le, &d).unwrap().source_preset_order, ["16_2_1"]);
+        // A profile without presets for the microphone: nothing else to try
+        let plain = LeRequest { preferred_call_preset: None, preferred_mic_preset: None, ..le };
+        assert_eq!(automatic_call_request(&plain, &LeDebug::default()), None);
+    }
+
+    #[test]
+    fn a_silent_microphone_next_to_game_needs_sdus_and_no_frame() {
+        let c = |sdus, decoded| pipeline::le_rx::MicCounters { sdus, decoded, ..Default::default() };
+        assert!(game_mic_silent(&c(GAME_MIC_CHECK_SDUS, 0)));
+        // Too early, nothing received at all, or a frame decoded
+        assert!(!game_mic_silent(&c(GAME_MIC_CHECK_SDUS - 1, 0)));
+        assert!(!game_mic_silent(&c(0, 0)));
+        assert!(!game_mic_silent(&c(5000, 1)));
+    }
+
+    #[test]
     fn preset_and_low_latency() {
         let (r, ll) = stream_request(&LeRequest::default());
         assert_eq!((r, ll), (LeStreamRequest::default(), false));
@@ -2742,7 +3284,7 @@ mod tests {
     #[test]
     fn the_decode_thread_pushes_into_the_voice_link_queue() {
         let (producer, mut consumer) = voice_link::pcm_channel(4);
-        let mut out = ProducerOut(producer);
+        let mut out = ProducerOut { out: producer, remote: Some((Arc::default(), 16_000)) };
         out.push(&[1, 2, 3]);
         out.push(&[4, 5]);
         let mut got = [0i16; 4];
@@ -2762,9 +3304,10 @@ mod tests {
             sample_rate: 16000,
             frame_us: 10000,
             preset: "16_2_1".into(),
+            vendor: None,
             stats: Arc::default(),
         };
-        let mic = LeMicPath::start(rx, &MicTarget::Wav(path.clone()), voice_link::MicDsp::new()).unwrap();
+        let mic = LeMicPath::start(rx, &MicTarget::Wav(path.clone()), voice_link::MicDsp::new(), None).unwrap();
         assert_eq!(mic.rate(), 16000);
         let status = mic.status();
         assert_eq!((status.codec.as_str(), status.link.as_str(), status.rate), ("lc3", "le", 16000));

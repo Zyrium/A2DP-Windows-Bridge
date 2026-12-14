@@ -358,6 +358,60 @@ pub fn last_opened_instance() -> Option<String> {
     LAST_OPENED_INSTANCE.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// How Windows refused to open an adapter or its interface (nusb's kind of
+/// error)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenRefusal {
+    /// Another program (or driver) holds it
+    Busy,
+    /// It went away
+    Disconnected,
+    PermissionDenied,
+    Other,
+}
+
+impl From<nusb::ErrorKind> for OpenRefusal {
+    fn from(kind: nusb::ErrorKind) -> Self {
+        match kind {
+            nusb::ErrorKind::Busy => OpenRefusal::Busy,
+            nusb::ErrorKind::Disconnected => OpenRefusal::Disconnected,
+            nusb::ErrorKind::PermissionDenied => OpenRefusal::PermissionDenied,
+            _ => OpenRefusal::Other,
+        }
+    }
+}
+
+/// Why the last open of a [`UsbTransport`] found no adapter it could use:
+/// what the core looks into to tell the user the cause. The instance IDs
+/// name the device for that lookup only (never logged).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenFailure {
+    /// No USB device the selector takes
+    NoneFound,
+    /// The adapter is not on WinUSB (its driver's service, if any)
+    WrongDriver { instance_id: String, driver: Option<String> },
+    /// Windows refused to open the device (the Win32 error, if any)
+    Open { instance_id: String, refusal: OpenRefusal, code: Option<u32> },
+    /// The device opened, but WinUSB could not take interface 0: right
+    /// after an assignment Windows still runs the old driver (issue #81,
+    /// error 50)
+    Claim { instance_id: String, refusal: OpenRefusal, code: Option<u32> },
+    /// Interface 0 lacks the HCI event and ACL endpoints: not the
+    /// Bluetooth interface
+    NoHciEndpoints { instance_id: String },
+}
+
+static LAST_FAILURE: Mutex<Option<OpenFailure>> = Mutex::new(None);
+
+/// Why the last open failed; None after an open that worked (or before any)
+pub fn last_open_failure() -> Option<OpenFailure> {
+    LAST_FAILURE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn set_open_failure(failure: Option<OpenFailure>) {
+    *LAST_FAILURE.lock().unwrap_or_else(|e| e.into_inner()) = failure;
+}
+
 /// Which adapter to open
 #[derive(Debug, Clone, Default)]
 pub struct UsbSelector {
@@ -375,6 +429,9 @@ pub struct UsbSelector {
     /// modules, e.g. Foxconn 0489:E0D8, #674); MediaTek's own VID needs no
     /// entry
     pub mediatek: Vec<(u16, u16)>,
+    /// Instance IDs never opened: the A2DP sink tool's own adapter while
+    /// another process of BlueCaster has it (developer mode)
+    pub excluded: Vec<String>,
 }
 
 impl UsbSelector {
@@ -411,8 +468,16 @@ impl UsbSelector {
 
     /// The selector picks this device: the named adapter, else any
     /// Bluetooth-class or known one
+    /// The adapter of `instance_id` is the one asked for: named on the
+    /// command line, or preferred (the settings' choice)
+    fn wants(&self, instance_id: &str) -> bool {
+        [&self.instance_id, &self.preferred].into_iter().flatten().any(|id| id.eq_ignore_ascii_case(instance_id))
+    }
+
     fn takes(&self, c: &UsbCandidate) -> bool {
-        if let Some(id) = &self.instance_id {
+        if self.excluded.iter().any(|x| c.instance_id.eq_ignore_ascii_case(x)) {
+            false
+        } else if let Some(id) = &self.instance_id {
             c.instance_id.eq_ignore_ascii_case(id)
         } else if let Some(vp) = self.vid_pid {
             (c.vid, c.pid) == vp
@@ -722,7 +787,7 @@ impl Sco {
             .name("usb-sco".into())
             .spawn(move || {
                 // Audio has a deadline, as the ACL writer's media data
-                let _priority = crate::acl_out_priority();
+                let _priority = crate::thread_priority("USB voice thread");
                 sco_loop(input, output, out_packet_len, &shared, &upstream);
             })
             .map_err(|e| {
@@ -1044,7 +1109,7 @@ impl UsbTransport {
             .filter(|d| !is_vmware(d))
             .collect();
         let mut found = Vec::new();
-        let mut wrong_driver = None;
+        let mut wrong_driver = Vec::new();
         for info in devices {
             let c = candidate(&info, &self.selector.known);
             let takes = self.selector.takes(&c);
@@ -1069,7 +1134,7 @@ impl UsbTransport {
             if c.winusb() {
                 found.push(info);
             } else {
-                wrong_driver.get_or_insert(c);
+                wrong_driver.push(c);
             }
         }
         if !found.is_empty() {
@@ -1079,15 +1144,28 @@ impl UsbTransport {
             }
             return Ok(found);
         }
-        Err(match wrong_driver {
-            Some(c) => format!(
-                "adapter {:04X}:{:04X} uses driver {} instead of WinUSB",
-                c.vid,
-                c.pid,
-                c.driver.as_deref().unwrap_or("(none)")
-            ),
-            None => "no Bluetooth adapter with the WinUSB driver found".into(),
-        })
+        set_open_failure(Some(match wrong_driver.first() {
+            Some(c) => OpenFailure::WrongDriver { instance_id: c.instance_id.clone(), driver: c.driver.clone() },
+            None => OpenFailure::NoneFound,
+        }));
+        Err(no_winusb_error(self.selector.instance_id.is_some() || self.selector.vid_pid.is_some(), &wrong_driver))
+    }
+}
+
+/// Why no adapter opens when none is on WinUSB. An adapter named on the
+/// command line that is on another driver is the failure itself. Otherwise
+/// the adapters on their own drivers (a laptop's built-in one on Windows'
+/// Bluetooth) are no fault: they are named as a note, not as the cause,
+/// which reports kept mistaking them for (issues #27, #30, #32).
+fn no_winusb_error(named: bool, wrong_driver: &[UsbCandidate]) -> String {
+    let id = |c: &UsbCandidate| format!("{:04X}:{:04X} ({})", c.vid, c.pid, c.driver.as_deref().unwrap_or("no driver"));
+    match wrong_driver.first() {
+        Some(c) if named => format!("adapter {} is not on the WinUSB driver", id(c)),
+        Some(_) => format!(
+            "no Bluetooth adapter with the WinUSB driver found; on their own drivers, not used: {}",
+            wrong_driver.iter().map(id).collect::<Vec<_>>().join(", ")
+        ),
+        None => "no Bluetooth adapter with the WinUSB driver found".into(),
     }
 }
 
@@ -1266,32 +1344,53 @@ impl HciBackend for UsbTransport {
         // skipped, as v1's usb_open tried every device
         let mut last_error = String::new();
         let mut opened = None;
+        set_open_failure(None);
         tracing::debug!("USB: opening an adapter ({:?})", self.selector);
-        for info in self.find()? {
+        let candidates = self.find().inspect_err(|_| {
+            if last_open_failure().is_none() {
+                set_open_failure(Some(OpenFailure::NoneFound));
+            }
+        })?;
+        let several = candidates.len() > 1;
+        for info in candidates {
             let (vid, pid) = (info.vendor_id(), info.product_id());
+            let instance_id = info.instance_id().to_string_lossy().into_owned();
             tracing::debug!(
-                "USB: trying {vid:04X}:{pid:04X} {} (bus {:?}, port chain {:?}, driver {:?})",
-                info.instance_id().to_string_lossy(),
+                "USB: trying {vid:04X}:{pid:04X} {instance_id} (bus {:?}, port chain {:?}, driver {:?})",
                 info.bus_id(),
                 info.port_chain(),
                 info.driver()
             );
-            let attempt =
-                info.open().wait().map_err(|e| format!("cannot open {vid:04X}:{pid:04X}: {e}")).and_then(|device| {
+            let failure = |make: fn(String, OpenRefusal, Option<u32>) -> OpenFailure, e: &nusb::Error| {
+                make(instance_id.clone(), e.kind().into(), e.os_error())
+            };
+            let attempt = info
+                .open()
+                .wait()
+                .map_err(|e| {
+                    let f = failure(|i, r, c| OpenFailure::Open { instance_id: i, refusal: r, code: c }, &e);
+                    (format!("cannot open {vid:04X}:{pid:04X}: {e}"), f)
+                })
+                .and_then(|device| {
                     log_layout(&device);
-                    let interface = device
-                        .claim_interface(0)
-                        .wait()
-                        .map_err(|e| {
-                            // Seen right after WinUSB was assigned while
-                            // Windows still had the old driver loaded (issue
-                            // #81: "failed to initialize WinUSB (error 50)")
+                    let interface = device.claim_interface(0).wait().map_err(|e| {
+                        // Seen right after WinUSB was assigned while
+                        // Windows still had the old driver loaded (issue
+                        // #81: "failed to initialize WinUSB (error 50)")
+                        let f = failure(|i, r, c| OpenFailure::Claim { instance_id: i, refusal: r, code: c }, &e);
+                        (
                             format!(
                                 "cannot claim interface 0 of {vid:04X}:{pid:04X}: {e} (if WinUSB was just assigned: replug the adapter or restart Windows)"
-                            )
-                        })?;
-                    let endpoints = hci_endpoints(&interface)
-                        .ok_or_else(|| format!("{vid:04X}:{pid:04X} lacks the HCI event / ACL endpoints"))?;
+                            ),
+                            f,
+                        )
+                    })?;
+                    let endpoints = hci_endpoints(&interface).ok_or_else(|| {
+                        (
+                            format!("{vid:04X}:{pid:04X} lacks the HCI event / ACL endpoints"),
+                            OpenFailure::NoHciEndpoints { instance_id: instance_id.clone() },
+                        )
+                    })?;
                     Ok((device, interface, endpoints))
                 });
             match attempt {
@@ -1299,15 +1398,25 @@ impl HciBackend for UsbTransport {
                     opened = Some((info, o));
                     break;
                 }
-                Err(e) => {
-                    tracing::warn!(target: "hci", "USB: {e}; trying the next adapter, if any");
+                Err((e, failure)) => {
+                    // A warning for the adapter meant to open; another one
+                    // on WinUSB that does not (another program has it) is
+                    // only a note while the next is tried
+                    let wanted = !several || self.selector.wants(&info.instance_id().to_string_lossy());
+                    if wanted {
+                        tracing::warn!(target: "hci", "USB: {e}; trying the next adapter, if any");
+                    } else {
+                        tracing::info!(target: "hci", "USB: {e}; trying the next adapter");
+                    }
                     last_error = e;
+                    set_open_failure(Some(failure));
                 }
             }
         }
         let Some((info, (device, interface, (event_addr, acl_in_addr, acl_out_addr)))) = opened else {
             return Err(last_error);
         };
+        set_open_failure(None);
         let (vid, pid) = (info.vendor_id(), info.product_id());
         *LAST_OPENED.lock().unwrap_or_else(|e| e.into_inner()) = Some((vid, pid));
         *LAST_OPENED_INSTANCE.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -1367,7 +1476,15 @@ impl HciBackend for UsbTransport {
         };
         {
             let (stop, upstream) = (stop.clone(), upstream.clone());
-            threads.push(spawn("usb-event-in", Box::new(move || event_loop(&mut event_in, &stop, &upstream)))?);
+            threads.push(spawn(
+                "usb-event-in",
+                Box::new(move || {
+                    // Number Of Completed Packets arrives here: a late one
+                    // leaves the controller without media data
+                    let _priority = crate::thread_priority("USB event reader");
+                    event_loop(&mut event_in, &stop, &upstream)
+                }),
+            )?);
         }
         {
             let (stop, upstream, bootloader) = (stop.clone(), upstream.clone(), bootloader.clone());
@@ -1380,6 +1497,8 @@ impl HciBackend for UsbTransport {
             threads.push(spawn(
                 "usb-cmd-out",
                 Box::new(move || {
+                    // BTstack sends no media data until a command is out
+                    let _priority = crate::thread_priority("USB command writer");
                     let write = |_: u8, p: &[u8]| send_command(&interface, p, COMMAND_TIMEOUT);
                     writer_loop(write, command_rx, command_recycle_tx, &in_flight, &stop, &upstream)
                 }),
@@ -1392,7 +1511,7 @@ impl HciBackend for UsbTransport {
                 Box::new(move || {
                     // Media data has a deadline: a busy PC must not hold
                     // the writer back
-                    let _priority = crate::acl_out_priority();
+                    let _priority = crate::thread_priority("USB ACL writer");
                     acl_writer_loop(&mut acl_out, acl_rx, acl_recycle_tx, &stop, &upstream)
                 }),
             )?;
@@ -2246,6 +2365,32 @@ mod tests {
     }
 
     #[test]
+    fn adapters_on_their_own_drivers_are_a_note_not_the_cause() {
+        let mut intel = usb_candidate(0x8087, 0x0026, true, false);
+        intel.driver = Some("BTHUSB".into());
+        let mut none = usb_candidate(0x0BDA, 0xA728, true, false);
+        none.driver = None;
+        assert_eq!(
+            no_winusb_error(false, &[intel.clone(), none]),
+            "no Bluetooth adapter with the WinUSB driver found; on their own drivers, not used: \
+             8087:0026 (BTHUSB), 0BDA:A728 (no driver)"
+        );
+        // Named on the command line: that adapter is the failure
+        assert_eq!(no_winusb_error(true, &[intel]), "adapter 8087:0026 (BTHUSB) is not on the WinUSB driver");
+        assert_eq!(no_winusb_error(false, &[]), "no Bluetooth adapter with the WinUSB driver found");
+    }
+
+    #[test]
+    fn the_adapter_asked_for() {
+        let s = UsbSelector { preferred: Some(r"USB\VID_0BDA&PID_8771\1".into()), ..Default::default() };
+        assert!(s.wants(r"usb\vid_0bda&pid_8771\1"));
+        assert!(!s.wants(r"USB\VID_2357&PID_0604\2"));
+        assert!(!UsbSelector::default().wants(r"USB\VID_0BDA&PID_8771\1"));
+        let named = UsbSelector::from_arg(r"USB\VID_2357&PID_0604\2").unwrap();
+        assert!(named.wants(r"USB\VID_2357&PID_0604\2"));
+    }
+
+    #[test]
     fn selector_takes() {
         let any = UsbSelector::default();
         assert!(any.takes(&usb_candidate(0x0BDA, 0x8771, true, false)));
@@ -2258,6 +2403,14 @@ mod tests {
         let id = UsbSelector::from_arg(r"usb\vid_0bda&pid_8771\1").unwrap();
         assert!(id.takes(&usb_candidate(0x0BDA, 0x8771, true, false)));
         assert!(!id.takes(&usb_candidate(0x0BDA, 0x8772, true, false)));
+        // The sink tool's adapter, held by its own process: never, also not
+        // when chosen
+        let excluded = vec![r"usb\vid_0bda&pid_8771\1".to_string()];
+        let other = UsbSelector { excluded: excluded.clone(), ..Default::default() };
+        assert!(!other.takes(&usb_candidate(0x0BDA, 0x8771, true, false)));
+        assert!(other.takes(&usb_candidate(0x0BDA, 0x8772, true, false)));
+        let chosen = UsbSelector { excluded, ..id };
+        assert!(!chosen.takes(&usb_candidate(0x0BDA, 0x8771, true, false)));
     }
 
     #[test]

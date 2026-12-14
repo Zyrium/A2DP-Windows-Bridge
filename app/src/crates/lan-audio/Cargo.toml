@@ -1,0 +1,30 @@
+[package]
+name = "lan-audio"
+description = "PC audio link: PCM from one PC to another over UDP on the local network, paired and encrypted"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+audio-capture.workspace = true
+speaker-layout.workspace = true
+rtrb.workspace = true
+socket2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+# Pairing: a password-authenticated key exchange (SPAKE2, Ed25519 group)
+spake2 = "0.4"
+# The packets: ChaCha20-Poly1305 in place, on fixed buffers
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["zeroize"] }
+# Key schedule and handshake MACs
+hkdf = "0.12"
+hmac = "0.12"
+sha2 = "0.10"
+zeroize = "1"
+getrandom = "0.3"
+# Discovery: the broadcast address of each local network
+if-addrs = "0.15"
+
+[lints]
+workspace = true

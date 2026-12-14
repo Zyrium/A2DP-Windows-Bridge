@@ -43,7 +43,7 @@ Bu yapının ardındaki tasarım ve açık konular [geliştirici notunda](../chi
 
 ## Adım 1: Bağdaştırıcıyı BlueCaster'a verin
 
-1. **Ayarlar > Geliştirici modu** seçeneğini açın.
+1. **Ayarlar > Gelişmiş > Geliştirici modu** seçeneğini açın.
 2. **Bağdaştırıcılar** ekranında bağdaştırıcının kartındaki **WinUSB sürücüsüyle değiştir** düğmesine tıklayın (Windows yönetici izni ister). BlueCaster'ın henüz kullanamadığı bir yongada bu düğme yalnızca geliştirici modunda etkindir.
 3. Kartta **Yeniden takın veya Windows'u yeniden başlatın** yazıyorsa bunu yapın.
 
@@ -141,7 +141,7 @@ Yükleyiciyi yazmadan önce, kaydedilen diziyi bir **yonga betiği** ile bağda�
 
 ### Betik çalıştırma
 
-1. Geliştirici modunda **Geliştirici > Yonga** ekranını açın.
+1. Geliştirici modunda **Araçlar > Araçları seçin** bölümünde **Yonga araçları ve desteklenmeyen bağdaştırıcılar** ayarını açın. Ardından **Araçlar > Yonga** aracını açın.
 2. WinUSB kullanan bağdaştırıcıyı seçin.
 3. Betiği yazın veya bir dosya açın.
 4. **Çalıştır** düğmesine tıklayın. Her satırın yanıtı aşağıda görünür.

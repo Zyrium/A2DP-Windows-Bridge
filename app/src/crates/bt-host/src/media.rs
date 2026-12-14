@@ -16,11 +16,14 @@ pub const RTP_HEADER_SIZE: usize = 12;
 pub const MAX_MEDIA_PACKET_SIZE: usize = 1691;
 /// Media packet size limit (advanced setting): libldac needs at least 679
 /// (one 2-DH5); 1679 is the largest payload the queue can send with an RTP
-/// header; 1023 fits one 3-DH5 baseband packet (larger packets span several,
-/// so a lost baseband packet loses more audio, for 1-2 % less overhead)
+/// header; 1005 fits one 3-DH5 baseband packet, which carries 1021 bytes:
+/// the payload, the 12-byte RTP header and the 4-byte L2CAP header (larger
+/// packets span several, so a lost baseband packet loses more audio, for
+/// 1-2 % less overhead). Up to 3.1.5-beta.2 the default was 1023, which
+/// needed a second baseband packet for its last 18 bytes.
 pub const MEDIA_PAYLOAD_LIMIT_MIN: u16 = 679;
 pub const MEDIA_PAYLOAD_LIMIT_MAX: u16 = 1679;
-pub const MEDIA_PAYLOAD_LIMIT_DEFAULT: u16 = 1023;
+pub const MEDIA_PAYLOAD_LIMIT_DEFAULT: u16 = 1005;
 
 pub fn clamp_media_payload_limit(limit: u32) -> u16 {
     limit.clamp(MEDIA_PAYLOAD_LIMIT_MIN as u32, MEDIA_PAYLOAD_LIMIT_MAX as u32) as u16

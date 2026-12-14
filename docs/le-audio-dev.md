@@ -125,7 +125,7 @@ Files in `app/src/crates/bt-host/src/le/`:
   look-ahead + prefill x frame + the CIS transport latency + the presentation
   delay.
 - **Audio Devices**: the channels of an LE Audio device (`ui/le_channels.rs`).
-- **Developer > TWS** (`screens/tws.rs`).
+- **Tools > TWS** (`screens/tws.rs`).
 
 ### Files in the config folder
 
@@ -390,6 +390,13 @@ database is fixed once att_server runs.
 
 - Left / right audio go to FL / FR only when the group has both. Otherwise
   every channel carries the downmix.
+- Two CIS to one device that fail (`BtHost::le_split_failed`): when the
+  device has a 2-channel ASE and only the SDU did not fit the adapter's
+  ISO packets, the stream is set up again on a new link with
+  `one_cis_per_device`, which takes the first preset whose two channels
+  fit one packet (`48_4_2` with 251 bytes). Two CIS to a WH-CH530 failed
+  with 0x3E on a Realtek adapter. Each start tries two CIS first: the
+  result is not saved.
 - One CIG: id 1, or another id while BTstack still holds id 1.
 - CIS in plan order, at most `MAX_CIS` (4).
 - The presentation delay is clamped to every ASE's range. With LC3 LL, a
@@ -402,7 +409,7 @@ database is fixed once att_server runs.
 
 ### Developer overrides
 
-Developer > Debug > LE Audio stream (developer mode, issue #86) overrides
+Developer > Stream > LE Audio stream (developer mode, issue #86) overrides
 some of these values. Use it to see how a controller behaves with other
 values, without a new build. The values are read when the next stream is set
 up.
@@ -542,13 +549,50 @@ Status and profile:
   and encodes LC3 per channel.
 - It pushes one SDU set per frame (10 or 7.5 ms) into the jitter buffer
   (`le_audio::sdu_queue::SduQueue`):
-  - prefill queue + 3 sets;
+  - prefill: base + 3 sets. For headphones, the base is the CIS sender's
+    lead (2 sets), or fewer when the controller queues fewer SDUs per CIS.
+    For Auracast, the base is the number of SDUs the controller queues per
+    BIS;
   - one more per underrun, up to 4 more;
   - 16 at most, dropping the oldest beyond that.
-- Developer > Debug's jitter buffer margin (0-7 frames) replaces the 3 for the
+- Developer > Stream > LE Audio stream's jitter buffer margin (0-7 frames) replaces the 3 for the
   next stream, through `bt_host::set_buffer_margin`. Each frame adds one frame
   of latency.
+- Developer > Stream > LE Audio stream's "Shrink the jitter buffer back after dropouts"
+  (`bt_host::set_buffer_trim`) is off by default and applies from the next
+  stream. Once the queue has held at least the first prefill for 6000 sets
+  in a row, the queue drops its oldest set and buffers one set fewer. This
+  undoes what underruns added and clears what builds up when the audio clock
+  runs ahead of the controller's clock.
+- Developer > Stream > LE Audio stream's "Frames sent ahead" (1 to 4, `bt_host::set_send_lead`)
+  replaces the CIS sender's lead of 2 sets. Each set less is one frame less
+  delay and one frame less room for a late timer. A running stream follows the
+  new lead; the queue depth and the prefill are sized when a stream starts.
 - No allocation per frame: sets are recycled through the queue's pool.
+
+### Clock drift during stereo playback
+
+Every ten seconds the unicast sender compares the median completion delays
+of the active CIS. When at least two CIS have enough samples, no late SDUs
+and less than one frame of difference, the shorter median guides the common
+send rate. The delay held is the stream's own: the first such median after
+a start, an underrun, a realignment or a trim (the report with that event
+in it is left out). How long a completion takes differs by controller and
+follows the send lead, so no fixed delay fits all. Only a first median
+below the lead (or one burst of SDUs, if that is more) is raised to it.
+Within half a frame of the delay held nothing changes. A shorter delay
+speeds up sending and a longer one slows it down, by at most 200 ppm
+either way.
+
+The encoder follows the same rate through the SDU queue. Its resampler
+keeps the fractional sample position across rate changes and uses one
+position for all channels. With the rate back at nominal and the capture
+rate equal to the LC3 rate, the position moves on to the nearer input
+sample (50 ppm, 0.2 s at most) and the input is passed through unchanged
+again: interpolating between two samples costs treble. The sender logs
+rate changes as `CIS pacing`.
+Insufficient samples, stalls and asymmetric delays restore the nominal
+rate. Completion delay measures time in the controller, not acoustic delay.
 
 ### Channels of a stream to a device
 
@@ -573,7 +617,7 @@ source through `pipeline::channels::Channels::source`.
 
 ### TWS matrix mixer
 
-- Developer mode, Developer > TWS. IPC: `tws.mix`, `tws.mix_set`,
+- Developer mode, Tools > TWS. IPC: `tws.mix`, `tws.mix_set`,
   `tws.mix_preset_save`, `tws.mix_preset_delete`.
 - It is the Auracast [matrix mixer](#matrix-mixer) for the two outputs FL FR
   of a stream to a device.
@@ -614,10 +658,10 @@ Details:
     x ISO interval in SDU intervals + 5, at least 4.
   - A controller holds a PDU the peer did not acknowledge until its flush
     point, so with FT 10 an SDU can stay ~100 ms.
-  - MediaTek controllers keep 12, or Developer > Debug "ISO packets queued
+  - MediaTek controllers keep 12, or Developer > Adapters "ISO packets queued
     per CIS".
   - MediaTek controllers get vendor command FD98 56 01 after HCI init
-    (Developer > Debug's typed command replaces it). An MT7922 and an
+    (Developer > Adapters' typed command replaces it). An MT7922 and an
     MT7925 completed no ISO packet without it; another MT7925 played either
     way (issues #674, #86).
 - **Standing queue**: a controller that starts sending late finds the queue
@@ -630,7 +674,11 @@ Details:
   - 3 or more above it on every CIS in 2 windows in a row: every CIS leaves
     out the excess from the next SDU on, by sequence number, so they stay
     in line ("SDUs stood in the controller or waited"). Waiting SDUs go
-    first, then ones not made yet. At most 3 times a stream.
+    first, then ones not made yet. After 3 trims, two consecutive windows
+    below the threshold on every CIS renew the budget. If loss occurred
+    during the episode, three clean 2 s windows with every queue still
+    backlogged and at least depth minus one SDUs outstanding after every
+    completion also allow another round of trims.
   - Counting only the controller's queue and leaving out SDUs not made yet
     kept the delay: the SDUs waiting behind a full queue refilled it (issue
     #86, beta.12: 120 ms after the first trim).
@@ -724,6 +772,7 @@ BlueCaster's controller (H4 over TCP) and one or two sinks on a Bumble
 - `--cis-up-after S`: with `--refuse-cis`, the others come up only S seconds
   later.
 - `--iso-buffers N`: ISO buffers of BlueCaster's controller.
+- `--iso-packet-length BYTES`: the ISO packet length that controller reports.
 - `--completion-delay-ms MS`: Number Of Completed Packets MS after delivery,
   with the matching FT in LE CIS Established.
 - `--withhold-completions N`: the Nth CIS never completes while up.
@@ -793,13 +842,13 @@ BlueCaster's controller (H4 over TCP) and one or two sinks on a Bumble
 
 | File | Cases |
 |------|-------|
-| `core.py` | `stereo`, `two-ase`, `earbuds`, `mono-16k`, `link-loss`, `release-cis`, `contexts-later`, `afh`, `no-iso-buffers`, `cis-refused`, `cis-refused-late`, `enable-rejected`, `slow-completions`, `cis-stalled` |
+| `core.py` | `stereo`, `two-ase`, `earbuds`, `mono-16k`, `link-loss`, `release-cis`, `contexts-later`, `afh`, `no-iso-buffers`, `cis-refused`, `cis-refused-late`, `two-cis-refused`, `enable-rejected`, `slow-completions`, `cis-stalled` |
 | `privacy.py` | `privacy-rpa` |
 | `csip.py` | `csip-set`, `csip-encrypted-sirk`, `csip-missing-member`, `csip-both-named`, `csip-link-loss`, `csip-lock-denied`, `csip-no-lock` |
 | `vcp.py` | `vcp-set`, `vcp-remote`, `vcp-change-counter`, `vcp-earbuds`, `vcp-press-during-write`, `vcp-press-before-write` |
 | `mcp.py` | `mcp-read`, `mcp-control`, `mcp-unsupported`, `mcp-ccid`, `mcp-long-read`, `mcp-resume` |
 | `ccp.py` | `ccp-read`, `ccp-incoming-accept`, `ccp-terminate`, `ccp-invalid` |
-| `tmap_gmap.py` | `tmap-role`, `gmap-low-latency`, `gmap-earbuds`, `gmap-off`, `gmap-not-ugt`, `gmap-media-context` |
+| `tmap_gmap.py` | `tmap-role`, `gmap-low-latency`, `gmap-earbuds`, `gmap-off`, `gmap-not-ugt`, `gmap-not-ugt-10ms`, `gmap-media-context` |
 | `bas.py` | `bas-level`, `bas-earbuds` |
 | `mic.py` | `mic-stereo`, `mic-earbuds`, `mic-mono-16k`. Run with `--headset-mic --mic-output <out>/le-<case>/mic.wav`. Checks the planned microphone preset, Receiver Start / Stop Ready, the headset's SDUs in BlueCaster's capture, mic.wav's frame count and the 1 kHz tone in every 100 ms |
 
@@ -915,7 +964,18 @@ A case runs `bluecaster-core.exe --cli --hci-tcp 127.0.0.1:<port> --le-audio
   available). When a device has no GMAP role (or is not a UGT with the Sink
   feature), the BAP low-latency presets go first instead (`48_6_1, 48_4_1,
   48_2_1, 32_2_1, 24_2_1, 16_2_1`, at most 20 ms on the radio), with the
-  Media context.
+  Media context. Without the microphone, the 48 kHz presets with 7.5 ms
+  frames come first (`48_5_1, 48_3_1, 48_1_1`,
+  `presets::short_frames_first`, issue #828). With 7.5 ms frames, audio
+  plays about one frame sooner, because the jitter buffer counts in
+  frames. RTN stays at BAP's 5. Under LC3 LL, RTN 1 is the only difference
+  between a `_gr` preset and its `_1` twin. A sink whose PAC records lack
+  7.5 ms frames still gets 48_6_1. If a stream with 7.5 ms frames fails to
+  start ("the stream with 7.5 ms frames failed"), BlueCaster restarts the
+  stream on a new link and puts 48_6_1 first for the rest of the session
+  (`short_frames_refused`). This fallback does not cover a stall after the
+  stream starts. Emulator cases: `gmap-not-ugt`, `gmap-not-ugt-10ms`
+  (`--reject-7500-enable`).
 - **Game context next to the microphone, chosen by hand** (issue #743): in
   developer mode, the LC3 and LC3 LL settings' Developer tab has a media
   preset, a microphone preset and **Game audio with the microphone**.
@@ -924,7 +984,49 @@ A case runs `bluecaster-core.exe --cli --hci-tcp 127.0.0.1:<port> --le-audio
   preset with Conversational (`le_stream::manual_game_duplex`, the same as
   the CLI's `--le-preset` with `--le-game-mic`). If a sink lacks Game or
   refuses the combination, the usual configuration follows. Emulator case:
-  `mic-manual-game` (CLI).
+  `mic-manual-game` (CLI). The profile switch `le_call_game` applies
+  whenever the profile's two presets are used
+  (`le_stream::profile_game_duplex`). LC3 LL keeps the duplex sinks that
+  this switch requests (`game_duplex_open`).
+- **A profile's presets that fail with the microphone**
+  (`le_stream::automatic_call_request`): when the Game attempt and the
+  usual configuration both fail with the profile's presets, BlueCaster
+  retries once with the automatic presets and the microphone ("trying the
+  automatic ones"). Only if that also fails does the stream continue
+  without the microphone. An EchoBeatz on an Intel adapter refuses
+  48_5_1 + 32_1_1 over 2 CIS (Create CIS 0x0D) and streams
+  32_2_2 + 32_2_2.
+- **A silent microphone with the Game context**
+  (`le_stream::game_mic_silent`): with duplex sinks planned, BlueCaster
+  sets the stream up again the usual way, once, if 150 microphone SDUs
+  arrive without one decoded frame. A WH-1000XM6 sends every microphone
+  SDU with a bad status while its sink ASE has Game. The microphone works
+  with Conversational.
+- **Game context next to the microphone without low latency** (issue #799):
+  single-device Qualcomm headsets play only the left channel when the
+  2-channel sink ASE has the Conversational context. With low latency off
+  and the microphone on, `adjust_stream_request` asks for `48_5_1, 48_3_1`
+  with the Game context next to the 16 kHz microphone (as LC3 LL does)
+  when the group is one device with both front locations, Game available,
+  and a Qualcomm controller (company 0x001D). The company comes from Read
+  Remote Version on the LE link (`LeDevice::remote_company`, "LE Audio:
+  device N: remote controller company ..."). A stream that fails this way
+  is retried the usual way (`duplex_refused`). In developer mode, the
+  Developer tab's **Game audio with the microphone on all chips** drops
+  the Qualcomm condition (`bt_host::set_mic_game_any_chip`). The plan
+  keeps it only with both channels over one CIS (`DuplexSinks::one_cis`):
+  a headset with one channel per ASE needs two CIS next to the microphone
+  (Create CIS 0x0D on an Intel adapter) and plays both channels the usual
+  way. Airoha headsets differ, so they stay behind the switch: a WH-CH530
+  plays stereo this way, a WH-1000XM6's microphone stays silent next to
+  the Game context and works with Conversational (PR #809).
+- **Config Codec waits for every ASE's new value** (`codec_pending`): a
+  server that kept the last stream's configuration has its ASEs Codec
+  Configured from the start, with that configuration's preferred latency
+  and RTN. The first ASE's notification alone used to move on to Set CIG
+  Parameters with the other ASEs' old preferences (15 / 8 ms of a 7.5 ms
+  attempt for 10 ms frames: 0x11). A server that sends no new value goes
+  on at the step timeout.
 
 ### BAS (Battery Service client, `bas.rs`)
 
@@ -941,7 +1043,7 @@ as an assistant.
 
 ### Starting a broadcast
 
-- **Window**: the Developer screen's Auracast tab. It sets the name, password,
+- **Window**: Tools > Auracast. It sets the name, password,
   high / medium / standard quality, the channels, the source and the volume.
   IPC: `stream.start_broadcast`, refused with `developer.off` unless developer
   mode is on.
@@ -1523,7 +1625,7 @@ hold the LE keys of classic devices (issue #86).
   - The sound of a set then moves to the other side (seen with WF-1000XM6 at
     a buffer margin of 0-1).
   - `iso_send.rs` realigns such a CIS (details below).
-  - Developer > Debug's "Realign a CIS that plays a frame behind" turns the
+  - Developer > Stream > LE Audio stream's "Realign a CIS that plays a frame behind" turns the
     realignment off (`bt_host::set_realign_off`), at once.
 - **Capture**: LE Audio does not support application capture. It does
   support system loopback, virtual devices and the test tone.
@@ -1536,9 +1638,13 @@ hold the LE keys of classic devices (issue #86).
 <summary>How a CIS that plays a frame behind is realigned</summary>
 
 - `iso_send.rs` compares the CIS's low (10th percentile) completion delays
-  every 2 s.
-- The median is no use: retransmissions (FT 2 on 48_6_2) move it by up to an
-  interval, and realigning on it made the sound wander.
+  every 500 ms by default, with at least 25 completions per CIS. Turning
+  off **Resync earbuds faster** in Developer > Stream > LE Audio stream changes this to 2 s
+  and 50 completions for all devices. Switching during playback starts a
+  fresh window and resets both confirmation counts. The standing queue
+  check still runs every 2 s.
+- Retransmissions (FT 2 on 48_6_2) can move the median by up to an
+  interval, so the median only corroborates the low percentile.
 - In line, a CIS completes later than another by the difference of their
   places in the CIG event (`CIG_Sync_Delay - CIS_Sync_Delay` of LE CIS
   Established). So each delay is taken from its place first.
@@ -1547,12 +1653,49 @@ hold the LE keys of classic devices (issue #86).
 - A start or an underrun arms the check. The first window after one is left
   out.
 - A CIS later than in line by 80 % of a frame or more, in three windows in a
-  row, gets one SDU left out for every frame it is behind, 3 at most ("plays
-  N frame(s) behind the others ... N SDU(s) left out"). This disarms the
-  check until the next underrun.
-- At most 4 times a stream.
+  row, gets one SDU left out for every frame confirmed in all three windows,
+  3 at most. With fast realignment, the adjusted median must also lag by
+  at least half a frame in the same direction.
+- After a correction, three consecutive windows with less than half a
+  frame of adjusted skew or completions reported together arm the check
+  again. In fast mode the adjusted median must also be within half a
+  frame unless the controller reports the completions together. This lets
+  the sender correct recurring skew without repeatedly skipping SDUs for
+  a persistent difference in completion times. If all three windows showed
+  more frames than one correction leaves out, the same CIS can be corrected
+  again after three windows confirm a remaining offset within that
+  difference. If the queue grew during the correction, three fresh
+  windows can also confirm a larger lag on the same CIS. In each window
+  both the adjusted 10th percentile and the median must exceed the
+  previously confirmed lag by at least 80 % of a frame. The sender
+  skips only as many frames as both measurements support across all
+  three windows, up to the same limit of 3.
 - Completions less than 20 % of a frame apart are left alone whatever the
   places say, for a controller that reports all CIS together.
+- A window with late or failed SDUs breaks the run of confirmations.
+  When trimming a standing queue, start at the newest queue head so a
+  slower CIS still sends the frames already sent to the other earbud.
+- With automatic reconnection enabled, a multi-CIS stream can recover
+  from heavy loss even when both controller queues report similar delays.
+  The sender reports once a second. After three reports in a row in which
+  at least 25% of the outgoing SDUs were dropped or failed (reports of at
+  least 50 sets), two clean reports of at least 50 sets each trigger a
+  joint restart of the audio streams on the existing links.
+- Full queues can hide a difference in audio position. After three trims
+  and at least 50 dropped or failed SDUs in the episode, the sender also
+  checks the latest completed audio sequence on each of two CIS. If the
+  same side trails by at least three frames in three consecutive clean,
+  saturated 2 s windows, it requests a joint restart before another trim.
+  Missing completions break the count.
+- A partial correction can leave one queue full and the other shorter.
+  After at least 50 losses since the last confirmed in-line period,
+  three clean alignment windows can request a restart if the same CIS
+  still trails by three or more rounded frames on both the adjusted
+  low percentile and median, and no follow-up skip is warranted.
+  All restart paths require
+  automatic reconnection, can interrupt playback briefly and run at
+  most once a minute. A CIS that gets no audio through after such a
+  restart is set up once more, as after a start.
 
 </details>
 

@@ -13,10 +13,12 @@ members = [
     "app/src/crates/win-sys",
     "app/src/crates/hci-transport",
     "app/src/crates/codec",
+    "app/src/crates/le-game-codec",
     "app/src/crates/audio-capture",
     "app/src/crates/le-audio",
     "app/src/crates/qcy-protocol",
     "app/src/crates/bt-host",
+    "app/src/crates/a2dp-sink",
     "app/src/crates/pipeline",
     "app/src/crates/core",
     "app/src/crates/ipc",
@@ -26,6 +28,8 @@ members = [
     "app/src/crates/hid-input",
     "app/src/crates/input-helper",
     "app/src/crates/pcm-link",
+    "app/src/crates/lan-audio",
+    "app/src/crates/speaker-layout",
     "app/src/crates/session-host",
     "app/src/core",
     "app/src/driver",
@@ -36,15 +40,13 @@ members = [
 ]
 # Vendored aptX Adaptive encoder: a path dependency of codec, kept out of the
 # workspace (its unit tests read upstream's reference vectors, not vendored).
-# Vendored nusb: patched in below, built as from crates.io.
-exclude = ["app/src/crates/aptx-adaptive", "app/src/crates/nusb"]
+# Vendored nusb and gpui-pre-windows: patched in below, built as from crates.io.
+exclude = ["app/src/crates/aptx-adaptive", "app/src/crates/nusb", "app/src/crates/gpui-pre-windows"]
 
 [workspace.package]
-version = "3.1.3"
+version = "3.1.6"
 edition = "2024"
-rust-version = "1.90"
 license = "Apache-2.0 OR MIT"
-repository = "https://github.com/SeiyaFunaokaJP/BlueCaster"
 # Nothing here goes to crates.io (cargo-deny: path dependencies are fine)
 publish = false
 
@@ -54,9 +56,11 @@ extern-version = { path = "app/src/crates/extern-version" }
 hci-transport = { path = "app/src/crates/hci-transport" }
 # Members opt in to codecs: core takes "default", the others only what they use
 codec = { path = "app/src/crates/codec", default-features = false }
+le-game-codec = { path = "app/src/crates/le-game-codec" }
 bt-host = { path = "app/src/crates/bt-host" }
-pipeline = { path = "app/src/crates/pipeline" }
-bluecaster-core = { path = "app/src/crates/core" }
+a2dp-sink = { path = "app/src/crates/a2dp-sink" }
+pipeline = { path = "app/src/crates/pipeline", default-features = false }
+bluecaster-core = { path = "app/src/crates/core", default-features = false }
 win-sys = { path = "app/src/crates/win-sys" }
 audio-capture = { path = "app/src/crates/audio-capture" }
 ipc = { path = "app/src/crates/ipc" }
@@ -70,6 +74,8 @@ test-signal = { path = "app/src/crates/test-signal" }
 hid-input = { path = "app/src/crates/hid-input" }
 input-helper = { path = "app/src/crates/input-helper" }
 pcm-link = { path = "app/src/crates/pcm-link" }
+lan-audio = { path = "app/src/crates/lan-audio" }
+speaker-layout = { path = "app/src/crates/speaker-layout" }
 session-host = { path = "app/src/crates/session-host" }
 ui-model = { path = "app/src/crates/ui-model" }
 ui-host = { path = "app/src/crates/ui-host" }
@@ -77,12 +83,9 @@ ui-host = { path = "app/src/crates/ui-host" }
 cc = "1.2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-crossbeam-channel = "0.5"
 rtrb = "0.3"
 socket2 = "0.6"
-arc-swap = "1.7"
 thiserror = "2"
-anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
@@ -96,6 +99,7 @@ undocumented_unsafe_blocks = "deny"
 # isochronous pipes): app/src/crates/nusb/SOURCE.txt
 [patch.crates-io]
 nusb = { path = "app/src/crates/nusb" }
+gpui-pre-windows = { path = "app/src/crates/gpui-pre-windows" }
 
 [profile.release]
 debug = "line-tables-only"

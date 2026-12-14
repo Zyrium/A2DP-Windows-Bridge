@@ -214,6 +214,12 @@ pub struct SscDec {
     sample_rate: i32,
 }
 
+// SAFETY: as SscEnc: the decoder's state is a heap block owned by this
+// value (the decoder keeps no global state), so it may move to another
+// thread; &mut self keeps calls on one thread at a time
+#[cfg(feature = "decoder")]
+unsafe impl Send for SscDec {}
+
 #[cfg(feature = "decoder")]
 impl SscDec {
     /// A decoder for 44100, 48000 or 96000 Hz; None for another rate

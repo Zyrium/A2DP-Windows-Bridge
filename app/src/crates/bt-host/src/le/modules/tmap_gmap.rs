@@ -33,6 +33,13 @@
 //!   the Game context next to the Conversational microphone at 16 kHz,
 //!   which plan_stream takes only as a whole ([`DuplexSinks`]; not with
 //!   another rate chosen for the microphone).
+//!   With low latency off, the same is offered to one stereo headset with
+//!   a Qualcomm controller that lists Game ([`stereo_headset_game`],
+//!   issue #799): with the sinks at the microphone's preset and the
+//!   Conversational context, those headsets play the left channel only.
+//!   Only with both channels over one CIS ([`DuplexSinks::one_cis`]).
+//!   Developer mode can offer it to any controller
+//!   ([`set_mic_game_any_chip`]).
 //!   A conversational request (the headset microphone) of a low-latency
 //!   group whose UGTs all have the Source feature puts the "_gs" presets
 //!   first for the microphone ([`GMAP_SOURCE_PRESET_ORDER`]), with the Game
@@ -46,12 +53,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use le_audio::defs::{
-    CONTEXT_CONVERSATIONAL, CONTEXT_GAME, CONTEXT_MEDIA, GMAP_ROLE_UGT, PC_GMAP_ROLE, PC_TMAP_ROLE, PC_UGG_FEATURES,
-    UGT_FEATURE_SINK, UGT_FEATURE_SOURCE, UUID_CHR_GMAP_ROLE, UUID_CHR_TMAP_ROLE, UUID_CHR_UGG_FEATURES,
-    UUID_CHR_UGT_FEATURES, UUID_SERVICE_GMAS, UUID_SERVICE_TMAS,
+    CONTEXT_CONVERSATIONAL, CONTEXT_GAME, CONTEXT_MEDIA, GMAP_ROLE_UGT, LOCATION_FRONT_LEFT, LOCATION_FRONT_RIGHT,
+    PC_GMAP_ROLE, PC_TMAP_ROLE, PC_UGG_FEATURES, UGT_FEATURE_SINK, UGT_FEATURE_SOURCE, UUID_CHR_GMAP_ROLE,
+    UUID_CHR_TMAP_ROLE, UUID_CHR_UGG_FEATURES, UUID_CHR_UGT_FEATURES, UUID_SERVICE_GMAS, UUID_SERVICE_TMAS,
 };
 use le_audio::plan::DuplexSinks;
-use le_audio::presets::low_latency_first;
+use le_audio::presets::{low_latency_first, short_frames_first};
 
 use super::super::core::{LeCtx, LeDone};
 use super::super::gatt_server::{ATT_PROPERTY_READ, ATT_SECURITY_NONE, AttRead, AttUuid, GattServerBuilder};
@@ -193,6 +200,14 @@ fn gmap_preset_order(current: &[String]) -> Vec<String> {
     order
 }
 
+/// LC3 LL for a group that is not all UGTs with the Sink feature: whether
+/// the 48 kHz 7.5 ms BAP presets go ahead of 48_6_1 ([`short_frames_first`]).
+/// Not with the microphone (the sinks follow it, or play with the Game
+/// context next to it, as before), and not after a stream with them failed.
+fn short_frames_open(request: &LeStreamRequest) -> bool {
+    !request.conversational && !request.short_frames_refused
+}
+
 /// The GMAP microphone presets first, then the request's own ones
 fn gmap_source_preset_order(current: &[String]) -> Vec<String> {
     let mut order: Vec<String> = GMAP_SOURCE_PRESET_ORDER.iter().map(|s| s.to_string()).collect();
@@ -239,7 +254,62 @@ fn game_duplex_sinks(sinks: &[u16]) -> Option<DuplexSinks> {
         contexts: CONTEXT_GAME,
         source_rate: GAME_DUPLEX_SOURCE_HZ,
         source_preset: None,
+        one_cis: false,
     })
+}
+
+/// Company ID of Qualcomm (Read Remote Version)
+const COMPANY_ID_QUALCOMM: u16 = 0x001D;
+
+/// [`stereo_headset_game`] for any controller, not only Qualcomm's: set by
+/// the core from developer mode
+static MIC_GAME_ANY_CHIP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Lets the next LE Audio streams offer the Game context next to the
+/// microphone to one stereo headset of any controller (developer mode)
+pub fn set_mic_game_any_chip(on: bool) {
+    MIC_GAME_ANY_CHIP.store(on, std::sync::atomic::Ordering::Release);
+}
+
+fn mic_game_any_chip() -> bool {
+    MIC_GAME_ANY_CHIP.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// What [`stereo_headset_game`] needs of one device of the group
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SinkFacts {
+    has_sink_ase: bool,
+    sink_locations: u32,
+    available_sink_contexts: u16,
+    /// Read Remote Version's company; None: not read
+    company: Option<u16>,
+}
+
+/// Without low latency, the microphone on: the Game context for the sinks
+/// next to the 16 kHz microphone ([`game_duplex_sinks`]) for a group of one
+/// device that plays both channels, lists Game and has a Qualcomm
+/// controller (or any, `any_chip`). Those headsets play only the left
+/// channel of a Conversational 2-channel ASE (issue #799), so the plan
+/// keeps it only for such an ASE ([`DuplexSinks::one_cis`]). Not Airoha's
+/// by default: a WH-CH530 plays stereo this way, a WH-1000XM6's microphone
+/// stays silent next to the Game context (PR #809). Err: why not.
+fn stereo_headset_game(devices: &[SinkFacts], any_chip: bool) -> Result<DuplexSinks, String> {
+    let [d] = devices else {
+        return Err(format!("{} devices", devices.len()));
+    };
+    let both = LOCATION_FRONT_LEFT | LOCATION_FRONT_RIGHT;
+    if !d.has_sink_ase || d.sink_locations & both != both {
+        return Err("not one device playing both channels".into());
+    }
+    if !any_chip && d.company != Some(COMPANY_ID_QUALCOMM) {
+        return Err(match d.company {
+            Some(c) => format!("its controller is not Qualcomm's (company 0x{c:04X})"),
+            None => "its controller is unknown".into(),
+        });
+    }
+    game_duplex_sinks(&[d.available_sink_contexts])
+        .map(|duplex| DuplexSinks { one_cis: true, ..duplex })
+        .ok_or_else(|| format!("no Game context available (0x{:04X})", d.available_sink_contexts))
 }
 
 #[derive(Debug, Default)]
@@ -475,6 +545,50 @@ impl LeModule for TmapGmapModule {
     }
 }
 
+/// Whether this module may ask for the Game context next to the microphone:
+/// a stream with the microphone, no duplex sinks asked already (the
+/// profile's presets with "Game audio with the microphone" stay as they
+/// are), until a stream with it failed
+fn game_duplex_open(request: &LeStreamRequest) -> bool {
+    request.conversational && !request.duplex_refused && request.duplex_sinks.is_none()
+}
+
+/// Low latency off: [`stereo_headset_game`] into the request, with the
+/// microphone and the sinks free to follow it (no preset of their own, no
+/// duplex sinks asked already), until a stream with it failed
+fn mic_game(host: &BtHost, devices: &[LeDeviceId], request: &mut LeStreamRequest) {
+    if !game_duplex_open(request) || !request.sinks_follow_microphone {
+        return;
+    }
+    let ids = devices.to_vec();
+    let facts = host
+        .le_run(RUN_TIMEOUT, move |ctx| {
+            ids.iter()
+                .filter_map(|&id| ctx.device(id))
+                .map(|d| SinkFacts {
+                    has_sink_ase: d.ases.iter().any(|a| a.sink),
+                    sink_locations: d.sink_locations,
+                    available_sink_contexts: d.available_sink_contexts,
+                    company: d.remote_company,
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let any_chip = mic_game_any_chip();
+    match stereo_headset_game(&facts, any_chip) {
+        Ok(duplex) => {
+            tracing::info!(
+                "LE Audio: one stereo headset with Game available{}: {} first next to the {} Hz microphone",
+                if any_chip { " (any controller, developer mode)" } else { ", Qualcomm controller" },
+                GAME_DUPLEX_PRESET_ORDER.join(", "),
+                GAME_DUPLEX_SOURCE_HZ
+            );
+            request.duplex_sinks = Some(duplex);
+        }
+        Err(why) => tracing::debug!("LE Audio: no Game context next to the microphone: {why}"),
+    }
+}
+
 /// Worker part (adjust_stream_request)
 pub struct TmapGmapHooks {
     shared: SharedState,
@@ -488,6 +602,7 @@ impl LeGroupHooks for TmapGmapHooks {
     fn adjust_stream_request(&self, host: &BtHost, devices: &[LeDeviceId], request: &mut LeStreamRequest) {
         if !host.le_low_latency() {
             tracing::info!("LE Audio: GMAP: low latency off, media configuration");
+            mic_game(host, devices, request);
             return;
         }
         // The role reads were queued in on_gatt_ready and may still run:
@@ -501,14 +616,20 @@ impl LeGroupHooks for TmapGmapHooks {
         tracing::debug!("LE Audio: GMAP: device roles {infos:?}");
         if let Some(why) = low_latency_refusal(&infos) {
             // Still low latency, the BAP way: every BAP sink takes the "_1"
-            // presets (issue #86: EarFun earbuds have no GMAP role)
-            request.preset_order = low_latency_first(&request.preset_order);
+            // presets (issue #86: EarFun earbuds have no GMAP role), 7.5 ms
+            // frames first where the sink PAC records allow them (#828)
+            let ll = low_latency_first(&request.preset_order);
+            let short = short_frames_open(request);
+            request.preset_order = if short { short_frames_first(&ll) } else { ll };
+            request.short_frames_first = short;
             // LC3 LL with the microphone can use Game playback on sinks
             // that advertise the context without a GMAP role (issue #743:
             // without a rate chosen for the microphone too, the Codecs
             // page has none to choose with LC3 LL). Not after a stream
-            // with it failed.
-            if request.conversational && !request.duplex_refused {
+            // with it failed, and not over duplex sinks asked already
+            // (LC3 LL turned a profile's 32 kHz microphone into 16 kHz,
+            // PR #809).
+            if game_duplex_open(request) {
                 // Available Sink Contexts of the devices with a sink ASE
                 let ids = devices.to_vec();
                 let sinks = host
@@ -677,6 +798,13 @@ mod tests {
     }
 
     #[test]
+    fn short_frames_only_without_the_microphone_and_until_refused() {
+        assert!(short_frames_open(&LeStreamRequest::default()));
+        assert!(!short_frames_open(&LeStreamRequest { conversational: true, ..LeStreamRequest::default() }));
+        assert!(!short_frames_open(&LeStreamRequest { short_frames_refused: true, ..LeStreamRequest::default() }));
+    }
+
+    #[test]
     fn game_context_falls_back_to_media() {
         let d = |a: &str, c: u16| (a.to_string(), c);
         assert_eq!(game_context(&[]), (CONTEXT_GAME, None));
@@ -708,6 +836,59 @@ mod tests {
         // Every duplex preset exists in the built-in table, 7.5 ms frames
         let table = le_audio::presets::PresetTable::new();
         assert!(GAME_DUPLEX_PRESET_ORDER.iter().all(|n| table.find(n).is_some_and(|p| p.frame_us == 7500)));
+    }
+
+    #[test]
+    fn game_duplex_is_not_asked_over_one_asked_already() {
+        let call = LeStreamRequest { conversational: true, ..LeStreamRequest::default() };
+        assert!(game_duplex_open(&call));
+        assert!(!game_duplex_open(&LeStreamRequest::default()));
+        assert!(!game_duplex_open(&LeStreamRequest { duplex_refused: true, ..call.clone() }));
+        // The profile's own presets with the Game context
+        let manual = DuplexSinks {
+            presets: vec!["48_5_1".into()],
+            contexts: CONTEXT_GAME,
+            source_rate: 32000,
+            source_preset: Some("32_1_1".into()),
+            one_cis: false,
+        };
+        assert!(!game_duplex_open(&LeStreamRequest { duplex_sinks: Some(manual), ..call }));
+    }
+
+    #[test]
+    fn stereo_qualcomm_headset_gets_game_next_to_the_microphone() {
+        let headset = SinkFacts {
+            has_sink_ase: true,
+            sink_locations: LOCATION_FRONT_LEFT | LOCATION_FRONT_RIGHT,
+            available_sink_contexts: CONTEXT_MEDIA | CONTEXT_CONVERSATIONAL | CONTEXT_GAME,
+            company: Some(COMPANY_ID_QUALCOMM),
+        };
+        let duplex = stereo_headset_game(&[headset], false).unwrap();
+        // (both channels over one CIS only)
+        assert!(duplex.one_cis);
+        assert_eq!(Some(DuplexSinks { one_cis: false, ..duplex }), game_duplex_sinks(&[CONTEXT_GAME]));
+        // Another controller: only from developer mode
+        let airoha = SinkFacts { company: Some(0x0094), ..headset };
+        assert_eq!(
+            stereo_headset_game(&[airoha], false).unwrap_err(),
+            "its controller is not Qualcomm's (company 0x0094)"
+        );
+        assert!(stereo_headset_game(&[airoha], true).is_ok());
+        let unknown = SinkFacts { company: None, ..headset };
+        assert_eq!(stereo_headset_game(&[unknown], false).unwrap_err(), "its controller is unknown");
+        assert!(stereo_headset_game(&[unknown], true).is_ok());
+        // Earbuds (one channel each, two devices), or one of them alone
+        let left = SinkFacts { sink_locations: LOCATION_FRONT_LEFT, ..headset };
+        let right = SinkFacts { sink_locations: LOCATION_FRONT_RIGHT, ..headset };
+        assert_eq!(stereo_headset_game(&[left, right], true).unwrap_err(), "2 devices");
+        assert_eq!(stereo_headset_game(&[left], true).unwrap_err(), "not one device playing both channels");
+        assert_eq!(stereo_headset_game(&[], true).unwrap_err(), "0 devices");
+        // A microphone without a sink ASE
+        let mic_only = SinkFacts { has_sink_ase: false, ..headset };
+        assert!(stereo_headset_game(&[mic_only], true).is_err());
+        // Game not listed
+        let no_game = SinkFacts { available_sink_contexts: CONTEXT_MEDIA | CONTEXT_CONVERSATIONAL, ..headset };
+        assert_eq!(stereo_headset_game(&[no_game], true).unwrap_err(), "no Game context available (0x0006)");
     }
 
     #[test]

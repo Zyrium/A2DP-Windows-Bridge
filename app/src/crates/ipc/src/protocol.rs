@@ -31,8 +31,21 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// events (after 3.0.2), "tool_controls" for profile.set_headset_mic,
 /// profile.set_mic_muted, profile.set_media_eq and stream.volume_step
 /// (after 3.0.3), "hid-host" for the hid.* methods and the
-/// [`Event::HidDevices`] events (experimental, issue #413)
-pub const FEATURES: &[&str] = &["rfcomm", "media_button", "tool_controls", "hid-host", "stream_resync"];
+/// [`Event::HidDevices`] events (experimental, issue #413), "adapter_repair"
+/// for adapter.repair, "driver_packages" for AdapterInfo::driver_packages
+/// and the `remove_packages` of adapter.repair and adapter.restore_driver,
+/// "pc_link_pairing" for pc_link.scan, pc_link.pairing_open,
+/// pc_link.pairing_close, pc_link.pair and pc_link.forget
+pub const FEATURES: &[&str] = &[
+    "rfcomm",
+    "media_button",
+    "tool_controls",
+    "hid-host",
+    "stream_resync",
+    "adapter_repair",
+    "driver_packages",
+    "pc_link_pairing",
+];
 
 /// The largest step of `stream.volume_step`, either way: the whole AVRCP
 /// range (0..127)
@@ -163,6 +176,195 @@ pub struct AdapterInfo {
     /// driver firmware, as found now; None if it comes from elsewhere
     #[serde(default)]
     pub driver_firmware: Option<DriverFirmware>,
+    /// Whether the firmware a loader of BlueCaster needs for this adapter is
+    /// on this PC before it starts, and where from (MediaTek, Qualcomm,
+    /// Intel, Broadcom, the Realtek chips of Realtek's driver); None for a
+    /// chip without such a loader
+    #[serde(default)]
+    pub firmware_source: Option<FirmwareSource>,
+    /// Device Manager's problem code of the adapter (10, 22, 31, 43, ...);
+    /// None while it has none
+    #[ts(optional = nullable)]
+    #[serde(default)]
+    pub problem_code: Option<u32>,
+    /// What keeps the adapter from working as its driver says, and its fix;
+    /// None while nothing does (also from a core that does not tell)
+    #[ts(optional = nullable)]
+    #[serde(default)]
+    pub health: Option<AdapterHealth>,
+    /// What this PC's driver packages and the adapter's filter drivers
+    /// tell; None until the driver packages are read (also from a core that
+    /// does not tell)
+    #[ts(optional = nullable)]
+    #[serde(default)]
+    pub driver_packages: Option<AdapterDriverPackages>,
+}
+
+/// What this PC's driver setup tells about an adapter
+/// ([`AdapterInfo::driver_packages`])
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+pub struct AdapterDriverPackages {
+    /// Driver packages another tool (Zadig) generated for the adapter's USB
+    /// ID alone: they outrank Windows' Bluetooth driver, so the adapter
+    /// returns to WinUSB whenever Windows installs it anew. Removable with
+    /// the user's word (adapter.repair's `remove_packages`,
+    /// adapter.restore_driver's).
+    #[serde(default)]
+    pub generated: Vec<GeneratedPackage>,
+    /// The vendor's Bluetooth driver package for the adapter's USB ID
+    pub vendor_driver: VendorDriver,
+    /// The installed versions of the vendor's package, newest first
+    #[serde(default)]
+    pub vendor_versions: Vec<String>,
+    /// Filter drivers on the adapter and on its setup class
+    #[serde(default)]
+    pub filters: Vec<FilterDriver>,
+    /// What Windows will put the adapter on after "Restore original
+    /// driver", for an adapter on WinUSB; None for one that is not
+    #[ts(optional = nullable)]
+    #[serde(default)]
+    pub restore_outlook: Option<RestoreOutlook>,
+}
+
+/// A driver package a tool generated for one USB ID
+/// ([`AdapterDriverPackages::generated`])
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct GeneratedPackage {
+    /// Its name in %SystemRoot%\INF ("oem14.inf"): what pnputil and Device
+    /// Manager show, and what is removed
+    pub published: String,
+    /// The name it came with ("tp-link_ub500_adapter.inf")
+    pub original: String,
+    /// "libwdi", "libusbK", "libusb-win32"
+    pub provider: String,
+    /// "WinUSB", "libusbK", "libusb0"
+    pub service: String,
+    /// For one interface of the adapter (`&MI_00` -> 0); None: the whole
+    /// adapter
+    #[ts(optional = nullable)]
+    #[serde(default)]
+    pub interface: Option<u8>,
+    /// The adapter or one of its functions runs on it now
+    #[serde(default)]
+    pub bound: bool,
+    /// Another present device runs on it (a second adapter of the model):
+    /// it cannot be removed now
+    #[serde(default)]
+    pub in_use_elsewhere: bool,
+}
+
+/// The vendor's Bluetooth driver for an adapter
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VendorDriver {
+    /// Installed, and the adapter runs on it
+    Bound,
+    /// Installed, but the adapter runs on another driver (WinUSB, or one
+    /// Windows ranked higher)
+    NotBound,
+    /// No vendor Bluetooth package lists the adapter's USB ID
+    #[default]
+    NotInstalled,
+}
+
+/// A filter driver ([`AdapterDriverPackages::filters`])
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct FilterDriver {
+    /// Its service name ("brbtusb")
+    pub service: String,
+    pub kind: FilterKind,
+    /// The chip vendor of a vendor filter ("Barrot")
+    #[ts(optional = nullable)]
+    #[serde(default)]
+    pub vendor: Option<String>,
+    /// On the setup class (every device of it), not on the adapter alone
+    #[serde(default)]
+    pub class_wide: bool,
+    /// Above the function driver, else below
+    #[serde(default)]
+    pub upper: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum FilterKind {
+    /// Part of Windows
+    Windows,
+    /// A Bluetooth chip vendor's driver
+    Vendor,
+    /// Another program's
+    ThirdParty,
+}
+
+/// What Windows will put an adapter on WinUSB on after "Restore original
+/// driver" ([`AdapterDriverPackages::restore_outlook`])
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum RestoreOutlook {
+    /// The driver it had before BlueCaster assigned WinUSB
+    Recorded,
+    /// The vendor's Bluetooth driver (no record, or the recorded package
+    /// is gone and another version of it is installed)
+    Vendor,
+    /// Windows' own Bluetooth driver
+    Windows,
+    /// WinUSB again: a package another tool generated outranks Windows'
+    /// Bluetooth driver; removing it (with the restore) fixes that
+    Generated,
+}
+
+/// What keeps an adapter from working ([`AdapterInfo::health`])
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct AdapterHealth {
+    pub issue: AdapterIssue,
+    /// What to tell the user (`error.adapter_*`): the same text a failed
+    /// start of the stack shows for it
+    pub message: Msg,
+    /// What adapter.repair can do about it; None: only the user can (or
+    /// a repair was tried and did not help)
+    #[ts(optional = nullable)]
+    #[serde(default)]
+    pub fix: Option<RepairAction>,
+}
+
+/// The kind of [`AdapterHealth`]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum AdapterIssue {
+    /// Disabled in Windows (problem code 22)
+    Disabled,
+    /// A driver change waits for a restart of the device or of Windows
+    /// (problem code 14, or Windows' restart flag)
+    RestartPending,
+    /// Windows could not start it (problem codes 10, 31, 43)
+    StartFailed,
+    /// Another problem code
+    Problem,
+    /// A function of the composite adapter has WinUSB instead of the
+    /// adapter itself (issue #674)
+    WrongNode,
+    /// A restore left the adapter on WinUSB because a driver package
+    /// another tool generated for it outranks Windows' Bluetooth driver
+    GeneratedPackage,
+}
+
+/// What adapter.repair does (administrator prompt)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum RepairAction {
+    /// Enables the disabled adapter
+    Enable,
+    /// Restarts it, has Windows retry its installation, then resets its USB
+    /// port, each once, until it runs; its driver stays
+    Restart,
+    /// Gives the function's WinUSB back to Windows and assigns WinUSB to
+    /// the adapter itself
+    MoveDriver,
+    /// Removes the driver packages another tool generated for the adapter
+    /// (AdapterDriverPackages::generated), which gives it back to Windows'
+    /// Bluetooth driver. The UI names them and passes the ones the user
+    /// confirmed as adapter.repair's `remove_packages`.
+    RemovePackages,
 }
 
 /// Firmware from a vendor's Windows driver ([`AdapterInfo::driver_firmware`])
@@ -173,6 +375,42 @@ pub struct DriverFirmware {
     /// The driver package's version ("26.40.3.69"), if its INF tells it
     #[serde(default)]
     pub version: Option<String>,
+    /// The driver package's INF ("mtkbtfilterx.inf"), when it is in the
+    /// driver store
+    #[serde(default)]
+    pub package: Option<String>,
+}
+
+/// Where an adapter's firmware comes from, found before it starts
+/// ([`AdapterInfo::firmware_source`])
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+pub struct FirmwareSource {
+    /// A usable firmware file is there
+    pub available: bool,
+    /// From the firmware folder (else the vendor's Windows driver)
+    pub folder: bool,
+    /// The firmware file names found
+    pub files: Vec<String>,
+    /// The driver package's INF and version, when from the driver
+    #[serde(default)]
+    pub package: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    /// Files in the firmware folder that are not usable firmware (names)
+    #[serde(default)]
+    pub rejected_in_folder: Vec<String>,
+    /// The chip works without it (Broadcom's patch)
+    #[serde(default)]
+    pub optional: bool,
+    /// One line for reports: the choice and what was skipped and why
+    #[serde(default)]
+    pub summary: String,
+    /// While it is not there: what to do, as the start would fail with it
+    /// (error.firmware_*; bluecaster_core::service::preflight_remedy). None
+    /// for Intel's files, which the Adapters screen names itself.
+    #[ts(optional = nullable)]
+    #[serde(default)]
+    pub remedy: Option<Msg>,
 }
 
 /// A Realtek firmware pair found in the settings folder
@@ -228,11 +466,22 @@ pub struct AdapterState {
     #[ts(optional = nullable)]
     #[serde(default)]
     pub active: Option<ActiveAdapter>,
+    /// AdapterInfo::instance_id of the adapter `active` tells about: two
+    /// adapters of one model differ in that only (issue #786). None with
+    /// `active`, and from a core that does not tell it.
+    #[ts(optional = nullable)]
+    #[serde(default)]
+    pub active_instance: Option<String>,
     /// Adapter > Share with Windows (experimental): where the shared radio
     /// is; None before it first started in this session
     #[ts(optional = nullable)]
     #[serde(default)]
     pub shared_radio: Option<SharedRadioStatus>,
+    /// AdapterInfo::instance_id of the WinUSB adapters that share a USB hub
+    /// (not the PC's own ports) with a 2.4 GHz receiver of a wireless mouse
+    /// or keyboard: Home suggests moving the adapter while the link is poor
+    #[serde(default)]
+    pub near_receiver: Vec<String>,
 }
 
 /// Where the shared radio is (AdapterState::shared_radio)
@@ -665,6 +914,14 @@ pub struct LeStreamInfo {
     /// older core
     #[serde(default)]
     pub codec_delay_us: u32,
+    /// The shift between the channels set for this stream
+    /// (stream.set_channel_shift), us: positive, the left one later. 0
+    /// again for the next stream
+    #[serde(default)]
+    pub channel_shift_us: i32,
+    /// Both channels play the mix of the two (stream.set_mono)
+    #[serde(default)]
+    pub mono: bool,
 }
 
 /// The audio source of a stream
@@ -766,10 +1023,63 @@ pub struct BudsStatus {
     /// noise control
     #[serde(default)]
     pub noise_modes: Vec<NoiseMode>,
+    /// Another app controls the earbuds (over the RFCOMM passthrough):
+    /// every control here shows what it set, as the earbuds reported it;
+    /// nothing is offered (`noise_modes` empty) and nothing can be changed
+    #[serde(default)]
+    pub read_only: bool,
+    /// Connections to two devices at once (multipoint) on or off; None: not
+    /// offered. stream.set_multipoint changes it.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub multipoint: Option<bool>,
+    /// The earbuds' equalizer; None: not offered. stream.set_eq_preset and
+    /// stream.set_eq_gains change it.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub eq: Option<EqStatus>,
     /// Where the buds are, the one that holds the link first; empty while
     /// unknown
     #[serde(default)]
     pub ear: Vec<EarState>,
+    /// Low latency (Huawei earbuds) on or off; None: not offered.
+    /// stream.set_earbuds_low_latency changes it.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub low_latency: Option<bool>,
+}
+
+/// The earbuds' equalizer (BudsStatus.eq)
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct EqStatus {
+    /// The earbuds' presets, as their maker's app names them, in its order;
+    /// empty: custom bands only
+    #[serde(default)]
+    pub presets: Vec<String>,
+    /// The preset in force, an index into `presets`; None: the custom bands
+    /// (when there are any), or unknown
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub preset: Option<u32>,
+    /// The custom bands the earbuds take, low to high; empty: presets only
+    #[serde(default)]
+    pub bands: Vec<EqBand>,
+    /// The custom bands' gains in force, tenths of a dB, one per band;
+    /// empty while unknown
+    #[serde(default)]
+    pub gains: Vec<i16>,
+}
+
+/// A custom equalizer band (EqStatus.bands)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct EqBand {
+    /// Its centre frequency
+    pub hz: u32,
+    /// Its gain's range and step, tenths of a dB (-60, 60, 10: -6 to +6
+    /// dB in 1 dB steps)
+    pub min: i16,
+    pub max: i16,
+    pub step: i16,
 }
 
 /// The lowest bud's battery (the one the app shows as the device's)
@@ -838,6 +1148,46 @@ pub struct MeasureAnalysis {
     pub recorder: Option<MeasureRecorder>,
     /// The output device the signal also plays on
     pub second: Option<MeasureSecondOutput>,
+    /// The headset microphone's spectrum on the same bands (those above
+    /// half its rate at the floor); None: no microphone runs
+    #[serde(default)]
+    pub mic: Option<MeasureSpectrum>,
+    /// The microphone's monitor, recording and pre-gain
+    #[serde(default)]
+    pub mic_tools: MeasureMic,
+}
+
+/// measure.mic_monitor / measure.mic_record: the headset microphone's
+/// monitor (mixed into the stream to the headphones), its WAV recording
+/// and the pre-gain in force
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS, Default)]
+pub struct MeasureMic {
+    pub monitor: bool,
+    /// The monitor's level (dB, -40..12)
+    pub monitor_db: i8,
+    /// The recording's file name (in the measurements folder) while it runs
+    /// or after it ended; None: none
+    pub recording: Option<String>,
+    /// It runs
+    pub recording_on: bool,
+    /// Its length (s)
+    pub recorded_s: f32,
+    /// The pre-gain in force (dB, Profile.mic_gain_db of the device)
+    pub gain_db: i8,
+    /// The LE Audio microphone's frames since it opened: decoded, concealed
+    /// (lost or damaged), SDUs too late; None: none runs
+    pub frames: Option<MeasureMicFrames>,
+}
+
+/// MeasureMic.frames
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+pub struct MeasureMicFrames {
+    #[ts(type = "number")]
+    pub decoded: u64,
+    #[ts(type = "number")]
+    pub concealed: u64,
+    #[ts(type = "number")]
+    pub late: u64,
 }
 
 /// measure.second_output: the output device the signal also plays on
@@ -891,7 +1241,8 @@ pub struct MeasureSpectrum {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
 
 pub struct VoiceStatus {
-    /// "cvsd" | "msbc" | "lc3_swb" | "lc3"
+    /// "cvsd" | "msbc" | "lc3_swb" | "lc3" | "le" (a vendor codec over LE
+    /// Audio: Game Mode's microphone)
     pub codec: String,
     /// "hfp" (classic: playback is mono call quality) | "le"
     pub link: String,
@@ -1146,6 +1497,10 @@ pub struct Profile {
     /// LHDC V5: low latency asked for (issue #543)
     #[serde(default)]
     pub lhdcv5_low_latency: bool,
+    /// Huawei earbuds: their low latency mode turned on at each connection;
+    /// stream.set_earbuds_low_latency sets it with the earbuds'
+    #[serde(default)]
+    pub earbuds_low_latency: bool,
     /// aptX Adaptive: source-timed asked for (the Bose QC Ultra drops a
     /// host-timed stream)
     #[serde(default)]
@@ -1203,6 +1558,16 @@ pub struct Profile {
     /// by default: LC3); other headsets get the media configuration either way
     #[serde(default)]
     pub le_low_latency: bool,
+    /// LE Audio: Game Mode (the vendor game codec, experimental) instead of
+    /// LC3 (its card, offered while Developer > Game Mode is on); wins over
+    /// le_low_latency and le_preset
+    #[serde(default)]
+    pub le_game: bool,
+    /// The headset microphone's own level before its processing (dB,
+    /// -12..30; LE Audio): Windows, the monitor and the recordings of
+    /// Measurements get it
+    #[serde(default)]
+    pub mic_gain_db: i8,
     /// LE Audio: these headphones' preset (the LC3 cards' Developer tab),
     /// tried first; "": Auto
     #[serde(default)]
@@ -1261,6 +1626,10 @@ pub struct Profile {
     /// (Hz). No longer used. The core saves 0.
     #[serde(default)]
     pub mic_rate: u32,
+    /// LE Audio earbuds: the one whose microphone is used: "left" | "right";
+    /// "" = auto
+    #[serde(default)]
+    pub le_mic_side: String,
     /// The headset microphone's processing (all off by default); a change
     /// applies to the running microphone in place
     #[serde(default)]
@@ -1353,7 +1722,7 @@ impl CrossfeedSetting {
 
 /// What is done to the headset microphone before apps get it
 /// (Profile.mic_processing): gain, then noise suppression, then the noise
-/// gate; a limiter holds the peaks while any of them is on. The default
+/// gate, then the compressor; a limiter holds the peaks while any of them is on. The default
 /// does nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
 pub struct MicProcessing {
@@ -1367,6 +1736,8 @@ pub struct MicProcessing {
     pub suppression: u8,
     /// The gate's threshold in dBFS, up to -20; -80 or lower: off
     pub gate_db: i8,
+    /// How hard the compressor evens out the level: 0 (off) to 100
+    pub compressor: u8,
 }
 
 impl MicProcessing {
@@ -1379,13 +1750,13 @@ impl MicProcessing {
 
     /// Any value away from off (whether or not the switch is on)
     pub fn any_set(&self) -> bool {
-        self.gain_db != 0 || self.suppression > 0 || self.gate_db > Self::GATE_OFF_DB
+        self.gain_db != 0 || self.suppression > 0 || self.gate_db > Self::GATE_OFF_DB || self.compressor > 0
     }
 }
 
 impl Default for MicProcessing {
     fn default() -> Self {
-        MicProcessing { enabled: false, gain_db: 0, suppression: 0, gate_db: Self::GATE_OFF_DB }
+        MicProcessing { enabled: false, gain_db: 0, suppression: 0, gate_db: Self::GATE_OFF_DB, compressor: 0 }
     }
 }
 
@@ -1407,6 +1778,8 @@ impl<'de> Deserialize<'de> for MicProcessing {
             suppression: Option<u8>,
             #[serde(default = "gate_off")]
             gate_db: i8,
+            #[serde(default)]
+            compressor: u8,
         }
         fn gate_off() -> i8 {
             MicProcessing::GATE_OFF_DB
@@ -1417,7 +1790,13 @@ impl<'de> Deserialize<'de> for MicProcessing {
             Some(true) => s.suppression.unwrap_or(100),
             None => s.suppression.unwrap_or(0),
         };
-        let mut p = MicProcessing { enabled: false, gain_db: s.gain_db, suppression, gate_db: s.gate_db };
+        let mut p = MicProcessing {
+            enabled: false,
+            gain_db: s.gain_db,
+            suppression,
+            gate_db: s.gate_db,
+            compressor: s.compressor,
+        };
         p.enabled = s.enabled.unwrap_or_else(|| p.any_set());
         Ok(p)
     }
@@ -1519,6 +1898,14 @@ pub struct DevOverrides {
     pub auto_mic_tick_poll: bool,
     /// ABR climbs faster and higher than Android's (LHDC V5, LDAC)
     pub abr_extended: bool,
+    /// The most ACL packets of the media link in the controller before the
+    /// next media packet is sent (1..=32); 0 = no limit
+    #[serde(default)]
+    pub controller_media_max: u8,
+    /// Silence fill runs half a device period behind. Applies to the next
+    /// stream
+    #[serde(default)]
+    pub silence_behind: bool,
 }
 
 /// le_mode "both": one device's choices (Settings.device_modes)
@@ -1602,11 +1989,19 @@ pub struct DevDebug {
     pub le_rtn_p_to_c: Option<u8>,
     /// LE Audio CIG: interleaved packing
     pub le_interleaved: bool,
-    /// LE Audio jitter buffer: frames over the controller queue at the
+    /// LE Audio jitter buffer: frames over the prefill base at the
     /// start (0..=7); None: the default (3)
     #[ts(optional = nullable)]
     #[serde(default)]
     pub le_buffer_margin: Option<u8>,
+    /// LE Audio jitter buffer: gives back what it holds beyond its first
+    /// prefill
+    #[serde(default)]
+    pub le_buffer_trim: bool,
+    /// LE Audio: SDU sets the CIS sender runs ahead of real time (1..=4);
+    /// 0: the default (2)
+    #[serde(default)]
+    pub le_send_lead: u8,
     /// LE Audio: a CIS that plays a frame behind the others is not
     /// realigned
     #[serde(default)]
@@ -1618,10 +2013,30 @@ pub struct DevDebug {
     /// Both presets with the Game context next to the microphone
     #[serde(default)]
     pub le_game_context: bool,
+    /// Without low latency, the Game context next to the microphone for one
+    /// stereo headset of any controller, not only Qualcomm's
+    #[serde(default)]
+    pub le_mic_game_any_chip: bool,
     /// A stream with the microphone that failed is retried without it on
     /// the same link
     pub le_mic_retry_same_link: bool,
+    /// Game Mode (vendor codec, experimental) offered to headphones that
+    /// list it (a build with the le-game-codec feature only)
+    #[serde(default)]
+    pub le_game_mode: bool,
+    /// Game Mode's flush timeout C->P in ISO intervals (1..=8); 0: the
+    /// default ([`LE_GAME_FLUSH_TIMEOUT_DEFAULT`])
+    #[serde(default)]
+    pub le_game_flush_timeout: u8,
+    /// Game Mode's presentation delay in ms, kept within what the
+    /// headphones take; 0: the preset's (10 ms, 13 for true wireless)
+    #[serde(default)]
+    pub le_game_presentation_ms: u8,
 }
+
+/// Game Mode's flush timeout when [`DevDebug::le_game_flush_timeout`] is 0,
+/// for the window to name (the core's bt_host::GAME_FLUSH_TIMEOUT_DEFAULT)
+pub const LE_GAME_FLUSH_TIMEOUT_DEFAULT: u8 = 3;
 
 /// Developer mode's logging (bluecaster_core::settings::DevLog), in force while
 /// developer_mode is on
@@ -1692,6 +2107,23 @@ pub struct DevFeatures {
     pub measure: bool,
     /// The Services button of a device on Audio Devices
     pub services: bool,
+    /// Developer > Tools > A2DP sink: the PC as a Bluetooth speaker for a
+    /// phone or another PC
+    pub a2dp_sink: bool,
+    /// Developer > Tools > More headphones: further headphones play the
+    /// stream's audio at the same time
+    pub multi_output: bool,
+    /// The tray icon shows the streaming device's battery level as a
+    /// number (issue #807)
+    pub tray_battery: bool,
+    /// A Realtek chip of BTstack's table other than the RTL8761B takes the
+    /// patch of the adapter's own Windows driver package when the firmware
+    /// folder has no usable file (proven on the RTL8761B only; off: the
+    /// folder, else the download offer, as before)
+    pub realtek_package_patch: bool,
+    /// Developer > Tools > PC audio link: another PC's audio plays through
+    /// this PC's headphones, sent over the local network
+    pub pc_link: bool,
 }
 
 impl DevFeatures {
@@ -1708,6 +2140,11 @@ impl DevFeatures {
         tws: true,
         measure: true,
         services: true,
+        a2dp_sink: true,
+        multi_output: true,
+        tray_battery: true,
+        realtek_package_patch: true,
+        pc_link: true,
     };
 }
 
@@ -1732,6 +2169,66 @@ pub enum Crossfeed {
     ChuMoy,
     /// 650 Hz, 9.5 dB
     JanMeier,
+}
+
+/// What a system-wide shortcut key does (Settings > Shortcut keys). Saved
+/// by [`HotkeyAction::as_str`] in Settings.hotkeys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum HotkeyAction {
+    /// Connects the device last used, or disconnects the one connected
+    ConnectToggle,
+    /// Connects the next saved device, in the tray menu's order
+    NextDevice,
+    /// Mutes or unmutes the headset microphone (Home's microphone button)
+    MicMute,
+    /// Restarts the A2DP stream (stream.resync)
+    Resync,
+    /// A listening mode of the earbuds: on, or off while it is on already
+    NoiseCancellation,
+    NoiseTransparency,
+    NoiseAdaptive,
+}
+
+impl HotkeyAction {
+    /// Every action, in the order Settings lists them
+    pub const ALL: [HotkeyAction; 7] = [
+        HotkeyAction::ConnectToggle,
+        HotkeyAction::NextDevice,
+        HotkeyAction::MicMute,
+        HotkeyAction::Resync,
+        HotkeyAction::NoiseCancellation,
+        HotkeyAction::NoiseTransparency,
+        HotkeyAction::NoiseAdaptive,
+    ];
+
+    /// The key in Settings.hotkeys
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HotkeyAction::ConnectToggle => "connect_toggle",
+            HotkeyAction::NextDevice => "next_device",
+            HotkeyAction::MicMute => "mic_mute",
+            HotkeyAction::Resync => "resync",
+            HotkeyAction::NoiseCancellation => "noise_cancellation",
+            HotkeyAction::NoiseTransparency => "noise_transparency",
+            HotkeyAction::NoiseAdaptive => "noise_adaptive",
+        }
+    }
+
+    /// None for a key this version does not know (a newer one wrote it)
+    pub fn from_name(name: &str) -> Option<HotkeyAction> {
+        HotkeyAction::ALL.into_iter().find(|a| a.as_str() == name)
+    }
+
+    /// The listening mode the action turns on or off
+    pub fn noise_mode(self) -> Option<NoiseMode> {
+        match self {
+            HotkeyAction::NoiseCancellation => Some(NoiseMode::NoiseCancellation),
+            HotkeyAction::NoiseTransparency => Some(NoiseMode::Transparency),
+            HotkeyAction::NoiseAdaptive => Some(NoiseMode::Adaptive),
+            _ => None,
+        }
+    }
 }
 
 /// Application settings the UI edits
@@ -1762,10 +2259,11 @@ pub struct Settings {
     /// The low-battery notification: below this level (percent), 0: never
     #[serde(default = "battery_low")]
     pub battery_low_percent: u8,
-    /// The system-wide key that restarts the A2DP stream (stream.resync),
-    /// as "ctrl+alt+r"; empty: none (an older core has none)
+    /// The system-wide shortcut keys: [`HotkeyAction::as_str`] -> a key as
+    /// "ctrl+alt+r". An action without a key is left out. Keys of actions
+    /// this version does not know are kept as they are.
     #[serde(default)]
-    pub resync_hotkey: String,
+    pub hotkeys: std::collections::BTreeMap<String, String>,
     /// The first-run setup was finished or skipped: the window opens it by
     /// itself only before that (a client that sends none: true)
     #[serde(default = "yes")]
@@ -1848,6 +2346,9 @@ pub struct Settings {
     /// Developer > Features: the experimental features developer mode shows
     #[serde(default)]
     pub dev_features: DevFeatures,
+    /// PC audio link (developer mode, DevFeatures::pc_link)
+    #[serde(default)]
+    pub pc_link: PcLinkSettings,
     /// 0 = auto, a Realtek PID, 0xFFFE = not Realtek
     pub bt_chip_pid: u16,
     pub bt_chip_fw_stem: String,
@@ -1900,6 +2401,9 @@ pub struct Settings {
     /// LE Audio stream is set up); only with le_audio_experimental
     #[serde(default)]
     pub le_audio_low_latency: bool,
+    /// Check stereo timing more often for all LC3 unicast streams.
+    #[serde(default = "yes")]
+    pub le_fast_realign: bool,
     /// Codecs > "Auto-select the codec with the highest quality", for every
     /// device (on by default): on, every A2DP profile streams as Auto; off,
     /// each with the codec chosen for it (read when the next stream starts)
@@ -2017,6 +2521,15 @@ pub struct Snapshot {
     /// to Windows; None: none ran yet
     #[serde(default)]
     pub hid_health: Option<HidHealth>,
+    /// The A2DP sink tool (developer mode), while it is on
+    #[serde(default)]
+    pub sink: Option<SinkState>,
+    /// More headphones (developer mode): the ones added, in order
+    #[serde(default)]
+    pub outputs: Vec<OutputState>,
+    /// PC audio link (developer mode), while its role is not "off"
+    #[serde(default)]
+    pub pc_link: Option<PcLinkState>,
     /// The core runs as a Windows service: its data folder is protected.
     /// `config_dir` and `log_dir` are empty, results name files in the
     /// user's folder (handed over through the session agent), and
@@ -2024,6 +2537,11 @@ pub struct Snapshot {
     /// app instead).
     #[serde(default)]
     pub service_mode: bool,
+    /// The shortcut keys saved that are not in force: another program holds
+    /// the same combination, or one action before it in [`HotkeyAction::ALL`]
+    /// has it. Names as in Settings.hotkeys.
+    #[serde(default)]
+    pub hotkeys_failed: Vec<String>,
 }
 
 /// A crash report (logs\crash\<process>-<stamp>.txt): a panic or a crash
@@ -2105,6 +2623,22 @@ pub struct DiagBundle {
     pub bytes: u64,
     /// Files in it
     pub files: u32,
+}
+
+/// A backup of the settings (settings.backup, settings.inspect_backup)
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+
+pub struct BackupInfo {
+    /// The version of BlueCaster that made it
+    pub app_version: String,
+    /// When it was made: local time, "YYYY-MM-DD HH:MM"
+    pub created: String,
+    /// Files in it (settings, devices, firmware, pairings)
+    pub files: u32,
+    /// Firmware files among them
+    pub firmware: u32,
+    /// Whether the pairings are in it
+    pub pairings: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
@@ -2263,6 +2797,62 @@ pub struct LinkSample {
     #[ts(optional = nullable)]
     #[serde(default)]
     pub voice_rx: Option<VoiceRxCounters>,
+    /// The A2DP sink tool's reception, while the tool is on (developer
+    /// mode); also without a stream to headphones
+    #[ts(optional = nullable)]
+    #[serde(default)]
+    pub sink: Option<Box<SinkSample>>,
+}
+
+/// The A2DP sink tool's reception in a link sample: the received stream
+/// and the radio readings of the source's link
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS, Default)]
+pub struct SinkSample {
+    /// Media bytes and packets received per second (L2CAP payload: RTP and
+    /// media headers included)
+    pub bytes_per_second: f64,
+    pub packets_per_second: f64,
+    /// SinkState's counters as last reported (about once a second; since
+    /// the codec was configured): the UI takes differences
+    #[ts(type = "number")]
+    pub packets: u64,
+    #[ts(type = "number")]
+    pub lost: u64,
+    #[ts(type = "number")]
+    pub late: u64,
+    #[ts(type = "number")]
+    pub errors: u64,
+    /// SinkState's buffer and clock correction as last reported
+    #[ts(optional = nullable)]
+    #[serde(default)]
+    pub buffer_ms: Option<u32>,
+    #[ts(optional = nullable)]
+    #[serde(default)]
+    pub drift_ppm: Option<i32>,
+    /// The source's link, as LinkSample's: RSSI, channels in use and which
+    #[ts(optional = nullable)]
+    #[serde(default)]
+    pub rssi: Option<i8>,
+    #[ts(optional = nullable)]
+    #[serde(default)]
+    pub afh_in_use: Option<u32>,
+    #[ts(optional = nullable)]
+    #[serde(default)]
+    pub afh_map: Option<Vec<u8>>,
+    /// Share of the air time the received stream takes, reply slots
+    /// included: an estimate as LinkSample.airtime's, from the packets and
+    /// bytes received on the packet types the source's features allow.
+    /// Retransmissions are not seen. None while nothing arrives.
+    #[ts(optional = nullable)]
+    #[serde(default)]
+    pub airtime: Option<f64>,
+    #[ts(optional = nullable)]
+    #[serde(default)]
+    pub acl_packet: Option<AclPacket>,
+    /// The tool receives on the adapter of the stream to headphones: its
+    /// air time adds to theirs (false: on an adapter of its own)
+    #[serde(default)]
+    pub same_adapter: bool,
 }
 
 /// The connected device's Bluetooth chip, as its controller reports it
@@ -2287,6 +2877,13 @@ pub struct RemoteChip {
     /// What the chip supports; None before its features were read
     #[ts(optional = nullable)]
     pub features: Option<RemoteChipFeatures>,
+    /// The maker the device's Device ID record gives ("Sony (0x012D),
+    /// product 0x0CD3", "USB 0x054C, product 0x0CD3"); None before its
+    /// services were read, or without that record. Often the chip's maker
+    /// rather than the brand.
+    #[ts(optional = nullable)]
+    #[serde(default)]
+    pub device_id: Option<String>,
 }
 
 /// Packet types the remote chip supports
@@ -2610,6 +3207,17 @@ pub enum Event {
     },
     /// The self-test has a new result (state, hid_health)
     HidHealth(Option<HidHealth>),
+    /// The A2DP sink tool turned on or off, or its state changed; about
+    /// once a second while on (state, sink)
+    Sink(Option<SinkState>),
+    /// More headphones: one was added or removed, or its state changed
+    /// (state, outputs)
+    Outputs(Vec<OutputState>),
+    /// PC audio link turned on or off, or its state changed; about once a
+    /// second while on (state, pc_link)
+    PcLink(Option<PcLinkState>),
+    /// The shortcut keys were registered again (state, hotkeys_failed)
+    HotkeysFailed(Vec<String>),
     /// The core is shutting down
     Bye,
     /// Service mode: the user chose Exit (app.close, the tray). The UI
@@ -2774,6 +3382,22 @@ pub enum Method {
     /// not that mode).
     #[serde(rename = "stream.set_noise_control")]
     StreamSetNoiseControl { mode: NoiseMode },
+    /// Chooses one of the earbuds' equalizer presets (an index into
+    /// StreamStatus.buds.eq.presets). The earbuds confirm it as eq.preset.
+    /// Errors stream.no_eq (no equalizer, or no such preset).
+    #[serde(rename = "stream.set_eq_preset")]
+    StreamSetEqPreset { preset: u32 },
+    /// Sets the earbuds' custom equalizer bands, tenths of a dB, one gain
+    /// per band of StreamStatus.buds.eq.bands (each kept within its range
+    /// and rounded to its step). The earbuds confirm them as eq.gains.
+    /// Errors stream.no_eq (no custom bands, or the wrong number of gains).
+    #[serde(rename = "stream.set_eq_gains")]
+    StreamSetEqGains { gains: Vec<i16> },
+    /// Turns the earbuds' connections to two devices at once (multipoint)
+    /// on or off. The earbuds confirm it as StreamStatus.buds.multipoint.
+    /// Errors stream.no_multipoint (not offered).
+    #[serde(rename = "stream.set_multipoint")]
+    StreamSetMultipoint { on: bool },
     /// Restarts the A2DP stream that streams (AVDTP Suspend and Start, about
     /// 50 ms of silence): headphones that grew their playout buffer start it
     /// from scratch, without the delay they added -> null. Error
@@ -2781,6 +3405,19 @@ pub enum Method {
     /// "stream_resync".
     #[serde(rename = "stream.resync")]
     StreamResync,
+    /// Delays one channel of the LE Audio stream to a device that plays, by
+    /// `shift_us` (positive: the left one, negative: the right one, at most
+    /// 100 ms): earbuds that play out of step, corrected by ear. Not saved:
+    /// 0 again when the stream is set up anew. -> number: the shift in
+    /// force. Error stream.not_streaming when no such stream streams.
+    #[serde(rename = "stream.set_channel_shift")]
+    StreamSetChannelShift { shift_us: i32 },
+    /// The LE Audio stream to a device that plays: both channels play the
+    /// mix of the two, so the centre is easy to hear while the shift is
+    /// set. Not saved: off again with the next connection. -> null. Error
+    /// as stream.set_channel_shift.
+    #[serde(rename = "stream.set_mono")]
+    StreamSetMono { mono: bool },
     /// -> Device[] (also as an event). `seconds` from 3 to
     /// [`MAX_SCAN_SECONDS`] (the setup looks until a device is added)
     #[serde(rename = "device.scan")]
@@ -3056,6 +3693,17 @@ pub enum Method {
     /// Developer mode only.
     #[serde(rename = "measure.second_output")]
     MeasureSecondOutput { device: Option<String> },
+    /// -> MeasureMic: the headset microphone mixed straight into the stream
+    /// to the headphones (`on`) at `level_db` (-40..12), or not. Developer
+    /// mode with Features > Measurements only.
+    #[serde(rename = "measure.mic_monitor")]
+    MeasureMicMonitor { on: bool, level_db: i8 },
+    /// -> MeasureMic: a WAV file of the headset microphone (its rate, after
+    /// the pre-gain) in the measurements folder starts (`on`) or ends.
+    /// Error measure.mic_record_failed. Developer mode with Features >
+    /// Measurements only.
+    #[serde(rename = "measure.mic_record")]
+    MeasureMicRecord { on: bool },
     /// -> AuracastReceivers: the saved LE Audio devices an assistant can
     /// tell (`bass` as their GATT services were kept at the last
     /// connection), and what the receivers of the broadcast running (or of
@@ -3100,18 +3748,72 @@ pub enum Method {
         name: Option<String>,
         enabled: bool,
     },
+    /// Turns the Huawei earbuds' low latency of the profile `name` (absent
+    /// as for profile.set_headset_mic) on or off: at each connection from
+    /// now on, and on the earbuds of its running stream at once
+    /// (StreamStatus.buds.low_latency then). Error profile.not_found -> null
+    #[serde(rename = "profile.set_earbuds_low_latency")]
+    ProfileSetEarbudsLowLatency {
+        #[ts(optional = nullable)]
+        #[serde(default)]
+        name: Option<String>,
+        on: bool,
+    },
     /// -> SettingsApplied (the settings come back as an event too)
     #[serde(rename = "settings.set")]
     SettingsSet { settings: Box<Settings> },
+    /// Writes a backup to `path` (a .zip the user chose): the settings,
+    /// profiles, saved devices and firmware files, and with `pairings` the
+    /// pairing keys (still encrypted for this Windows user) -> BackupInfo.
+    /// Error settings.backup_failed.
+    #[serde(rename = "settings.backup")]
+    SettingsBackup { path: String, pairings: bool },
+    /// Reads and checks the backup at `path` without changing anything ->
+    /// BackupInfo. Errors settings.backup_invalid (not a backup, or
+    /// damaged), settings.backup_newer (made by a newer version).
+    #[serde(rename = "settings.inspect_backup")]
+    SettingsInspectBackup { path: String },
+    /// Restores the backup at `path`: checked as settings.inspect_backup,
+    /// then the core stops (streaming stops), writes the files and starts
+    /// again; the window reconnects -> null. Pairings that are not in the
+    /// backup stay as they are.
+    #[serde(rename = "settings.restore")]
+    SettingsRestore { path: String },
+    /// Returns BlueCaster to its defaults: the settings, profiles, saved
+    /// devices and pairings are removed (firmware files, adapter driver
+    /// records and logs stay), then the core starts again as
+    /// settings.restore does -> null
+    #[serde(rename = "settings.reset")]
+    SettingsReset,
     /// -> AdapterInfo[] (also as an event)
     #[serde(rename = "adapter.list")]
     AdapterList,
     /// Assigns WinUSB (UAC prompt) -> AdapterInfo[]
     #[serde(rename = "adapter.assign_winusb")]
     AdapterAssignWinusb { instance_id: String },
-    /// Back to the previous driver (UAC prompt) -> AdapterInfo[]
+    /// Back to the previous driver (UAC prompt) -> AdapterInfo[].
+    /// `remove_packages`: driver packages another tool generated for the
+    /// adapter (AdapterDriverPackages::generated) that the user agreed to
+    /// remove with it (feature "driver_packages")
     #[serde(rename = "adapter.restore_driver")]
-    AdapterRestoreDriver { instance_id: String },
+    AdapterRestoreDriver {
+        instance_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        remove_packages: Option<Vec<String>>,
+    },
+    /// Repairs what AdapterInfo::health names (UAC prompt) -> AdapterInfo[]
+    /// (feature "adapter_repair"). `remove_packages`: for remove_packages
+    /// (needed) and move_driver (optional), the generated driver packages
+    /// the user agreed to remove (feature "driver_packages")
+    #[serde(rename = "adapter.repair")]
+    AdapterRepair {
+        instance_id: String,
+        action: RepairAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        remove_packages: Option<Vec<String>>,
+    },
     /// -> WindowsPairedDevice[]: every device Windows' Bluetooth paired
     /// through the adapter with this instance ID (classic and LE, audio or
     /// not, each once; the ones that are not audio first): what stops
@@ -3243,6 +3945,110 @@ pub enum Method {
     /// -> ReceiverState
     #[serde(rename = "receiver.status")]
     ReceiverStatus,
+    /// Turns the A2DP sink tool on (developer mode): other devices can find
+    /// the PC for a few minutes, connect and play to `output` (a Windows
+    /// output's id, "" the default one), beside a stream to headphones.
+    /// Called again while on: plays to `output` from now on.
+    /// `adapter`: an AdapterInfo::instance_id to receive on a second
+    /// adapter, in a process of its own ("" the adapter of the stream to
+    /// headphones); another one while on starts the tool again there.
+    /// `codecs`: the codec keys offered to a source ("sbc", "aac", "aptx",
+    /// "aptxhd", "aptxll", "faststream", "opus", "opus05", "ssc"; SBC
+    /// always); absent: all but "opus". Others while on start the tool
+    /// again with them.
+    /// -> SinkState. Errors developer_only (also without Features > A2DP
+    /// sink), bad_params (a codec the tool
+    /// does not offer); sink.failed with error.sink_adapter_unavailable or
+    /// error.sink_adapter_in_use.
+    #[serde(rename = "sink.start")]
+    SinkStart {
+        #[serde(default)]
+        output: String,
+        #[serde(default)]
+        adapter: String,
+        #[ts(optional = nullable)]
+        #[serde(default)]
+        codecs: Option<Vec<String>>,
+    },
+    /// Turns the A2DP sink tool off: a connected device is disconnected,
+    /// the PC can no longer be found -> null
+    #[serde(rename = "sink.stop")]
+    SinkStop,
+    /// -> SinkState | null (off)
+    #[serde(rename = "sink.status")]
+    SinkStatus,
+    /// PC audio link (developer mode, DevFeatures::pc_link): asks the local
+    /// networks for receiving PCs (a UDP broadcast on PcLinkSettings::port,
+    /// IPv4 and IPv6, about 1.5 s), and `host` (an address or name) too
+    /// when given. In any role; while the link is on, PcLinkState::found
+    /// and `scanning` follow it. -> PcLinkFound[]. Errors developer_only.
+    #[serde(rename = "pc_link.scan")]
+    PcLinkScan {
+        #[ts(optional = nullable)]
+        #[serde(default)]
+        host: Option<String>,
+    },
+    /// Receiving PC: opens pairing for PC_LINK_PAIRING_SECONDS with a new
+    /// random 6-digit code (an open one is replaced). It closes by itself
+    /// after a PC paired, after 3 wrong codes, or when its time is up. The
+    /// code is in this answer only (never in the state, which every client
+    /// reads): PcLinkState::pairing shows that pairing is open, its time
+    /// and the wrong codes. -> PcLinkPairingCode.
+    /// Errors developer_only, pc_link.not_receiving (the role is not
+    /// "receive", or the link does not run).
+    #[serde(rename = "pc_link.pairing_open")]
+    PcLinkPairingOpen,
+    /// Receiving PC: closes pairing -> null
+    #[serde(rename = "pc_link.pairing_close")]
+    PcLinkPairingClose,
+    /// Sending PC: pairs with the receiving PC `id` (PcLinkFound::id) using
+    /// the `code` it shows; `host`: its address or name when it was typed
+    /// (else where pc_link.scan found it). Answered when done, within 15 s;
+    /// PcLinkState::pair_progress shows it meanwhile. On success the PC is
+    /// added to PcLinkSettings::paired (replacing an older pairing with
+    /// it) and becomes `send_to` when none was chosen. -> PcLinkPaired.
+    /// Errors developer_only, pc_link.bad_code (not six digits),
+    /// pc_link.wrong_code, pc_link.pairing_closed (not open there, timed
+    /// out, or closed after 3 wrong codes), pc_link.not_found (not found on
+    /// the network), pc_link.no_answer, pc_link.busy (it is pairing with
+    /// other PCs), pc_link.mismatch (its key confirmation failed), each
+    /// with the error.pc_link_* message of the same name.
+    #[serde(rename = "pc_link.pair")]
+    PcLinkPair {
+        id: String,
+        code: String,
+        #[ts(optional = nullable)]
+        #[serde(default)]
+        host: Option<String>,
+    },
+    /// Forgets the paired PC `id` on this PC (its key is deleted): it is
+    /// removed from PcLinkSettings::paired (and from `send_to`); a session
+    /// with it ends at once. The other PC keeps its side until it forgets
+    /// too. An unknown id changes nothing. -> null
+    #[serde(rename = "pc_link.forget")]
+    PcLinkForget { id: String },
+    /// More headphones (developer mode): `address` plays the stream's audio
+    /// too, beside the stream's headphones, connected while a stream runs
+    /// (at most 3) -> OutputState[]. Errors developer_only, outputs.full
+    #[serde(rename = "outputs.add")]
+    OutputsAdd { address: String },
+    /// The headphones no longer play; their connection closes -> OutputState[]
+    #[serde(rename = "outputs.remove")]
+    OutputsRemove { address: String },
+    /// Plays them `ms` later (-500 to 500) than the reported delays align
+    /// them -> OutputState[]
+    #[serde(rename = "outputs.offset")]
+    OutputsOffset { address: String, ms: i32 },
+    /// The codec for them (a key as OutputState.codecs lists them; null or
+    /// "auto": Auto); a stream they play starts again with it ->
+    /// OutputState[]. Errors outputs.codec (unknown key)
+    #[serde(rename = "outputs.codec")]
+    OutputsCodec {
+        address: String,
+        #[ts(optional = nullable)]
+        #[serde(default)]
+        codec: Option<String>,
+    },
     /// The microphone test: records the headset microphone of the classic
     /// stream (the voice link opens for it, the stream first starts again
     /// on a stack without voice) -> MicTestState. Errors
@@ -3486,6 +4292,32 @@ pub struct SettingsApplied {
 
 pub struct DiagInfo {
     pub text: String,
+    /// What a GitHub report is prefilled with; None from a core that does
+    /// not tell
+    #[ts(optional = nullable)]
+    #[serde(default)]
+    pub facts: Option<ReportFacts>,
+}
+
+/// What the core read about the PC for a report's form fields (the
+/// diagnostics' [Environment] section tells the same in full)
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ReportFacts {
+    /// "Windows 11 Pro 24H2 (build 26100.2605, x64)"
+    #[ts(optional = nullable)]
+    #[serde(default)]
+    pub windows: Option<String>,
+    /// Enabled Bluetooth adapters besides the one BlueCaster uses (on
+    /// Windows' or a vendor's driver); None: not known
+    #[ts(optional = nullable)]
+    #[serde(default)]
+    pub other_adapters: Option<u32>,
+    /// The band of the Wi-Fi this PC is connected to: "2.4", "5/6" (5 or
+    /// 6 GHz), "none" (not connected, or no Wi-Fi); None: not known (a
+    /// channel number both 2.4 and 6 GHz use)
+    #[ts(optional = nullable)]
+    #[serde(default)]
+    pub wifi_band: Option<String>,
 }
 
 /// An access point a Wi-Fi scan heard
@@ -3555,6 +4387,338 @@ pub struct FlowStepView {
     #[ts(optional = nullable, type = "number | null")]
     #[serde(default)]
     pub time_ms: Option<u64>,
+}
+
+// ---------------------------------------------------------------------------
+// PC audio link
+// ---------------------------------------------------------------------------
+
+/// The UDP port of the PC audio link unless the user sets another
+pub const PC_LINK_PORT: u16 = 51210;
+
+/// The most PCs that send to one receiving PC at a time
+pub const PC_LINK_MAX_PEERS: usize = 4;
+
+/// How long pairing stays open on the receiving PC (seconds)
+pub const PC_LINK_PAIRING_SECONDS: u32 = 120;
+
+/// PC audio link (developer mode): one PC sends what it plays to another PC
+/// over the local network, and that PC plays it through its headphones.
+/// The PCs pair once (the receiving PC shows a 6-digit code, the sending
+/// PC types it); only paired PCs are heard, and every packet is encrypted.
+/// A settings.json of an older version (without the fields below, or
+/// without `pc_link`) loads with their defaults.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default)]
+pub struct PcLinkSettings {
+    /// "off"; "send": this PC's audio goes to the paired PC `send_to`;
+    /// "receive": the audio paired PCs send plays on this PC
+    pub role: String,
+    /// send: the receiving PC's address (IPv4 or IPv6) or name, typed by
+    /// the user: used instead of finding `send_to` on the network; "" finds
+    /// it (pc_link.scan's discovery, again whenever it stops answering)
+    pub host: String,
+    /// The UDP port: send: the receiving PC's, receive: the one listened on
+    /// (discovery and pairing use it too)
+    pub port: u16,
+    /// The PCs paired with this one, oldest first. A pairing works both
+    /// ways round (either PC may send later). Written by the core only:
+    /// after pc_link.pair on the sending PC, after a PC paired while
+    /// pairing was open on this one, and by pc_link.forget; settings.set
+    /// keeps the core's list whatever it carries. The keys are never here
+    /// (nor anywhere in IPC): the core keeps them apart, protected for this
+    /// Windows user.
+    pub paired: Vec<PcLinkPaired>,
+    /// send: the paired PC (PcLinkPaired::id) this PC sends to; "" none
+    /// chosen yet (error.pc_link_not_paired)
+    pub send_to: String,
+    /// send: the receiving PC's headset microphone plays on this PC
+    pub mic: bool,
+    /// send: where it plays: a Windows output's id (a virtual cable, so
+    /// that apps on this PC can record it); "" Windows' default output
+    pub mic_output: String,
+}
+
+impl Default for PcLinkSettings {
+    fn default() -> Self {
+        PcLinkSettings {
+            role: "off".into(),
+            host: String::new(),
+            port: PC_LINK_PORT,
+            paired: Vec::new(),
+            send_to: String::new(),
+            mic: false,
+            mic_output: String::new(),
+        }
+    }
+}
+
+/// A PC paired with this one (PcLinkSettings::paired)
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+pub struct PcLinkPaired {
+    /// Its install id: 32 lowercase hex digits
+    pub id: String,
+    /// Its computer name when it paired
+    pub name: String,
+}
+
+/// A receiving PC that answered pc_link.scan (PcLinkState::found)
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+pub struct PcLinkFound {
+    /// Its install id: 32 lowercase hex digits
+    pub id: String,
+    /// Its computer name, as it says
+    pub name: String,
+    /// The address it answered from (IPv4 or IPv6, without the port)
+    pub address: String,
+    /// It is in PcLinkSettings::paired
+    pub paired: bool,
+    /// Pairing is open there now: pc_link.pair with its code works
+    pub pairing_open: bool,
+}
+
+/// Pairing is open on this (receiving) PC (PcLinkState::pairing): no code
+/// here, the state goes to every client
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+pub struct PcLinkPairingOpen {
+    /// Seconds until pairing closes by itself (from PC_LINK_PAIRING_SECONDS)
+    pub seconds_left: u32,
+    /// Wrong codes tried so far (pairing closes at 3, with
+    /// error.pc_link_pairing_attempts)
+    pub failures: u32,
+}
+
+/// The answer of pc_link.pairing_open: the code for the client that opened
+/// pairing
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+pub struct PcLinkPairingCode {
+    /// Six digits, to be typed on the sending PC
+    pub code: String,
+    /// Seconds until pairing closes by itself (from PC_LINK_PAIRING_SECONDS)
+    pub seconds_left: u32,
+    /// Wrong codes tried so far (pairing closes at 3, with
+    /// error.pc_link_pairing_attempts)
+    pub failures: u32,
+}
+
+/// The last pairing, on either PC (PcLinkState::pair_progress): while it
+/// runs and after it ended, until the next one or the role changes
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+pub struct PcLinkPairProgress {
+    /// The other PC's install id (32 hex digits) and name ("" until known)
+    pub id: String,
+    pub name: String,
+    /// "pairing" (sending PC: pc_link.pair runs), "paired" or "failed"
+    pub status: String,
+    /// "failed": why (error.pc_link_*: wrong code, pairing closed or timed
+    /// out, no answer, busy, mismatch)
+    #[ts(optional = nullable)]
+    #[serde(default)]
+    pub error: Option<Msg>,
+}
+
+/// PC audio link while its role is "send" or "receive" (Snapshot::pc_link,
+/// Event::PcLink)
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+pub struct PcLinkState {
+    /// "send" or "receive"
+    pub role: String,
+    /// Why it does not run (error.pc_link_*: the port is taken, the
+    /// address does not resolve, no audio to capture; send: no paired PC
+    /// chosen (not_paired), the paired PC not found on the network
+    /// (not_found), found but it does not accept this PC (not_accepted));
+    /// None: it runs
+    #[ts(optional = nullable)]
+    #[serde(default)]
+    pub error: Option<Msg>,
+    /// send: the receiving PC answered within the last 3 seconds
+    #[serde(default)]
+    pub answered: bool,
+    /// send: packets sent, and those of them the receiving PC reported as
+    /// not arrived
+    #[ts(type = "number")]
+    #[serde(default)]
+    pub packets: u64,
+    #[ts(type = "number")]
+    #[serde(default)]
+    pub lost: u64,
+    /// receive: the PCs sending now (at most PC_LINK_MAX_PEERS)
+    #[serde(default)]
+    pub peers: Vec<PcLinkPeer>,
+    /// receive: the stream's source is the PC audio link, so the first
+    /// peer's audio goes straight into the stream; false: every peer plays
+    /// on Windows' default output
+    #[serde(default)]
+    pub direct: bool,
+    /// send: the paired PC sent to (PcLinkSettings::send_to) has set up a
+    /// session with this one: it accepts this PC. False while it is being
+    /// looked for or does not answer.
+    #[serde(default)]
+    pub connected: bool,
+    /// send: where that PC was found ("" not yet; the typed host when set)
+    #[serde(default)]
+    pub target_address: String,
+    /// send: a pc_link.scan runs
+    #[serde(default)]
+    pub scanning: bool,
+    /// send: the receiving PCs the last pc_link.scan found (paired or not),
+    /// in the order they answered
+    #[serde(default)]
+    pub found: Vec<PcLinkFound>,
+    /// receive: pairing is open: its time and the wrong codes (the code is
+    /// only in the answer of pc_link.pairing_open); None: closed
+    #[ts(optional = nullable)]
+    #[serde(default)]
+    pub pairing: Option<PcLinkPairingOpen>,
+    /// The last pairing, on either PC: running, done or failed
+    #[ts(optional = nullable)]
+    #[serde(default)]
+    pub pair_progress: Option<PcLinkPairProgress>,
+    /// send: the receiving PC's microphone arrives (within the last second;
+    /// PcLinkSettings::mic on)
+    #[serde(default)]
+    pub mic_arriving: bool,
+    /// send: microphone packets arrived, and lost on the way
+    #[ts(type = "number")]
+    #[serde(default)]
+    pub mic_packets: u64,
+    #[ts(type = "number")]
+    #[serde(default)]
+    pub mic_lost: u64,
+    /// send: why the microphone does not play here (error.pc_link_mic_*:
+    /// its output is missing); None: it plays, or it is off. Apart from
+    /// `error`: the audio still goes out.
+    #[ts(optional = nullable)]
+    #[serde(default)]
+    pub mic_error: Option<Msg>,
+}
+
+/// A PC that sends its audio to this one (PcLinkState::peers)
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+pub struct PcLinkPeer {
+    /// Its install id (32 hex digits): one of PcLinkSettings::paired
+    #[serde(default)]
+    pub id: String,
+    /// The name the sending PC gave (its computer name), "" before it did
+    pub name: String,
+    /// Audio packets arrived, and lost on the way (sequence gaps)
+    #[ts(type = "number")]
+    pub packets: u64,
+    #[ts(type = "number")]
+    pub lost: u64,
+    /// Its audio is playing: in the stream (the first peer while `direct`)
+    /// or on Windows' default output
+    pub playing: bool,
+    /// It asked for the headset microphone and gets it (the headset's
+    /// microphone is open for it)
+    #[serde(default)]
+    pub mic: bool,
+}
+
+// ---------------------------------------------------------------------------
+// A2DP sink tool
+// ---------------------------------------------------------------------------
+
+/// The A2DP sink tool while it is on (sink.status, Event::Sink)
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+pub struct SinkState {
+    /// Other devices can find the PC (for a few minutes after sink.start)
+    pub visible: bool,
+    /// A device is connected
+    pub connected: bool,
+    /// Its name, once known
+    #[ts(optional = nullable)]
+    #[serde(default)]
+    pub remote_name: Option<String>,
+    /// The configured codec ("SBC, 44.1 kHz, stereo"), None before one is
+    #[ts(optional = nullable)]
+    #[serde(default)]
+    pub codec: Option<String>,
+    /// The device is sending (started, not suspended)
+    pub streaming: bool,
+    /// Its absolute volume in percent, once it set one
+    #[ts(optional = nullable)]
+    #[serde(default)]
+    pub volume: Option<u8>,
+    /// Media bit rate over the last second (kbps)
+    #[ts(optional = nullable)]
+    #[serde(default)]
+    pub kbps: Option<u32>,
+    /// Counted since the codec was configured: media packets, packets lost
+    /// on the way (RTP sequence gaps), decoder errors
+    #[ts(type = "number")]
+    pub packets: u64,
+    #[ts(type = "number")]
+    pub lost: u64,
+    #[ts(type = "number")]
+    pub errors: u64,
+    /// The playout buffer ran dry (audio came too late)
+    #[ts(type = "number")]
+    pub late: u64,
+    /// Audio waiting to play (ms)
+    #[ts(optional = nullable)]
+    #[serde(default)]
+    pub buffer_ms: Option<u32>,
+    /// The Windows output: its id ("" the default one), and why it stopped
+    /// playing, if it did
+    pub output: String,
+    #[ts(optional = nullable)]
+    #[serde(default)]
+    pub output_error: Option<String>,
+    /// The playback's clock correction in effect (ppm; positive: the
+    /// device's clock runs fast, so its audio is played a little faster),
+    /// while a Windows output plays it
+    #[ts(optional = nullable)]
+    #[serde(default)]
+    pub drift_ppm: Option<i32>,
+    /// Audio dropped because far too much was queued (frames)
+    #[ts(type = "number")]
+    #[serde(default)]
+    pub dropped_frames: u64,
+    /// A stream sends the audio on (its source is the received audio):
+    /// not played on the output meanwhile
+    #[serde(default)]
+    pub relaying: bool,
+    /// The adapter the tool receives on (sink.start's `adapter`): "" the
+    /// one of the stream to headphones
+    #[serde(default)]
+    pub adapter: String,
+    /// The codecs offered to a source (sink.start's `codecs`, as keys)
+    #[serde(default)]
+    pub codecs: Vec<String>,
+}
+
+// ---------------------------------------------------------------------------
+// More headphones
+// ---------------------------------------------------------------------------
+
+/// A further headphone (outputs.add, Event::Outputs)
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+pub struct OutputState {
+    pub address: String,
+    /// "waiting" (no stream), "connecting", "playing", "missing" (not
+    /// found or gone; tried again)
+    pub state: String,
+    /// "SBC, 48 kHz" while it plays
+    #[ts(optional = nullable)]
+    #[serde(default)]
+    pub codec: Option<String>,
+    pub bitrate_kbps: u32,
+    /// The delay it reports (ms)
+    #[ts(optional = nullable)]
+    #[serde(default)]
+    pub reported_ms: Option<u32>,
+    pub offset_ms: i32,
+    /// How much later it gets the audio to play in step (ms)
+    pub added_ms: u32,
+    /// The codec chosen for it ("aac", ...); null: Auto, which `codec`
+    /// shows the result of
+    #[ts(optional = nullable)]
+    #[serde(default)]
+    pub codec_choice: Option<String>,
+    /// The codecs it lists that can be used (keys), known once it connected
+    #[serde(default)]
+    pub codecs: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -4056,17 +5220,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pc_link_settings_of_the_first_version_still_load() {
+        let old: PcLinkSettings =
+            serde_json::from_value(serde_json::json!({"role": "send", "host": "pc2", "port": 50000})).unwrap();
+        assert_eq!(
+            old,
+            PcLinkSettings { role: "send".into(), host: "pc2".into(), port: 50000, ..PcLinkSettings::default() }
+        );
+        assert!(old.paired.is_empty() && old.send_to.is_empty() && !old.mic && old.mic_output.is_empty());
+        // Peers and states of the first version too
+        let peer: PcLinkPeer =
+            serde_json::from_value(serde_json::json!({"name": "A", "packets": 1, "lost": 0, "playing": true})).unwrap();
+        assert!(peer.id.is_empty() && !peer.mic);
+        let state: PcLinkState = serde_json::from_value(serde_json::json!({"role": "receive"})).unwrap();
+        assert!(state.found.is_empty() && state.pairing.is_none() && state.pair_progress.is_none());
+    }
+
+    #[test]
     fn mic_processing_reads_the_old_noise_suppression_switch() {
         let read = |j: serde_json::Value| serde_json::from_value::<MicProcessing>(j).unwrap();
         // Switched off: the strength is 0 whatever was saved
         let off =
             read(serde_json::json!({"gain_db": 6, "noise_suppression": false, "suppression": 70, "gate_db": -50}));
-        assert_eq!(off, MicProcessing { enabled: true, gain_db: 6, suppression: 0, gate_db: -50 });
+        assert_eq!(off, MicProcessing { enabled: true, gain_db: 6, suppression: 0, gate_db: -50, compressor: 0 });
         let on = read(serde_json::json!({"noise_suppression": true, "suppression": 70}));
-        assert_eq!(
-            on,
-            MicProcessing { enabled: true, gain_db: 0, suppression: 70, gate_db: MicProcessing::GATE_OFF_DB }
-        );
+        assert_eq!(on, MicProcessing { suppression: 70, enabled: true, ..MicProcessing::default() });
         // Saved before the switch over all of it: on when anything was set
         let nothing =
             read(serde_json::json!({"gain_db": 0, "noise_suppression": false, "suppression": 100, "gate_db": -80}));
@@ -4076,10 +5254,16 @@ mod tests {
         // Without the switch: the strength as saved, none at all is off
         assert_eq!(read(serde_json::json!({"suppression": 40})).suppression, 40);
         assert_eq!(read(serde_json::json!({})), MicProcessing::default());
+        // Saved before the compressor: off; saved with it alone: on
+        assert_eq!(read(serde_json::json!({"enabled": true, "gain_db": 6})).compressor, 0);
+        assert!(read(serde_json::json!({"compressor": 40})).enabled);
         // The switch as saved, off with values kept
-        let now = MicProcessing { enabled: false, gain_db: -3, suppression: 55, gate_db: -40 };
+        let now = MicProcessing { enabled: false, gain_db: -3, suppression: 55, gate_db: -40, compressor: 30 };
         let j = serde_json::to_value(now).unwrap();
-        assert_eq!(j, serde_json::json!({"enabled": false, "gain_db": -3, "suppression": 55, "gate_db": -40}));
+        assert_eq!(
+            j,
+            serde_json::json!({"enabled": false, "gain_db": -3, "suppression": 55, "gate_db": -40, "compressor": 30})
+        );
         assert_eq!(read(j), now);
     }
 
@@ -4156,6 +5340,10 @@ mod tests {
         assert_eq!(
             m(serde_json::json!({"method": "profile.set_media_eq", "params": {"enabled": false}})).unwrap(),
             Method::ProfileSetMediaEq { name: None, enabled: false }
+        );
+        assert_eq!(
+            m(serde_json::json!({"method": "profile.set_earbuds_low_latency", "params": {"on": true}})).unwrap(),
+            Method::ProfileSetEarbudsLowLatency { name: None, on: true }
         );
         assert_eq!(
             m(serde_json::json!({"method": "stream.volume_step", "params": {"delta": -8}})).unwrap(),
@@ -4279,7 +5467,11 @@ mod tests {
             "bt_chip_fw_stem": "", "afh": "auto", "remote_sink": ""}))
         .unwrap();
         assert!(!settings.le_audio_experimental && !settings.le_audio_low_latency);
+        assert!(settings.le_fast_realign);
         assert!(settings.volume_sync);
+        let off = Settings { le_fast_realign: false, ..settings.clone() };
+        let off = serde_json::from_value::<Settings>(serde_json::to_value(&off).unwrap()).unwrap();
+        assert!(!off.le_fast_realign);
         let on = Settings { le_audio_experimental: true, le_audio_low_latency: true, volume_sync: false, ..settings };
         assert_eq!(serde_json::from_value::<Settings>(serde_json::to_value(&on).unwrap()).unwrap(), on);
 
@@ -4302,6 +5494,8 @@ mod tests {
                 summary: "LC3 48 kHz 10 ms 120 octets (96 kbps/ch), 2 ch over 2 CIS, 48_4_2".into(),
                 presentation_delay_us: 40000,
                 codec_delay_us: 12500,
+                channel_shift_us: -300,
+                mono: true,
             }),
             ..info
         };
@@ -4353,7 +5547,11 @@ mod tests {
             hid_checks: Vec::new(),
             hid_rolled_back: None,
             hid_health: None,
+            sink: None,
+            outputs: Vec::new(),
+            pc_link: None,
             service_mode: false,
+            hotkeys_failed: Vec::new(),
         })
         .unwrap();
         snap.as_object_mut().unwrap().remove("le_scanning");

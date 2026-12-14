@@ -124,11 +124,21 @@
  * Required for LDAC/aptX - BTstack's auto-mode only handles SBC. */
 #define ENABLE_A2DP_EXPLICIT_CONFIG
 
-/* A2DP: 12 stream endpoints (LDAC, aptX HD, aptX, aptX LL, SBC (also SBC XQ), AAC, LHDC V5, FastStream, Opus,
- * Opus 05, aptX Adaptive, SSC).
+/* A2DP: 12 source stream endpoints (LDAC, aptX HD, aptX, aptX LL, SBC (also SBC XQ), AAC, LHDC V5, FastStream,
+ * Opus, Opus 05, aptX Adaptive, SSC), and the A2DP sink tool's (developer mode, only while it is on) for every
+ * codec BlueCaster decodes: SBC, AAC, aptX, aptX HD, aptX LL, FastStream, Opus, Opus 05, SSC.
+ * More headphones (developer mode): another 12 source endpoints for each further headphone
+ * (bt-host outputs.rs, at most 3), created at its first use and listed only while it uses one.
+ * 21 + 3 * 12 = 57 SEIDs, within AVDTP's 62.
  * The pool is static: an endpoint beyond this count fails to register. */
-#define MAX_NR_AVDTP_STREAM_ENDPOINTS  12
-#define MAX_NR_AVDTP_CONNECTIONS       1
-#define MAX_NR_A2DP_SOURCE_CONNECTIONS 1
+#define MAX_NR_AVDTP_STREAM_ENDPOINTS  57
+/* AVDTP connections: a stream to headphones; beside it, the A2DP sink tool's
+ * from a phone (developer mode); and up to 3 further headphones (developer
+ * mode), each opened by BlueCaster. Without the tool a device can open an
+ * AVDTP connection of its own only while none is open: taken as before. */
+#define MAX_NR_AVDTP_CONNECTIONS       5
+/* Not read by BTstack (one A2DP source connection per AVDTP connection):
+ * the stream's headphones and 3 further ones */
+#define MAX_NR_A2DP_SOURCE_CONNECTIONS 4
 
 #endif /* BTSTACK_CONFIG_H */

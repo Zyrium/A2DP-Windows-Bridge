@@ -2,7 +2,7 @@
 //! pages and folders, saving a file, the in-app update, the service add-on;
 //! and the connection of ui-host as the store's transport.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui_kit::{App, AppContext as _, ClipboardItem, Entity, Global, Task};
@@ -257,6 +257,20 @@ pub fn reveal_path(path: &str, cx: &mut App) {
 /// suggested -> false when cancelled; the error's text when it failed
 pub fn save_text_file(name: &str, text: String, cx: &App) -> Task<Result<bool, String>> {
     let rx = ui_host::shell::save_text_file(crate::windows::main_hwnd(cx), name.to_owned(), text);
+    cx.background_spawn(async move { rx.await.unwrap_or_else(|_| Err("the dialog did not open".into())) })
+}
+
+/// Asks where a settings backup goes (Save As, `name` suggested) -> the
+/// path, None when cancelled; the error's text when the dialog failed
+pub fn pick_backup_save_path(name: &str, cx: &App) -> Task<Result<Option<PathBuf>, String>> {
+    let rx = ui_host::shell::pick_save_path(crate::windows::main_hwnd(cx), name.to_owned(), "zip");
+    cx.background_spawn(async move { rx.await.unwrap_or_else(|_| Err("the dialog did not open".into())) })
+}
+
+/// Asks for a settings backup to restore (Open, .zip files) -> its path,
+/// None when cancelled
+pub fn pick_backup_open_path(cx: &App) -> Task<Result<Option<PathBuf>, String>> {
+    let rx = ui_host::shell::pick_open_path(crate::windows::main_hwnd(cx), "zip");
     cx.background_spawn(async move { rx.await.unwrap_or_else(|_| Err("the dialog did not open".into())) })
 }
 

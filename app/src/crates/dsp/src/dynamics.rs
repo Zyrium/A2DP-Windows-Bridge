@@ -1,4 +1,4 @@
-//! Noise gate and look-ahead peak limiter.
+//! Noise gate, voice compressor and look-ahead peak limiter.
 
 #[inline]
 fn coef(ms: f32, sample_rate: f32) -> f32 {
@@ -85,6 +85,85 @@ impl NoiseGate {
     /// Detector level in dBFS, for the UI meter.
     pub fn level_db(&self) -> f32 {
         lin_to_db(self.env)
+    }
+}
+
+/// Voice compressor driven by a single amount (0..1): more amount means a
+/// lower threshold, a higher ratio and more make-up gain, so quiet words come
+/// up to the level of loud ones. Soft knee; the limiter after it catches the
+/// attack overshoot.
+pub struct Compressor {
+    /// Smoothed gain reduction in dB (≥ 0).
+    reduction_db: f32,
+    makeup_db: f32,
+    attack: f32,
+    release: f32,
+    makeup_coef: f32,
+}
+
+impl Compressor {
+    const KNEE_DB: f32 = 6.0;
+
+    pub fn new(sample_rate: f32) -> Self {
+        Compressor {
+            reduction_db: 0.0,
+            makeup_db: 0.0,
+            attack: coef(5.0, sample_rate),
+            release: coef(150.0, sample_rate),
+            makeup_coef: coef(30.0, sample_rate),
+        }
+    }
+
+    /// Forgets the gain it had: the next block starts at unity
+    pub fn reset(&mut self) {
+        self.reduction_db = 0.0;
+        self.makeup_db = 0.0;
+    }
+
+    /// (threshold dB, 1 − 1/ratio, make-up dB) for an amount.
+    fn curve(amount: f32) -> (f32, f32, f32) {
+        let a = amount.clamp(0.0, 1.0);
+        let threshold = -12.0 - 18.0 * a;
+        let ratio = 1.5 + 6.5 * a;
+        let slope = 1.0 - 1.0 / ratio;
+        // All of what a full-scale signal loses: the loudest speech stays
+        // where it was and everything quieter comes up towards it. With only
+        // half of it, speech kept its loudness and the effect was hard to hear.
+        (threshold, slope, -threshold * slope)
+    }
+
+    /// `amount` is `None` while the compressor is off. Returns the deepest
+    /// gain reduction in the block, in dB.
+    pub fn process(&mut self, buf: &mut [f32], amount: Option<f32>) -> f32 {
+        let (threshold, slope, makeup) = match amount {
+            Some(a) => Self::curve(a),
+            None => {
+                // Fade out of the last gain instead of jumping to unity.
+                if self.reduction_db < 0.01 && self.makeup_db < 0.01 {
+                    self.reset();
+                    return 0.0;
+                }
+                (0.0, 0.0, 0.0)
+            }
+        };
+        let half_knee = Self::KNEE_DB / 2.0;
+        let mut deepest: f32 = 0.0;
+        for s in buf.iter_mut() {
+            let over = lin_to_db(s.abs()) - threshold;
+            let target = if over <= -half_knee {
+                0.0
+            } else if over >= half_knee {
+                slope * over
+            } else {
+                slope * (over + half_knee).powi(2) / (2.0 * Self::KNEE_DB)
+            };
+            let c = if target > self.reduction_db { self.attack } else { self.release };
+            self.reduction_db = c * self.reduction_db + (1.0 - c) * target;
+            self.makeup_db = self.makeup_coef * self.makeup_db + (1.0 - self.makeup_coef) * makeup;
+            deepest = deepest.max(self.reduction_db);
+            *s *= db_to_lin(self.makeup_db - self.reduction_db);
+        }
+        deepest
     }
 }
 
@@ -197,6 +276,61 @@ mod tests {
         assert!(quiet[47_999].abs() < 1e-4);
         let mut loud: Vec<f32> = (0..4800).map(|n| (n as f32 * 0.1).sin() * 0.5).collect();
         assert!(g.process(&mut loud, -40.0));
+    }
+
+    /// Steady-state output level in dB of a sine at `amp`.
+    fn compressed_db(amp: f32, amount: f32) -> f32 {
+        let mut c = Compressor::new(48_000.0);
+        let mut buf: Vec<f32> = (0..48_000).map(|n| (n as f32 * 0.1).sin() * amp).collect();
+        c.process(&mut buf, Some(amount));
+        lin_to_db(buf[40_000..].iter().fold(0.0f32, |m, &v| m.max(v.abs())))
+    }
+
+    #[test]
+    fn compressor_narrows_the_level_range() {
+        // 30 dB apart going in.
+        let (quiet, loud) = (db_to_lin(-36.0), db_to_lin(-6.0));
+        let range = compressed_db(loud, 0.5) - compressed_db(quiet, 0.5);
+        assert!(range < 20.0, "{range}");
+        // Quiet speech comes up clearly; full scale stays where it was.
+        assert!(compressed_db(quiet, 0.5) > -36.0 + 12.0);
+        for amount in [0.0, 0.5, 1.0] {
+            let full = compressed_db(1.0, amount);
+            // The detector follows the waveform, so a sine reads a little low.
+            assert!(full.abs() < 1.5, "{amount}: {full}");
+        }
+        // More amount, narrower range.
+        let range_max = compressed_db(loud, 1.0) - compressed_db(quiet, 1.0);
+        assert!(range_max < range, "{range_max} vs {range}");
+    }
+
+    #[test]
+    fn compressor_off_is_passthrough() {
+        let mut c = Compressor::new(48_000.0);
+        let input: Vec<f32> = (0..4800).map(|n| (n as f32 * 0.1).sin() * 0.9).collect();
+        let mut buf = input.clone();
+        assert_eq!(c.process(&mut buf, None), 0.0);
+        assert_eq!(buf, input);
+    }
+
+    #[test]
+    fn compressor_fades_out_when_switched_off() {
+        let mut c = Compressor::new(48_000.0);
+        let tone = |n: usize| -> Vec<f32> { (0..n).map(|n| (n as f32 * 0.1).sin() * 0.5).collect() };
+        let mut buf = tone(48_000);
+        c.process(&mut buf, Some(1.0));
+        // No jump on the first sample after switching off…
+        let mut buf = tone(48_000);
+        let before = c.makeup_db - c.reduction_db;
+        c.process(&mut buf[..1], None);
+        assert!((c.makeup_db - c.reduction_db - before).abs() < 0.1);
+        // …and unity gain once it has settled.
+        c.process(&mut buf[1..], None);
+        c.process(&mut tone(48_000), None);
+        let mut buf = tone(480);
+        let input = buf.clone();
+        c.process(&mut buf, None);
+        assert!(buf == input);
     }
 
     #[test]

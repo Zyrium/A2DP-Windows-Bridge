@@ -8,8 +8,11 @@ import type { HidDevice } from "./HidDevice";
 import type { HidHealth } from "./HidHealth";
 import type { HidPasskey } from "./HidPasskey";
 import type { HidRolledBack } from "./HidRolledBack";
+import type { OutputState } from "./OutputState";
+import type { PcLinkState } from "./PcLinkState";
 import type { Profile } from "./Profile";
 import type { Settings } from "./Settings";
+import type { SinkState } from "./SinkState";
 import type { StreamStatus } from "./StreamStatus";
 import type { UpdateState } from "./UpdateState";
 import type { VendorInfo } from "./VendorInfo";
@@ -95,10 +98,28 @@ hid_rolled_back: HidRolledBack | null,
  */
 hid_health: HidHealth | null, 
 /**
+ * The A2DP sink tool (developer mode), while it is on
+ */
+sink: SinkState | null, 
+/**
+ * More headphones (developer mode): the ones added, in order
+ */
+outputs: Array<OutputState>, 
+/**
+ * PC audio link (developer mode), while its role is not "off"
+ */
+pc_link: PcLinkState | null, 
+/**
  * The core runs as a Windows service: its data folder is protected.
  * `config_dir` and `log_dir` are empty, results name files in the
  * user's folder (handed over through the session agent), and
  * `app.quit` is refused (`app.close` ends the user's session of the
  * app instead).
  */
-service_mode: boolean, };
+service_mode: boolean, 
+/**
+ * The shortcut keys saved that are not in force: another program holds
+ * the same combination, or one action before it in [`HotkeyAction::ALL`]
+ * has it. Names as in Settings.hotkeys.
+ */
+hotkeys_failed: Array<string>, };

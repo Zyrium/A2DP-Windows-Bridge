@@ -8,6 +8,7 @@ use crate::i18n::t;
 pub const MIC_GAIN_RANGE: (i32, i32) = (-12, 24);
 pub const MIC_SUPPRESSION_RANGE: (i32, i32) = (0, 100);
 pub const MIC_GATE_RANGE: (i32, i32) = (-80, -20);
+pub const MIC_COMPRESSOR_RANGE: (i32, i32) = (0, 100);
 
 /// The switch over the processing is on
 pub fn mic_processing_on(p: &MicProcessing) -> bool {
@@ -29,6 +30,11 @@ pub fn suppression_text(v: i32) -> String {
     if v <= 0 { t("ui.mic_suppression_off") } else { format!("{v}%") }
 }
 
+/// "50%", Off at 0
+pub fn compressor_text(v: i32) -> String {
+    if v <= 0 { t("ui.mic_compressor_off") } else { format!("{v}%") }
+}
+
 /// The sliders: off (the values kept, greyed out) while the processing or
 /// the microphone is off, or a change is on its way
 pub fn sliders_disabled(p: &MicProcessing, disabled: bool) -> bool {
@@ -47,6 +53,7 @@ pub enum MicSetting {
     Gain(i32),
     Suppression(i32),
     Gate(i32),
+    Compressor(i32),
 }
 
 /// The processing with one setting changed, the others kept
@@ -59,6 +66,9 @@ pub fn with_setting(p: &MicProcessing, s: MicSetting) -> MicProcessing {
             out.suppression = v.clamp(MIC_SUPPRESSION_RANGE.0, MIC_SUPPRESSION_RANGE.1) as u8;
         }
         MicSetting::Gate(v) => out.gate_db = v.clamp(MIC_GATE_RANGE.0, MIC_GATE_RANGE.1) as i8,
+        MicSetting::Compressor(v) => {
+            out.compressor = v.clamp(MIC_COMPRESSOR_RANGE.0, MIC_COMPRESSOR_RANGE.1) as u8;
+        }
     }
     out
 }
@@ -74,7 +84,7 @@ mod tests {
     use super::*;
 
     fn off() -> MicProcessing {
-        MicProcessing { enabled: false, gain_db: 0, suppression: 0, gate_db: -80 }
+        MicProcessing { enabled: false, gain_db: 0, suppression: 0, gate_db: -80, compressor: 0 }
     }
 
     #[test]
@@ -93,17 +103,21 @@ mod tests {
         assert_eq!(slider_shown(Some(6), None, 0), 6);
         assert_eq!(gain_text(6), "+6 dB");
         let p = with_setting(&p, MicSetting::Gain(6));
-        assert_eq!(p, MicProcessing { enabled: true, gain_db: 6, suppression: 0, gate_db: -80 });
+        assert_eq!(p, MicProcessing { enabled: true, gain_db: 6, suppression: 0, gate_db: -80, compressor: 0 });
         assert_eq!(slider_shown(None, Some(70), 0), 70);
         let p = with_setting(&p, MicSetting::Suppression(70));
-        assert_eq!(p, MicProcessing { enabled: true, gain_db: 6, suppression: 70, gate_db: -80 });
+        assert_eq!(p, MicProcessing { enabled: true, gain_db: 6, suppression: 70, gate_db: -80, compressor: 0 });
         assert_eq!(suppression_text(70), "70%");
         let p = with_setting(&p, MicSetting::Gate(-50));
         assert_eq!(p.gate_db, -50);
         assert_eq!(gate_text(-50), "-50 dB");
+        assert_eq!(compressor_text(i32::from(p.compressor)), t("ui.mic_compressor_off"));
+        let p = with_setting(&p, MicSetting::Compressor(40));
+        assert_eq!(p.compressor, 40);
+        assert_eq!(compressor_text(40), "40%");
         // Switched off: the values stay, greyed out
         let p = with_setting(&p, MicSetting::Enabled(false));
-        assert_eq!(p, MicProcessing { enabled: false, gain_db: 6, suppression: 70, gate_db: -50 });
+        assert_eq!(p, MicProcessing { enabled: false, gain_db: 6, suppression: 70, gate_db: -50, compressor: 40 });
         assert!(sliders_disabled(&p, false));
         assert_eq!(slider_shown(None, None, i32::from(p.gain_db)), 6);
     }
@@ -115,5 +129,6 @@ mod tests {
         // A gate below its range is off, at its lowest
         assert_eq!(gate_shown(&MicProcessing { gate_db: -100, ..off() }), -80);
         assert_eq!(with_setting(&off(), MicSetting::Gain(99)).gain_db, 24);
+        assert_eq!(with_setting(&off(), MicSetting::Compressor(250)).compressor, 100);
     }
 }

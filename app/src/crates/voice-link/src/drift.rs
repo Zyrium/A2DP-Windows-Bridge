@@ -121,30 +121,31 @@ pub(crate) struct Pulled {
 
 /// The consumer side of a jittery queue: silence until `prefill` samples
 /// are queued (at the start and after an underrun), then the queue's
-/// samples, with [`Drift`] keeping the level near the prefill
+/// samples, with [`Drift`] keeping the level near the prefill. A sample is
+/// one `T`: a mono i16, or a stereo frame (the A2DP sink tool).
 #[derive(Debug)]
-pub(crate) struct Primed {
+pub(crate) struct Primed<T = i16> {
     prefill: usize,
     primed: bool,
     drift: Drift,
-    last: i16,
+    last: T,
     /// Repeats the drift control asked for beyond one pull (the step after
     /// priming may be larger than a pull)
     owed: usize,
 }
 
-impl Primed {
-    pub fn new(rate: u32, prefill: usize, tolerance: usize) -> Primed {
-        Primed { prefill, primed: false, drift: Drift::new(rate, prefill, tolerance), last: 0, owed: 0 }
+impl<T: Copy + Default> Primed<T> {
+    pub fn new(rate: u32, prefill: usize, tolerance: usize) -> Primed<T> {
+        Primed { prefill, primed: false, drift: Drift::new(rate, prefill, tolerance), last: T::default(), owed: 0 }
     }
 
     /// Fills all of `out`
-    pub fn pull(&mut self, queue: &mut rtrb::Consumer<i16>, out: &mut [i16]) -> Pulled {
+    pub fn pull(&mut self, queue: &mut rtrb::Consumer<T>, out: &mut [T]) -> Pulled {
         let mut r = Pulled::default();
         let level = queue.slots();
         if !self.primed {
             if level < self.prefill.max(out.len()).max(1) {
-                out.fill(0);
+                out.fill(T::default());
                 r.zeros = out.len();
                 return r;
             }
@@ -177,7 +178,7 @@ impl Primed {
             Adjust::Reprime => {
                 self.primed = false;
                 self.owed = 0;
-                out.fill(0);
+                out.fill(T::default());
                 r.zeros = out.len();
                 r.reprimed = true;
                 return r;
@@ -188,7 +189,7 @@ impl Primed {
             self.last = l;
         }
         if r.got < want {
-            out[r.got..].fill(0);
+            out[r.got..].fill(T::default());
             r.zeros = out.len() - r.got;
             r.duplicated = 0;
             r.underrun = true;
@@ -202,7 +203,7 @@ impl Primed {
 }
 
 /// Moves up to `out.len()` samples from `queue`; returns how many
-pub(crate) fn pop_into(queue: &mut rtrb::Consumer<i16>, out: &mut [i16]) -> usize {
+pub(crate) fn pop_into<T: Copy>(queue: &mut rtrb::Consumer<T>, out: &mut [T]) -> usize {
     let n = queue.slots().min(out.len());
     if n == 0 {
         return 0;
@@ -216,7 +217,7 @@ pub(crate) fn pop_into(queue: &mut rtrb::Consumer<i16>, out: &mut [i16]) -> usiz
 }
 
 /// Pushes as much of `samples` as fits; returns how many
-pub(crate) fn push_from(queue: &mut rtrb::Producer<i16>, samples: &[i16]) -> usize {
+pub(crate) fn push_from<T: Copy>(queue: &mut rtrb::Producer<T>, samples: &[T]) -> usize {
     let n = queue.slots().min(samples.len());
     if n > 0
         && let Ok(chunk) = queue.write_chunk_uninit(n)

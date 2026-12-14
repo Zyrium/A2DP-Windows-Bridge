@@ -13,6 +13,7 @@ pub mod flow_panel;
 pub mod log_panel;
 pub mod mic_panel;
 pub mod radio_panel;
+pub mod receiving_panel;
 pub mod shared;
 pub mod sharing_panel;
 pub mod stream_panel;
@@ -36,6 +37,7 @@ use ui_model::t;
 use ui_model::view::diagnostics::{
     GITHUB_ATTACHMENT_LIMIT, VerboseChoice, verbose_choice, verbose_help, verbose_level,
 };
+use ui_model::view::receiving::receiving_shown;
 use ui_model::view::shared_radio::sharing_tab_shown;
 use ui_model::view::stream::bug_report_for;
 
@@ -44,6 +46,7 @@ use self::flow_panel::{FlowPanel, OnJump};
 use self::log_panel::{JUMP_WAIT, LogPanel, LogView};
 use self::mic_panel::MicPanel;
 use self::radio_panel::RadioPanel;
+use self::receiving_panel::ReceivingPanel;
 use self::shared::{DiagShared, observe_core_time, record_sharing, shared, update_shared};
 use self::sharing_panel::SharingPanel;
 use self::stream_panel::StreamPanel;
@@ -60,6 +63,8 @@ enum Tab {
     Radio,
     /// Developer mode, while sharing is on (Adapter > Share with Windows)
     Sharing,
+    /// Developer mode, while the A2DP sink tool is on
+    Receiving,
     Capture,
     Mic,
     Flow,
@@ -93,6 +98,7 @@ impl Diagnostics {
                 ui_model::format::know_adapters(s.adapter.adapters.iter().map(|a| a.address.as_deref()));
             }
             let connected = c.connected();
+            let receiving = c.snap().is_some_and(receiving_shown);
             let (sharing, status) = c
                 .snap()
                 .map(|s| {
@@ -106,7 +112,7 @@ impl Diagnostics {
             // The shared radio's report (once a second): the Sharing tab's
             // history, kept while the tab is not shown; the tab goes with sharing
             record_sharing(status.as_ref(), cx);
-            if this.tab == Tab::Sharing && !sharing {
+            if (this.tab == Tab::Sharing && !sharing) || (this.tab == Tab::Receiving && !receiving) {
                 this.select(Tab::Stream, window, cx);
             }
             cx.notify();
@@ -154,6 +160,7 @@ impl Diagnostics {
             let tab = match name.as_str() {
                 "radio" => Tab::Radio,
                 "sharing" if sharing => Tab::Sharing,
+                "receiving" => Tab::Receiving,
                 "capture" => Tab::Capture,
                 "mic" => Tab::Mic,
                 "flow" => Tab::Flow,
@@ -175,6 +182,7 @@ impl Diagnostics {
             Tab::Stream => cx.new(|cx| StreamPanel::new(window, cx)).into(),
             Tab::Radio => cx.new(|cx| RadioPanel::new(window, cx)).into(),
             Tab::Sharing => cx.new(|cx| SharingPanel::new(window, cx)).into(),
+            Tab::Receiving => cx.new(|cx| ReceivingPanel::new(window, cx)).into(),
             Tab::Capture => cx.new(|cx| CapturePanel::new(window, cx)).into(),
             Tab::Mic => cx.new(|cx| MicPanel::new(window, cx)).into(),
             Tab::Flow => {
@@ -331,7 +339,8 @@ impl Diagnostics {
                     Ok(info) => {
                         let snap = this.core.read(cx).snap().cloned();
                         if let Some(snap) = snap {
-                            let extra = BugReport { bundle: Some(base_name(&b.path).to_owned()), ..Default::default() };
+                            let extra = BugReport { bundle: Some(base_name(&b.path).to_owned()), ..Default::default() }
+                                .with_facts(info.facts.as_ref());
                             let url = bug_report_for(&snap, &info.text, extra);
                             host::reveal_path(&b.path, cx);
                             host::open_url(&url, cx);
@@ -563,6 +572,9 @@ impl Render for Diagnostics {
         if sharing {
             tabs.push(Choice::new(Tab::Sharing, t("ui.diag.tab_sharing")).icon(IconName::WindowApps));
         }
+        if self.core.read(cx).snap().is_some_and(receiving_shown) {
+            tabs.push(Choice::new(Tab::Receiving, t("ui.diag.tab_receiving")).icon(IconName::DesktopSpeaker));
+        }
         tabs.extend([
             Choice::new(Tab::Capture, t("ui.diag.tab_capture")).icon(IconName::Speaker2),
             Choice::new(Tab::Mic, t("ui.diag.tab_mic")).icon(IconName::Mic),
@@ -589,5 +601,31 @@ impl Render for Diagnostics {
             }))
             .child(self.panel.clone())
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{AppContext as _, TestAppContext};
+    use serde_json::json;
+
+    use super::{Diagnostics, Tab};
+    use crate::testing::{Harness, snapshot};
+
+    /// The stream, radio and capture tabs draw with the rows everyone sees,
+    /// and with developer mode's rows too
+    #[gpui_kit::test]
+    fn the_link_tabs_draw_with_and_without_developer_mode(cx: &mut TestAppContext) {
+        for developer in [false, true] {
+            let mut snap = snapshot();
+            snap["settings"]["developer_mode"] = json!(developer);
+            let mut h = Harness::start(cx, snap);
+            let (w, d) = h.open_sized(cx, (1000., 1200.), |window, cx| cx.new(|cx| Diagnostics::new(window, cx)));
+            for tab in [Tab::Radio, Tab::Capture, Tab::Stream] {
+                h.on(cx, w, |window, cx| d.update(cx, |d, cx| d.select(tab, window, cx)));
+                assert_eq!(cx.read(|cx| d.read(cx).tab), tab);
+                h.on(cx, w, |_, _| ());
+            }
+        }
     }
 }

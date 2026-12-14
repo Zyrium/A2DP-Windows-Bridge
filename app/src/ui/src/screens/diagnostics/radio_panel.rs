@@ -1,9 +1,13 @@
 //! Radio tab: the BR/EDR link. The link quality and what lowered it, RSSI,
 //! channel hopping, the share of the radio's time the stream takes. In
 //! developer mode the controller's own figures too (its link quality, failed
-//! contacts) in the charts and the link card. The device card: the device's
-//! Bluetooth chip for everyone; the link's role, mode, key size and
-//! supervision timeout in developer mode. (The adapter's backlog is on the
+//! contacts) in the charts and the link card, the channels the host's
+//! classification leaves usable, and the stream's share of the theoretical
+//! maximum. The device card: the maker of the device's Bluetooth chip for
+//! everyone; the chip's version and fastest packet type, the maker its
+//! Device ID record gives, the link's role,
+//! mode, key size and supervision timeout in developer mode. (The adapter's
+//! backlog is on the
 //! Stream tab, next to the send queue it follows.) Below them the channel
 //! map (ChannelMap).
 
@@ -105,13 +109,21 @@ impl Render for RadioPanel {
                     "afh",
                     t("ui.diag.afh"),
                     times.clone(),
-                    vec![
-                        ChartSeries::labelled(t("ui.diag.afh_in_use"), link.series(|s| s.afh_in_use.map(f64::from))),
-                        ChartSeries::labelled(
-                            t("ui.diag.afh_usable_short"),
-                            link.series(|s| s.afh_usable.map(f64::from)),
-                        ),
-                    ],
+                    [
+                        Some(ChartSeries::labelled(
+                            t("ui.diag.afh_in_use"),
+                            link.series(|s| s.afh_in_use.map(f64::from)),
+                        )),
+                        developer.then(|| {
+                            ChartSeries::labelled(
+                                t("ui.diag.afh_usable_short"),
+                                link.series(|s| s.afh_usable.map(f64::from)),
+                            )
+                        }),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect(),
                     |v| format!("{}", round(v)),
                 )
                 .min(0.0)
@@ -120,18 +132,23 @@ impl Render for RadioPanel {
                     "band",
                     t("quality.section_band"),
                     times.clone(),
-                    vec![
-                        ChartSeries::labelled(
+                    [
+                        Some(ChartSeries::labelled(
                             t("quality.airtime"),
                             link.series(|s| (s.packets_per_second > 0.0).then_some(s.airtime * 100.0)),
-                        ),
-                        ChartSeries::labelled(
-                            t("quality.theory"),
-                            link.series(|s| {
-                                s.bandwidth_share.filter(|_| s.packets_per_second > 0.0).map(|b| b * 100.0)
-                            }),
-                        ),
-                    ],
+                        )),
+                        developer.then(|| {
+                            ChartSeries::labelled(
+                                t("quality.theory"),
+                                link.series(|s| {
+                                    s.bandwidth_share.filter(|_| s.packets_per_second > 0.0).map(|b| b * 100.0)
+                                }),
+                            )
+                        }),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect(),
                     pct,
                 )
                 .min(0.0)
@@ -182,7 +199,7 @@ impl Render for RadioPanel {
                 d.child(rows(
                     [
                         row(t("ui.diag.rssi"), rssi, None, None, cx),
-                        row(t("ui.diag.afh"), afh_text(live.as_ref()), None, None, cx),
+                        row(t("ui.diag.afh"), afh_text(live.as_ref(), developer), None, None, cx),
                     ]
                     .into_iter()
                     .chain(
@@ -198,26 +215,31 @@ impl Render for RadioPanel {
         let mut cards = vec![link_card];
 
         if br_edr {
-            // The device's chip (everyone), the link's state (developer mode)
-            let mut device_rows = vec![
-                row(
-                    t("ui.diag.chip_maker"),
-                    chip.and_then(|c| c.company.clone()).unwrap_or_else(|| DASH.into()),
-                    None,
-                    None,
-                    cx,
-                ),
-                row(
-                    t("ui.diag.chip_version"),
-                    chip.and_then(|c| c.version.clone()).unwrap_or_else(|| DASH.into()),
-                    None,
-                    None,
-                    cx,
-                ),
-                row(t("ui.diag.chip_packet"), chip_packet_text(chip), None, None, cx),
-            ];
+            // The chip's maker (everyone), its details and the link's state (developer mode)
+            let mut device_rows = vec![row(
+                t("ui.diag.chip_maker"),
+                chip.and_then(|c| c.company.clone()).unwrap_or_else(|| DASH.into()),
+                None,
+                None,
+                cx,
+            )];
             if developer {
                 device_rows.extend([
+                    row(
+                        t("ui.diag.chip_version"),
+                        chip.and_then(|c| c.version.clone()).unwrap_or_else(|| DASH.into()),
+                        None,
+                        None,
+                        cx,
+                    ),
+                    row(t("ui.diag.chip_packet"), chip_packet_text(chip), None, None, cx),
+                    row(
+                        t("ui.diag.device_id"),
+                        chip.and_then(|c| c.device_id.clone()).unwrap_or_else(|| DASH.into()),
+                        None,
+                        None,
+                        cx,
+                    ),
                     row(t("ui.diag.role"), detail(role_text), None, None, cx),
                     row(t("ui.diag.mode"), detail(mode_text), None, None, cx),
                     row(t("ui.diag.key_size"), detail(key_size_text), None, None, cx),
@@ -232,25 +254,33 @@ impl Render for RadioPanel {
             cards.push(
                 group(cx)
                     .child(heading(t("quality.section_band")))
-                    .child(rows([
-                        row(
-                            t("quality.theory"),
-                            theory_text,
-                            None,
-                            Some(gauge(theory_pct.map(|v| gauge_value(Some(v))), None, cx).into_any_element()),
-                            cx,
-                        ),
-                        row(
-                            t("quality.airtime"),
-                            if air_pct.is_some() { air_text(sending.as_ref()) } else { DASH.to_owned() },
-                            air_status,
-                            Some(gauge(air_pct.map(|v| gauge_value(Some(v))), air_status, cx).into_any_element()),
-                            cx,
-                        ),
-                    ]))
+                    .child(rows(
+                        [
+                            developer.then(|| {
+                                row(
+                                    t("quality.theory"),
+                                    theory_text,
+                                    None,
+                                    Some(gauge(theory_pct.map(|v| gauge_value(Some(v))), None, cx).into_any_element()),
+                                    cx,
+                                )
+                            }),
+                            Some(row(
+                                t("quality.airtime"),
+                                if air_pct.is_some() { air_text(sending.as_ref()) } else { DASH.to_owned() },
+                                air_status,
+                                Some(gauge(air_pct.map(|v| gauge_value(Some(v))), air_status, cx).into_any_element()),
+                                cx,
+                            )),
+                        ]
+                        .into_iter()
+                        .flatten(),
+                    ))
                     .child(crate::ui::hint(t("quality.band_help"), cx)),
             );
         }
+        // The A2DP sink tool's link (developer mode), beside the headphones'
+        cards.extend(super::receiving_panel::receiving_radio_card(&link, cx));
 
         div()
             .flex()

@@ -45,6 +45,8 @@ features = [
     "Win32_System_RemoteDesktop",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
+    # environment.rs: the products registered with Windows Security
+    "Win32_System_SecurityCenter",
     "Win32_System_Diagnostics_ToolHelp",
     # session_launch.rs: CreateEnvironmentBlock; service.rs: the SCM
     "Win32_System_Environment",

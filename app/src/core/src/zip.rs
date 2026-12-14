@@ -132,6 +132,13 @@ fn put32(o: &mut Vec<u8>, v: u32) {
 /// entries are left out. None for anything else (ZIP64, encryption, a
 /// broken archive).
 pub fn read_all(zip: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
+    read_within(zip, u64::MAX)
+}
+
+/// [`read_all`] of an archive whose files, unpacked, come to `max_bytes`
+/// at most (checked before anything is unpacked): None for a larger one
+pub fn read_within(zip: &[u8], max_bytes: u64) -> Option<Vec<(String, Vec<u8>)>> {
+    let mut unpacked: u64 = 0;
     let u16_at = |at: usize| zip.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
     let u32_at = |at: usize| zip.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
     // End of central directory: the last signature, within its comment's reach
@@ -148,6 +155,10 @@ pub fn read_all(zip: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
         let crc = u32_at(at + 16)?;
         let packed = u32_at(at + 20)? as usize;
         let size = u32_at(at + 24)? as usize;
+        unpacked += size as u64;
+        if unpacked > max_bytes {
+            return None;
+        }
         let name_len = usize::from(u16_at(at + 28)?);
         let extra_len = usize::from(u16_at(at + 30)?);
         let comment_len = usize::from(u16_at(at + 32)?);

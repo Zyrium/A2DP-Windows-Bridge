@@ -394,14 +394,19 @@ impl State {
         }
     }
 
-    fn load_stored(&mut self, stack: &Stack) {
+    /// The kept SIRKs; `prune`: those of devices without a bond are dropped,
+    /// also from the file. Only once the adapter's own bonds are loaded
+    /// (issue #811: pruned against the empty store at stack init, every
+    /// start erased the file, and a member not connected yet in this
+    /// session was not recognized)
+    fn load_stored(&mut self, stack: &Stack, prune: bool) {
         self.stored.clear();
         let Some(path) = &self.file else { return };
         let Ok(bytes) = win_sys::dpapi::read_secret(path) else { return };
         let text = String::from_utf8_lossy(&bytes);
         let mut dropped = 0;
         for s in text.lines().filter_map(parse_stored_line) {
-            if !bonded(stack, &s.addr) {
+            if prune && !bonded(stack, &s.addr) {
                 // The bond was removed: forget its SIRK too
                 dropped += 1;
                 continue;
@@ -412,7 +417,7 @@ impl State {
         if dropped > 0 {
             self.save_stored();
         }
-        if !self.stored.is_empty() {
+        if prune && !self.stored.is_empty() {
             tracing::info!(
                 "CSIP: {} known coordinated set(s) of {} bonded device(s)",
                 self.sets.len(),
@@ -659,7 +664,13 @@ impl LeModule for CsipModule {
         } else {
             tracing::error!("CSIP: crypto self-check FAILED: coordinated sets are not used");
         }
-        st.load_stored(ctx.stack());
+        // The bond store is a placeholder until on_bonds_loaded: kept as
+        // they are
+        st.load_stored(ctx.stack(), false);
+    }
+
+    fn on_bonds_loaded(&mut self, ctx: &mut LeCtx<'_>) {
+        self.st.borrow_mut().load_stored(ctx.stack(), true);
     }
 
     fn on_stack_deinit(&mut self) {

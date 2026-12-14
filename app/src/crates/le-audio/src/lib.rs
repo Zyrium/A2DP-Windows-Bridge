@@ -41,5 +41,6 @@ pub mod mcp_model;
 pub mod pacs_ascs;
 pub mod plan;
 pub mod presets;
+pub mod replay;
 pub mod sdu_queue;
 pub mod vcp_scale;

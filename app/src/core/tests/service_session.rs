@@ -105,7 +105,7 @@ fn the_started_agent_is_accepted_and_its_channels_are_handles() {
     let capture = host
         .open_capture(
             &Source::TestTone,
-            &CaptureOptions { preferred_rate: Some(48_000), fill_silence: false, raw: false },
+            &CaptureOptions { preferred_rate: Some(48_000), fill_silence: false, raw: false, silence_behind: false },
         )
         .unwrap();
     let counted = Arc::new(Mutex::new(Counted::default()));

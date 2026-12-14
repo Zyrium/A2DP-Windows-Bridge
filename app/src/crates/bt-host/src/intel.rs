@@ -67,6 +67,67 @@ pub mod driver;
 /// lacks a file ([`driver::from_windows_driver`])
 pub type DriverReader = Box<dyn FnMut(&driver::Request) -> Option<Vec<u8>>>;
 
+/// An Intel file of the firmware folder as this loader reads it, by its
+/// extension: an .sfi has a CSS header of a version [`parse_sfi`] takes, a
+/// .ddc and a .bseq parse with records ([`parse_ddc`], [`parse_bseq`]);
+/// Intel's driver binary holds images ([`driver::entries`])
+pub fn check_file(name: &str, data: &[u8]) -> Result<(), &'static str> {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".sfi") {
+        return match le32_at(data, CSS_VERSION_OFFSET) {
+            Some(CSS_RSA | CSS_HYBRID) => Ok(()),
+            _ => Err("a firmware header of an unknown version"),
+        };
+    }
+    if lower.ends_with(".ddc") {
+        return match parse_ddc(data)? {
+            c if c.is_empty() => Err("no DDC record"),
+            _ => Ok(()),
+        };
+    }
+    if lower.ends_with(".bseq") {
+        return match parse_bseq(data)? {
+            s if s.is_empty() => Err("no record"),
+            _ => Ok(()),
+        };
+    }
+    if lower == "ibtusb.sys" {
+        return if driver::entries(data).iter().any(|e| driver::is_sfi(e.blob)) {
+            Ok(())
+        } else {
+            Err("no firmware image in the driver")
+        };
+    }
+    Ok(())
+}
+
+/// The folder files of this loader: the driver's images are looked up by
+/// the controller's version instead ([`driver::from_windows_driver_for`])
+pub const SOURCE: crate::firmware_pick::Source = crate::firmware_pick::Source {
+    vendor: "Intel",
+    sub: "intel",
+    check: check_file,
+    holds: |_| false,
+    entries: crate::firmware_pick::plain_entries,
+    packages: |_| false,
+    extra: crate::firmware_pick::no_extra,
+};
+
+/// The firmware of an Intel adapter before it starts: an ibt-*.sfi in the
+/// firmware folder, or Intel's driver binary with its images (which image,
+/// the controller's version decides at start)
+pub fn family() -> crate::firmware_pick::Family {
+    crate::firmware_pick::Family {
+        src: crate::firmware_pick::Source {
+            holds: |f| f == "ibtusb.sys",
+            packages: crate::driver_files::any_package,
+            ..SOURCE
+        },
+        wants: Box::new(|f| (f.starts_with("ibt-") && f.ends_with(".sfi")) || f == "ibtusb.sys"),
+        optional: false,
+    }
+}
+
 const OP_RESET: u16 = 0xFC01;
 const OP_READ_VERSION: u16 = 0xFC05;
 const OP_SECURE_SEND: u16 = 0xFC09;

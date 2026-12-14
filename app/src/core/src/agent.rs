@@ -76,6 +76,9 @@ pub(crate) fn agent_program(
 
 pub fn run(args: &[String]) -> i32 {
     let log = crate::logging::init(&crate::logging::LogOptions { console: true, agent: true, ..Default::default() });
+    // The agent captures the audio for a core in session 0: a throttled
+    // capture thread wakes late, as the core's USB threads did
+    crate::resident::run_at_full_speed();
     let (mut child, mut test_shell, mut service) = (false, false, false);
     for a in args {
         match a.as_str() {

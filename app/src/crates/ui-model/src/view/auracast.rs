@@ -24,6 +24,8 @@ pub enum Source {
     Loopback,
     Output(String),
     Input(String),
+    /// What the A2DP sink tool receives
+    Received,
 }
 
 /// A device source's kind
@@ -48,7 +50,7 @@ impl Source {
         match self {
             Source::Output(id) => Some((DeviceKind::Output, id)),
             Source::Input(id) => Some((DeviceKind::Input, id)),
-            Source::Tone | Source::Loopback => None,
+            Source::Tone | Source::Loopback | Source::Received => None,
         }
     }
 }
@@ -83,7 +85,11 @@ pub fn source_params(
     names: &DeviceNames,
 ) -> SourceParams {
     let Some((kind, id)) = source.device() else {
-        let source = if *source == Source::Tone { "tone" } else { "loopback" };
+        let source = match source {
+            Source::Tone => "tone",
+            Source::Received => "bluetooth",
+            _ => "loopback",
+        };
         return SourceParams { source: source.to_owned(), source_id: None, source_name: None };
     };
     let list = if kind == DeviceKind::Output { outputs } else { inputs };
@@ -113,6 +119,7 @@ pub fn source_of_info(info: Option<&SourceInfo>, outputs: &[AudioDevice], inputs
     match info.kind.as_str() {
         "tone" => Some(Source::Tone),
         "loopback" => Some(Source::Loopback),
+        "bluetooth" => Some(Source::Received),
         "output" | "virtual" => named(outputs).map(Source::Output),
         "input" => named(inputs).map(Source::Input),
         _ => None,
@@ -128,14 +135,17 @@ pub struct SourceOption {
     pub group: Option<String>,
 }
 
-/// The sources to choose from: the tone, the system audio, Windows' output
-/// and recording devices, and a chosen device that is not there now (by
-/// its name in `names`, the devices listed before)
+/// The sources to choose from: the tone, the system audio, what the A2DP
+/// sink tool receives (`received`: its feature is on, view::developer::
+/// a2dp_sink; kept in the list while chosen), Windows' output and recording
+/// devices, and a chosen device that is not there now (by its name in
+/// `names`, the devices listed before)
 pub fn source_options(
     chosen: &Source,
     outputs: &[AudioDevice],
     inputs: &[AudioDevice],
     names: &DeviceNames,
+    received: bool,
 ) -> Vec<SourceOption> {
     let plain = |value: Source, key: &str| SourceOption { value, label: t(key), group: None };
     let device = |make: fn(String) -> Source, group: String| {
@@ -147,6 +157,9 @@ pub fn source_options(
     };
     let mut options =
         vec![plain(Source::Tone, "receiver.source_tone"), plain(Source::Loopback, "receiver.source_system")];
+    if received || *chosen == Source::Received {
+        options.push(plain(Source::Received, "capture.bluetooth"));
+    }
     options.extend(outputs.iter().map(device(Source::Output, t("ui.dev.auracast_outputs"))));
     options.extend(inputs.iter().map(device(Source::Input, t("ui.dev.auracast_inputs"))));
     if !options.iter().any(|o| o.value == *chosen) {
@@ -168,9 +181,10 @@ pub fn source_options(
 }
 
 /// A source whose Windows volume the broadcast can follow (not the tone,
-/// nor a recording device: its recording level is in the audio already)
+/// nor a recording device: its recording level is in the audio already;
+/// nor the received audio, which has no Windows device)
 pub fn followable(s: &Source) -> bool {
-    !matches!(s, Source::Tone | Source::Input(_))
+    !matches!(s, Source::Tone | Source::Input(_) | Source::Received)
 }
 
 /// The broadcast's configuration (BAP broadcast settings, 10 ms frames):
@@ -1536,6 +1550,23 @@ mod tests {
     }
 
     #[test]
+    fn the_received_audio_is_a_source_of_its_own() {
+        let none = DeviceNames::new();
+        let sent = source_params(&Source::Received, &[], &[], &none);
+        assert_eq!((sent.source.as_str(), sent.source_id), ("bluetooth", None));
+        assert!(plays_source(Some(&info("bluetooth", "")), &source_params(&Source::Received, &[], &[], &none)));
+        assert_eq!(source_of_info(Some(&info("bluetooth", "")), &[], &[]), Some(Source::Received));
+        let offered = |chosen: &Source, received| {
+            source_options(chosen, &[], &[], &none, received).iter().any(|o| o.value == Source::Received)
+        };
+        assert!(offered(&Source::Tone, true));
+        // Without Features > A2DP sink only while it is the one chosen
+        assert!(!offered(&Source::Tone, false));
+        assert!(offered(&Source::Received, false));
+        assert!(!followable(&Source::Received));
+    }
+
+    #[test]
     fn a_source_that_cannot_be_captured_shows_the_one_that_plays() {
         let none = DeviceNames::new();
         let params = |s: &Source| source_params(s, &[], &[], &none);
@@ -1656,21 +1687,27 @@ mod tests {
     #[test]
     fn lists_the_devices_under_their_headings_and_one_chosen_that_is_gone() {
         let (outputs, inputs, none) = ([dev("{spk}", "Speakers")], [dev("{mic}", "Microphone")], DeviceNames::new());
-        let options = source_options(&Source::Tone, &outputs, &inputs, &none);
+        let options = source_options(&Source::Tone, &outputs, &inputs, &none, true);
         let values: Vec<Source> = options.iter().map(|o| o.value.clone()).collect();
         assert_eq!(
             values,
-            [Source::Tone, Source::Loopback, Source::Output("{spk}".into()), Source::Input("{mic}".into())]
+            [
+                Source::Tone,
+                Source::Loopback,
+                Source::Received,
+                Source::Output("{spk}".into()),
+                Source::Input("{mic}".into())
+            ]
         );
-        assert_ne!(options[2].group, options[3].group);
+        assert_ne!(options[3].group, options[4].group);
         let old = Source::Input("{old}".into());
         let names = DeviceNames::from([("{old}".to_owned(), "Headset".to_owned())]);
-        let gone = source_options(&old, &outputs, &inputs, &names);
+        let gone = source_options(&old, &outputs, &inputs, &names, true);
         let last = gone.last().expect("an entry for the device gone");
-        assert_eq!((&last.value, &last.group), (&old, &options[3].group));
+        assert_eq!((&last.value, &last.group), (&old, &options[4].group));
         // By the name it had, never by its id
         assert!(last.label.contains("Headset"));
-        let unnamed = source_options(&old, &outputs, &inputs, &none);
+        let unnamed = source_options(&old, &outputs, &inputs, &none, true);
         assert!(!unnamed.last().expect("an entry").label.contains("{old}"));
     }
 
@@ -1720,6 +1757,10 @@ mod tests {
             bt_version: None,
             windows_name: None,
             driver_firmware: None,
+            problem_code: None,
+            health: None,
+            driver_packages: None,
+            firmware_source: None,
         }
     }
 

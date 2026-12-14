@@ -1688,6 +1688,11 @@ impl DeviceCodecs {
         if le_side_chosen(&snap, &e.address) == e.le_audio {
             return false;
         }
+        // An adapter known to have no LE Audio connects the classic side
+        // anyway: an LE Audio card keeps its choice for another adapter
+        if e.le_audio && snap.adapter.le_audio == Some(false) {
+            return false;
+        }
         let Some(first) = ui_model::profile::audio_entries(&snap).into_iter().find(|x| x.address == e.address) else {
             return false;
         };
@@ -1908,6 +1913,9 @@ impl DeviceCodecs {
                             cx,
                         ))
                     })
+                    .when(cfg!(feature = "le-game-codec") && card.id == "game", |d| {
+                        d.children(codec_dev::game_settings(&snap.settings, cx))
+                    })
                     .children(call)
                     .into_any_element()
             },
@@ -1969,7 +1977,10 @@ impl DeviceCodecs {
             ui_model::view::codecs::HEARING_AID_CARDS.iter().map(|c| (*c, None, false)).collect()
         } else if e.le_audio {
             let off = ui_model::profile::device_modes(&snap.settings, &e.address).codecs_off;
-            le_cards(&off).into_iter().map(|(c, hidden)| (c, None, hidden)).collect()
+            le_cards(&snap.settings, &off, le_presets::card_of(&shown))
+                .into_iter()
+                .map(|(c, hidden)| (c, None, hidden))
+                .collect()
         } else {
             call_cards(&mic.listed_calls, mic.call_codec.as_deref(), hide())
                 .into_iter()
@@ -2066,7 +2077,7 @@ impl Render for DeviceCodecs {
             self.fixed_grid = false;
             let n_le = self.twin.as_ref().map_or(0, |t| {
                 let off = ui_model::profile::device_modes(&snap.settings, &e.address).codecs_off;
-                t.read(cx).current.as_ref().map_or(0, |_| le_cards(&off).len())
+                t.read(cx).current.as_ref().map_or(0, |_| le_cards(&snap.settings, &off, "").len())
             });
             let n_music =
                 device_cards(snap, &e, hide(), snap.settings.auto_codec, self.drag_order.as_deref()).cards.len() + n_le;

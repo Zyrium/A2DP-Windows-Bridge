@@ -43,7 +43,7 @@ A [nota para desenvolvedores](../chip-bringup-dev) explica o design por trás do
 
 ## Etapa 1: Entregar o adaptador ao BlueCaster {#step-1-give-the-adapter-to-bluecaster}
 
-1. **Configurações > Modo de desenvolvedor**: ativado
+1. **Configurações > Avançado > Modo de desenvolvedor**: ativado
 2. **Adaptadores**: no cartão do adaptador, clique em **Substituir pelo driver WinUSB** (o Windows pede permissão de administrador). Para um chip que o BlueCaster ainda não consegue usar, esse botão só fica disponível no modo de desenvolvedor.
 3. Se o cartão mostrar **Reconecte ou reinicie o Windows**, faça isso.
 
@@ -141,7 +141,7 @@ Antes de escrever um carregador, teste a sequência capturada no adaptador com u
 
 ### Executar um script {#running-a-script}
 
-1. No modo de desenvolvedor, abra **Desenvolvedor > Chip**.
+1. No modo de desenvolvedor, abra **Ferramentas > Escolher ferramentas** e ative **Ferramentas do chip e adaptadores incompatíveis**. Em seguida, abra **Ferramentas > Chip**.
 2. Escolha o adaptador (no WinUSB).
 3. Digite o script ou abra um arquivo.
 4. Clique em **Executar**. A resposta de cada linha aparece abaixo.

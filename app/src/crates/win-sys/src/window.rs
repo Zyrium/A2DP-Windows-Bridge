@@ -233,6 +233,47 @@ pub fn raise_min_size(hwnd: isize, width: u16, height: u16) -> bool {
     unsafe { SetWindowSubclass(handle(hwnd), Some(min_size_proc), MIN_SIZE_SUBCLASS, data) }.as_bool()
 }
 
+const MAX_SIZE_SUBCLASS: usize = 0x4243_4d58;
+
+/// Lets the window be larger than the screen. Windows limits a window to
+/// the desktop's size otherwise; a window that is drawn without being shown
+/// (the UI's pictures for development) may need more. Call it on the thread
+/// that owns the window. False when the window could not be subclassed.
+pub fn lift_max_size(hwnd: isize) -> bool {
+    // SAFETY: max_size_proc stays valid for the program's lifetime and uses
+    // no data
+    unsafe { SetWindowSubclass(handle(hwnd), Some(max_size_proc), MAX_SIZE_SUBCLASS, 0) }.as_bool()
+}
+
+/// Lets the window answer WM_GETMINMAXINFO first, then lifts the maximum
+unsafe extern "system" fn max_size_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    _data: usize,
+) -> LRESULT {
+    // SAFETY: passes the message on unchanged, as a subclass procedure must
+    let result = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+    match msg {
+        WM_GETMINMAXINFO if lparam.0 != 0 => {
+            // SAFETY: WM_GETMINMAXINFO's lparam points to the MINMAXINFO the
+            // system reads back after this call
+            let info = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
+            // The largest size a window's messages can carry
+            info.ptMaxTrackSize.x = i32::from(i16::MAX);
+            info.ptMaxTrackSize.y = i32::from(i16::MAX);
+        }
+        WM_NCDESTROY => {
+            // SAFETY: removes this subclass from the window being destroyed
+            let _ = unsafe { RemoveWindowSubclass(hwnd, Some(max_size_proc), id) };
+        }
+        _ => {}
+    }
+    result
+}
+
 /// Lets the window answer WM_GETMINMAXINFO first, then adds the raise
 unsafe extern "system" fn min_size_proc(
     hwnd: HWND,

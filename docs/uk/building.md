@@ -18,7 +18,7 @@ nav_order: 3
 
 ## Вимоги {#requirements}
 
-- **Rust** (stable, 1.90 або новіший) через [rustup](https://rustup.rs/)
+- **Rust** через [rustup](https://rustup.rs/). Під час першої збірки автоматично встановлюється версія, яку використовує проєкт (задана в `rust-toolchain.toml`).
 - **Visual Studio 2022 або новіша** (або її Build Tools) з робочим навантаженням «Desktop development with C++», бо бібліотеки C (BTstack, кодеки) компілює MSVC
 - **Git** (для підмодулів)
 - **PowerShell 7** (`pwsh`) для `build.ps1` / `build.bat` (`winget install Microsoft.PowerShell`)
@@ -26,7 +26,6 @@ nav_order: 3
 - **Для збірок ARM64**:
   - Компонент Visual Studio «MSVC v143 - VS 2022 C++ ARM64 build tools»
   - На ПК x64 також «C++ Clang Compiler for Windows». `ring` із rustls асемблює свій код ARM64 за допомогою clang; `installer/build-release.ps1` автоматично знаходить clang із Visual Studio.
-  - `rustup target add aarch64-pc-windows-msvc`
 
 ## Швидке збирання {#quick-build}
 

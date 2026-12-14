@@ -19,8 +19,10 @@
 //! No allocation per frame once the thread runs: the slots, decoders and
 //! PCM buffers are made at start.
 
-use std::sync::Arc;
+use std::io::Write;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -68,6 +70,14 @@ pub struct MicStats {
     pub frames_out: AtomicU64,
     /// Decoder errors
     pub errors: AtomicU64,
+}
+
+/// The counters of the microphone path running (Developer > Measurements)
+static RUNNING: std::sync::Mutex<Option<Arc<MicStats>>> = std::sync::Mutex::new(None);
+
+/// The counters of the microphone path running; None: none runs
+pub fn running_counters() -> Option<MicCounters> {
+    RUNNING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|s| s.snapshot())
 }
 
 /// A copy of [`MicStats`]
@@ -228,6 +238,11 @@ pub struct MicConfig {
     pub frame_us: u32,
     /// Per source stream (plan order): (channels, octets per channel)
     pub streams: Vec<(u8, u16)>,
+    /// A vendor codec (Game Mode's microphone, developer test): the game
+    /// codec's 16 kHz frames (5 or 6.25 ms) are decoded, another form gives
+    /// silence
+    /// (the SDUs are recorded raw too, [`set_game_mic_dump`])
+    pub vendor: bool,
 }
 
 impl MicConfig {
@@ -236,13 +251,71 @@ impl MicConfig {
             sample_rate: rx.sample_rate,
             frame_us: rx.frame_us,
             streams: rx.streams.iter().map(|s| (s.channels, s.octets)).collect(),
+            vendor: rx.vendor.is_some(),
+        }
+    }
+}
+
+/// Where Game Mode's microphone SDUs are recorded raw (developer test): a
+/// folder, None: not recorded
+static GAME_MIC_DUMP: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Records the SDUs of the next vendor-codec microphones (Game Mode's)
+/// raw into `dir`, one file per source stream:
+/// game-mic-<unix time>-<stream>.bin, records of u16 length, u32
+/// (sequence number, packet status << 24), the SDU (lea_probe's sdus-*.bin
+/// layout, the sequence number in place of the timestamp)
+pub fn set_game_mic_dump(dir: Option<PathBuf>) {
+    *GAME_MIC_DUMP.lock().unwrap_or_else(|e| e.into_inner()) = dir;
+}
+
+/// One channel's decoder: LC3, Game Mode's microphone (the game codec's
+/// 16 kHz 5 ms frames), or none (a vendor form without a decoder: silence)
+enum ChannelDec {
+    Lc3(Lc3ChannelDecoder),
+    #[cfg(feature = "le-game-codec")]
+    Game(Box<(le_game_codec::mic::Decoder, [f32; le_game_codec::mic::MAX_SAMPLES])>),
+    Silent,
+}
+
+impl ChannelDec {
+    /// The vendor decoder for the stream's rate and SDU interval
+    fn vendor(sample_rate: u32, frame_us: u32) -> ChannelDec {
+        #[cfg(feature = "le-game-codec")]
+        if sample_rate == le_game_codec::mic::SAMPLE_RATE
+            && let Some(d) = le_game_codec::mic::Decoder::new(frame_us)
+        {
+            return ChannelDec::Game(Box::new((d, [0.0; le_game_codec::mic::MAX_SAMPLES])));
+        }
+        let _ = (sample_rate, frame_us);
+        ChannelDec::Silent
+    }
+
+    /// As Lc3ChannelDecoder::decode: Ok(concealed)
+    fn decode(&mut self, frame: Option<&[u8]>, pcm: &mut [i16]) -> Result<bool, ()> {
+        match self {
+            ChannelDec::Lc3(d) => d.decode(frame, pcm).map_err(|_| ()),
+            #[cfg(feature = "le-game-codec")]
+            ChannelDec::Game(g) => {
+                let (d, buf) = &mut **g;
+                let buf = &mut buf[..d.samples()];
+                let read = d.decode(frame, buf);
+                for (o, &x) in pcm.iter_mut().zip(buf.iter()) {
+                    *o = (x * 32767.0).clamp(-32768.0, 32767.0) as i16;
+                }
+                Ok(!read)
+            }
+            ChannelDec::Silent => {
+                pcm.fill(0);
+                Ok(frame.is_none())
+            }
         }
     }
 }
 
 struct StreamDec {
     jitter: JitterBuffer,
-    decoders: Vec<Lc3ChannelDecoder>,
+    decoders: Vec<ChannelDec>,
     octets: usize,
     /// Decoded mono frames waiting for the mix (ring of FIFO_FRAMES)
     fifo: Vec<i16>,
@@ -263,6 +336,8 @@ pub struct MicDecoder {
     acc: Vec<i32>,
     /// The mixed output frame
     out: Vec<i16>,
+    /// Its rate (Hz)
+    rate: u32,
     stats: Arc<MicStats>,
 }
 
@@ -277,11 +352,16 @@ impl MicDecoder {
             let params = Lc3Params { sample_rate: config.sample_rate, frame_us: config.frame_us, octets };
             let mut decoders = Vec::with_capacity(usize::from(channels.max(1)));
             for _ in 0..channels.max(1) {
+                if config.vendor {
+                    frame_samples = (u64::from(config.sample_rate) * u64::from(config.frame_us) / 1_000_000) as usize;
+                    decoders.push(ChannelDec::vendor(config.sample_rate, config.frame_us));
+                    continue;
+                }
                 let d = Lc3ChannelDecoder::new(params).map_err(|e| {
                     format!("LC3 decoder {} Hz, {} us, {octets} octets: {e}", config.sample_rate, config.frame_us)
                 })?;
                 frame_samples = d.frame_samples();
-                decoders.push(d);
+                decoders.push(ChannelDec::Lc3(d));
             }
             streams.push(StreamDec {
                 jitter: JitterBuffer::new(prefill),
@@ -302,6 +382,7 @@ impl MicDecoder {
             pcm: vec![0; frame_samples],
             acc: vec![0; frame_samples],
             out: vec![0; frame_samples],
+            rate: config.sample_rate,
             stats,
         })
     }
@@ -414,6 +495,9 @@ impl MicDecoder {
             for (o, &a) in self.out.iter_mut().zip(&self.acc) {
                 *o = (a / count).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
             }
+            // Developer > Measurements: the pre-gain, the spectrum, the
+            // monitor and the recording
+            crate::mic_monitor::tap(self.rate, &mut self.out);
             out.push(&self.out);
             self.stats.frames_out.fetch_add(1, Ordering::Relaxed);
         }
@@ -439,19 +523,22 @@ impl LeRxPipeline {
         let config = MicConfig::of(&rx);
         let decoder = MicDecoder::new(&config, PREFILL_SDUS, stats.clone())?;
         tracing::info!(
-            "LE Audio: microphone: decoding {} stream(s), LC3 {} Hz {} us ({}), mono out",
+            "LE Audio: microphone: decoding {} stream(s), {} {} Hz {} us ({}), mono out",
             config.streams.len(),
+            rx.vendor.map_or("LC3", |v| v.name),
             config.sample_rate,
             config.frame_us,
             rx.preset
         );
+        let dump = if config.vendor { open_dump(config.streams.len()) } else { Vec::new() };
         let stop = Arc::new(AtomicBool::new(false));
         let s = stop.clone();
         let st = stats.clone();
         let thread = std::thread::Builder::new()
             .name("le-decode".into())
-            .spawn(move || run(rx.consumer, decoder, out, &s, &st))
+            .spawn(move || run(rx.consumer, decoder, out, dump, &s, &st))
             .map_err(|e| format!("le-decode thread: {e}"))?;
+        *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = Some(stats.clone());
         Ok(LeRxPipeline { stop, thread: Some(thread), stats, sample_rate: config.sample_rate })
     }
 
@@ -471,6 +558,12 @@ impl LeRxPipeline {
     }
 
     fn halt(&mut self) {
+        {
+            let mut r = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+            if r.as_ref().is_some_and(|s| Arc::ptr_eq(s, &self.stats)) {
+                *r = None;
+            }
+        }
         self.stop.store(true, Ordering::Release);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -484,16 +577,51 @@ impl Drop for LeRxPipeline {
     }
 }
 
+/// The raw files of a vendor microphone's streams ([`set_game_mic_dump`]);
+/// none when not asked for or not made
+fn open_dump(streams: usize) -> Vec<std::io::BufWriter<std::fs::File>> {
+    let Some(dir) = GAME_MIC_DUMP.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return Vec::new() };
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let mut files = Vec::new();
+    for i in 0..streams {
+        let name = format!("game-mic-{stamp}-{i}.bin");
+        match std::fs::create_dir_all(&dir).and_then(|_| std::fs::File::create(dir.join(&name))) {
+            Ok(f) => files.push(std::io::BufWriter::new(f)),
+            Err(e) => {
+                tracing::warn!("LE Audio: microphone: {name} not made ({e}): not recorded");
+                return Vec::new();
+            }
+        }
+        tracing::info!("LE Audio: microphone: recording the raw SDUs of stream {i} to {name}");
+    }
+    files
+}
+
+/// One SDU into its stream's raw file
+fn dump_sdu(files: &mut [std::io::BufWriter<std::fs::File>], sdu: &RxSdu) {
+    let Some(f) = files.get_mut(usize::from(sdu.stream)) else { return };
+    let data = sdu.sdu();
+    let tag = u32::from(sdu.sequence) | (u32::from(sdu.status) << 24);
+    let _ = f
+        .write_all(&(data.len() as u16).to_le_bytes())
+        .and_then(|_| f.write_all(&tag.to_le_bytes()))
+        .and_then(|_| f.write_all(data));
+}
+
 fn run(
     mut consumer: rtrb::Consumer<RxSdu>,
     mut decoder: MicDecoder,
     mut out: Box<dyn PcmOut>,
+    mut dump: Vec<std::io::BufWriter<std::fs::File>>,
     stop: &AtomicBool,
     stats: &MicStats,
 ) {
     while !stop.load(Ordering::Acquire) {
         let mut pending = 0;
         while let Ok(sdu) = consumer.pop() {
+            if !dump.is_empty() {
+                dump_sdu(&mut dump, &sdu);
+            }
             decoder.push(&sdu);
             pending += 1;
             // Release ready frames before a burst can fill the jitter buffer
@@ -508,6 +636,9 @@ fn run(
         std::thread::sleep(POLL);
     }
     drop(out);
+    for f in &mut dump {
+        let _ = f.flush();
+    }
     tracing::info!("{}", stats.snapshot().message());
 }
 
@@ -605,7 +736,7 @@ mod tests {
     }
 
     fn config(streams: usize) -> MicConfig {
-        MicConfig { sample_rate: 16000, frame_us: 10000, streams: vec![(1, 40); streams] }
+        MicConfig { sample_rate: 16000, frame_us: 10000, streams: vec![(1, 40); streams], vendor: false }
     }
 
     #[test]
@@ -632,6 +763,48 @@ mod tests {
         let peak = pcm[160 * 10..160 * 16].iter().map(|x| x.saturating_abs()).max().unwrap();
         assert!(peak > 5000, "peak {peak}");
         assert!(c.message().starts_with("LE Audio: microphone: 18 frames out (17 decoded, 1 concealed)"));
+    }
+
+    #[test]
+    fn a_vendor_microphone_gives_silence_of_its_sdu_interval() {
+        // A vendor form without a decoder: 16 kHz, 10 ms SDUs of 60 octets
+        let config = MicConfig { sample_rate: 16000, frame_us: 10000, streams: vec![(1, 60)], vendor: true };
+        let stats = Arc::new(MicStats::default());
+        let mut d = MicDecoder::new(&config, PREFILL_SDUS, stats.clone()).unwrap();
+        assert_eq!(d.frame_samples(), 160);
+        for seq in 0..4 {
+            d.push(&sdu(0, seq, ISO_STATUS_VALID, &[0x55; 60]));
+        }
+        let pcm = Arc::new(Mutex::new(Vec::new()));
+        d.process(&mut Collect(pcm.clone()));
+        // Two released (two SDUs wait as the prefill), 160 samples each
+        let pcm = pcm.lock().unwrap();
+        assert_eq!(pcm.len(), 320);
+        assert!(pcm.iter().all(|&x| x == 0));
+        assert_eq!(stats.snapshot().decoded, 2);
+    }
+
+    #[cfg(feature = "le-game-codec")]
+    #[test]
+    fn the_game_mode_microphone_is_decoded_in_5_ms_frames() {
+        // 16 kHz, 5 ms SDUs of 40 octets: 80 samples a frame
+        let config = MicConfig { sample_rate: 16000, frame_us: 5000, streams: vec![(1, 40)], vendor: true };
+        let stats = Arc::new(MicStats::default());
+        let mut d = MicDecoder::new(&config, PREFILL_SDUS, stats.clone()).unwrap();
+        assert_eq!(d.frame_samples(), 80);
+        let mut frame = [0x5Au8; 40];
+        frame[..6].copy_from_slice(&[0xEE, 0x01, 0x8B, 0x52, 0x21, 0x11]);
+        for seq in 0..6 {
+            // the third without the sync bytes: concealed
+            d.push(&sdu(0, seq, ISO_STATUS_VALID, if seq == 2 { &[0u8; 40] } else { &frame }));
+        }
+        let pcm = Arc::new(Mutex::new(Vec::new()));
+        d.process(&mut Collect(pcm.clone()));
+        let pcm = pcm.lock().unwrap();
+        assert_eq!(pcm.len(), 4 * 80);
+        assert!(pcm.iter().any(|&x| x != 0));
+        let c = stats.snapshot();
+        assert_eq!((c.decoded, c.concealed), (3, 1));
     }
 
     #[test]
@@ -676,6 +849,7 @@ mod tests {
             sample_rate: 16000,
             frame_us: 10000,
             preset: "16_2_1".into(),
+            vendor: None,
             stats: Arc::default(),
         }
     }

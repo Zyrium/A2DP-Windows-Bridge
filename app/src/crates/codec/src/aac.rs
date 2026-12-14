@@ -69,7 +69,8 @@ impl AacEncoder {
         // oversized.
         let mtu_bitrate =
             u32::try_from(u64::from(config.mtu) * 8 * u64::from(config.sample_rate) / 1024).unwrap_or(u32::MAX);
-        // The configuration's bit rate (the sink's largest) caps it too
+        // The configuration's bit rate (the sink's largest), or a lower budget
+        // (a further headphone, more headphones), caps it too
         let max_bitrate = match config.peer.aac_max_bitrate {
             0 => mtu_bitrate,
             b => b.min(mtu_bitrate),
@@ -83,7 +84,7 @@ impl AacEncoder {
             if max_bitrate == mtu_bitrate {
                 tracing::info!("AAC: bit rate limited to {max_bitrate} bps by the {}-byte media payload", config.mtu);
             } else {
-                tracing::info!("AAC: bit rate limited to {max_bitrate} bps by the sink");
+                tracing::info!("AAC: bit rate limited to {max_bitrate} bps by the sink or the stream's budget");
             }
             bitrate = max_bitrate;
         }

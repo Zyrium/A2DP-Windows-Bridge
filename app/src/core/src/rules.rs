@@ -280,7 +280,12 @@ mod tests {
             Method::DeviceImportWindowsPairings { adapter: addr(), addresses: None },
             Method::DevCompareWindowsKeys { adapter: addr() },
             Method::AdapterAssignWinusb { instance_id: "x".into() },
-            Method::AdapterRestoreDriver { instance_id: "x".into() },
+            Method::AdapterRestoreDriver { instance_id: "x".into(), remove_packages: None },
+            Method::AdapterRepair {
+                instance_id: "x".into(),
+                action: ipc::RepairAction::Restart,
+                remove_packages: None,
+            },
             Method::AdapterProbe { instance_id: "x".into() },
             Method::AdapterRunScript { instance_id: "x".into(), script: String::new(), allow_writes: false },
             Method::AudioInstallVbCable,
@@ -381,6 +386,13 @@ mod tests {
         let stream_only: Vec<(&str, Method)> = vec![
             ("dev_overrides", settings_call(|x| x.dev_overrides.rtp_marker = !x.dev_overrides.rtp_marker)),
             ("ABR", settings_call(|x| x.dev_overrides.abr_extended = true)),
+            (
+                "send path",
+                settings_call(|x| {
+                    x.dev_overrides.controller_media_max = 4;
+                    x.dev_overrides.silence_behind = true;
+                }),
+            ),
             ("AAC bit rate", settings_call(|x| x.dev_overrides.aac_bitrate_kbps = 256)),
             (
                 "LE presets and Game",
@@ -388,10 +400,18 @@ mod tests {
                     x.dev_debug.le_media_preset = "48_5_1".into();
                     x.dev_debug.le_mic_preset = "16_1_1".into();
                     x.dev_debug.le_game_context = true;
+                    x.dev_debug.le_mic_game_any_chip = true;
                 }),
             ),
             ("CIG", settings_call(|x| x.dev_debug.le_latency_c_to_p_ms = 20)),
             ("LE buffer", settings_call(|x| x.dev_debug.le_buffer_margin = Some(2))),
+            (
+                "LE buffer switches",
+                settings_call(|x| {
+                    x.dev_debug.le_buffer_trim = true;
+                    x.dev_debug.le_send_lead = 1;
+                }),
+            ),
             (
                 "sound and screens",
                 settings_call(|x| {

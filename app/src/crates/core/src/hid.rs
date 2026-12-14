@@ -723,19 +723,7 @@ impl Inner {
     fn hid_check_tick(&self) -> bool {
         let sink = self.host.lock().unwrap_or_else(|e| e.into_inner()).clone().and_then(|h| h.hid_sink());
         let delivered = |a: &[u8; 6]| sink.as_ref().and_then(|s| s.delivered(a));
-        let now = Instant::now();
-        let mut done = Vec::new();
-        let left = {
-            let mut checks = self.hid.checks.lock().unwrap_or_else(|e| e.into_inner());
-            checks.retain(|c| match c.decide(now, &|a| delivered(a).map(|d| d.at)) {
-                Verdict::Wait => true,
-                v => {
-                    done.push((c.clone(), v));
-                    false
-                }
-            });
-            checks.len()
-        };
+        let (done, left) = self.hid_check_take(Instant::now(), &|a| delivered(a).map(|d| d.at));
         for (c, v) in done {
             match v {
                 Verdict::Confirmed => {
@@ -760,17 +748,46 @@ impl Inner {
         left > 0
     }
 
-    /// Removes a device that was not confirmed, as hid.remove does, and
-    /// tells the UI
-    fn hid_roll_back(&self, c: &Check, reason: Reason) {
-        tracing::warn!("keyboards and mice: the new device is removed again ({})", reason.as_str());
-        self.hid_remove_entry(&c.address);
-        check::mark_unconfirmed(self.config_dir(), &c.address, false);
+    /// Takes the devices decided on off the list, with how many are left.
+    /// A device to remove again leaves its notice in the same step, under
+    /// the list's lock: no reader ever sees neither its countdown nor its
+    /// notice. Lock order: `checks`, then `rolled_back`.
+    fn hid_check_take(
+        &self,
+        now: Instant,
+        delivered: &dyn Fn(&[u8; 6]) -> Option<Instant>,
+    ) -> (Vec<(Check, Verdict)>, usize) {
+        let mut done = Vec::new();
+        let mut checks = self.hid.checks.lock().unwrap_or_else(|e| e.into_inner());
+        checks.retain(|c| match c.decide(now, delivered) {
+            Verdict::Wait => true,
+            v => {
+                if let Verdict::RollBack(reason) = v {
+                    self.hid_set_rolled_back(c, reason);
+                }
+                done.push((c.clone(), v));
+                false
+            }
+        });
+        (done, checks.len())
+    }
+
+    /// The notice of a device removed again. Called with `checks` locked,
+    /// as the device leaves that list.
+    fn hid_set_rolled_back(&self, c: &Check, reason: Reason) {
         // The user's own Remove needs no notice
         if reason != Reason::Cancelled {
             *self.hid.rolled_back.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some(HidRolledBack { address: c.address.clone(), name: c.name.clone(), le: c.le, reason });
         }
+    }
+
+    /// Removes a device that was not confirmed, as hid.remove does, and
+    /// tells the UI. Its notice is already set ([`Inner::hid_set_rolled_back`]).
+    fn hid_roll_back(&self, c: &Check, reason: Reason) {
+        tracing::warn!("keyboards and mice: the new device is removed again ({})", reason.as_str());
+        self.hid_remove_entry(&c.address);
+        check::mark_unconfirmed(self.config_dir(), &c.address, false);
         self.send_event(ServiceEvent::HidCheck);
     }
 
@@ -902,7 +919,9 @@ impl Service {
         let c = {
             let mut checks = self.inner.hid.checks.lock().unwrap_or_else(|e| e.into_inner());
             let Some(i) = checks.iter().position(|c| c.address.eq_ignore_ascii_case(address)) else { return false };
-            checks.remove(i)
+            let c = checks.remove(i);
+            self.inner.hid_set_rolled_back(&c, Reason::Cancelled);
+            c
         };
         self.inner.hid_roll_back(&c, Reason::Cancelled);
         true
@@ -1230,6 +1249,57 @@ mod tests {
         assert_eq!(load(&dir), [entry("00:11:22:33:44:55")]);
         assert!(check::load_unconfirmed(&dir).is_empty());
         assert!(service.hid_checks().is_empty());
+        drop(service);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A device whose countdown ends without input leaves the countdowns
+    /// and has its notice in one step, before it is removed: a reader in
+    /// between never sees neither. The user's own cancel leaves no notice.
+    #[test]
+    fn a_device_out_of_time_has_its_notice_as_it_leaves_the_countdown() {
+        let dir = std::env::temp_dir().join(format!("bc-hid-take-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let options = crate::ServiceOptions {
+            config_dir: dir.clone(),
+            hci_tcp: None,
+            capture: bt_host::HciCapture::new(),
+            afh: None,
+            usb: Default::default(),
+        };
+        let service = Service::new(options, tx);
+        let t0 = Instant::now();
+        let check = |a: u8| {
+            let addr = [0, 0x11, 0x22, 0x33, 0x44, a];
+            let mut c =
+                Check::new(addr, format!("00:11:22:33:44:{a:02X}"), "K".into(), None, Duration::from_secs(1), t0);
+            c.on_ready(hid_input::InputKind { keyboard: true, pointer: false }, t0);
+            c
+        };
+        service.inner.hid.checks.lock().unwrap().extend([check(0x55), check(0x66)]);
+        let no_input = |_: &[u8; 6]| None;
+
+        // Still counting down: both stay, no notice
+        let (done, left) = service.inner.hid_check_take(t0, &no_input);
+        assert_eq!((done.len(), left), (0, 2));
+        assert!(service.hid_rolled_back().is_none());
+
+        // Out of time: gone from the countdowns, the notice already there
+        // (hid_roll_back, which removes them, has not run)
+        let (done, left) = service.inner.hid_check_take(t0 + Duration::from_secs(1), &no_input);
+        assert_eq!((done.len(), left), (2, 0));
+        assert!(service.hid_checks().is_empty());
+        let notice = service.hid_rolled_back().expect("a notice as the device leaves the countdown");
+        assert_eq!(notice.reason, Reason::NoInput);
+        assert!(done.iter().all(|(_, v)| *v == Verdict::RollBack(Reason::NoInput)));
+
+        // Cancelled by the user: no notice of its own
+        service.hid_check_dismiss();
+        service.inner.hid.checks.lock().unwrap().push(check(0x77));
+        assert!(service.hid_check_cancel("00:11:22:33:44:77"));
+        assert!(service.hid_checks().is_empty());
+        assert!(service.hid_rolled_back().is_none());
         drop(service);
         let _ = std::fs::remove_dir_all(&dir);
     }

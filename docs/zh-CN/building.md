@@ -18,7 +18,7 @@ nav_order: 3
 
 ## 环境要求 {#requirements}
 
-- **Rust**（stable，1.90 或更高版本），通过 [rustup](https://rustup.rs/) 安装
+- **Rust**，通过 [rustup](https://rustup.rs/) 安装。首次构建时会自动安装本项目使用的版本（在 `rust-toolchain.toml` 中指定）
 - **Visual Studio 2022 或更高版本**（或其生成工具），并安装“使用 C++ 的桌面开发”工作负载，因为 C 库（BTstack、各编解码器）由 MSVC 编译
 - **Git**（用于子模块）
 - 用于 `build.ps1` / `build.bat` 的 **PowerShell 7**（`pwsh`，`winget install Microsoft.PowerShell`）
@@ -26,7 +26,6 @@ nav_order: 3
 - **ARM64 构建还需要**：
   - Visual Studio 组件“MSVC v143 - VS 2022 C++ ARM64 生成工具”
   - 在 x64 电脑上还需要“适用于 Windows 的 C++ Clang 编译器”。rustls 的 `ring` 用 clang 汇编其 ARM64 代码；`installer/build-release.ps1` 会自动找到 Visual Studio 的 clang。
-  - `rustup target add aarch64-pc-windows-msvc`
 
 ## 快速构建 {#quick-build}
 

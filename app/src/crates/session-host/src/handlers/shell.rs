@@ -218,6 +218,7 @@ mod tests {
         let model = |tooltip: &str| TrayModel {
             tooltip: tooltip.into(),
             items: vec![TrayItem::Item { id: "open".into(), label: "Open".into(), enabled: true }],
+            battery: None,
         };
         shell.handle(ToAgent::Tray { model: model("a") });
         shell.handle(ToAgent::Tray { model: model("b") });

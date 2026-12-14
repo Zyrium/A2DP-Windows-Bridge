@@ -33,6 +33,9 @@ pub struct WifiInterface {
     /// The 2.4 GHz channel (1-14) it is connected on; None when it is
     /// disconnected or on 5 GHz
     pub channel_24ghz: Option<u8>,
+    /// The channel number it is connected on, any band (no band: see
+    /// `connected_channel_24ghz`); None when disconnected
+    pub channel: Option<u32>,
 }
 
 /// What `survey` found; empty on a PC without Wi-Fi
@@ -134,6 +137,7 @@ pub fn survey() -> windows::core::Result<WifiSurvey> {
             description: crate::autostart::utf16_string(&intf.strInterfaceDescription),
             connected,
             channel_24ghz,
+            channel: number,
         });
     }
     tracing::debug!(
@@ -403,8 +407,12 @@ mod tests {
 
     #[test]
     fn connected_channels_come_from_connected_interfaces_only() {
-        let interface =
-            |connected, channel_24ghz| WifiInterface { description: String::new(), connected, channel_24ghz };
+        let interface = |connected, channel_24ghz: Option<u8>| WifiInterface {
+            description: String::new(),
+            connected,
+            channel_24ghz,
+            channel: channel_24ghz.map(u32::from),
+        };
         // Disconnected (2026-10-17 case), or connected on 5 GHz: nothing
         for intf in [interface(false, None), interface(true, None)] {
             let s = WifiSurvey { interfaces: vec![intf] };

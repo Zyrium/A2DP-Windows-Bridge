@@ -108,7 +108,7 @@ pub fn headset_mode(headset_mic: &str, developer: bool) -> HeadsetMode {
 
 /// The headset microphone's processing all off: the microphone as it comes
 pub const MIC_PROCESSING_OFF: MicProcessing =
-    MicProcessing { enabled: false, gain_db: 0, suppression: 0, gate_db: -80 };
+    MicProcessing { enabled: false, gain_db: 0, suppression: 0, gate_db: -80, compressor: 0 };
 
 pub fn new_profile() -> Profile {
     Profile {
@@ -119,6 +119,7 @@ pub fn new_profile() -> Profile {
         quality: "hq".into(),
         abr: false,
         lhdcv5_low_latency: false,
+        earbuds_low_latency: false,
         aptxad_source_timed: false,
         codec_fallback: true,
         codec_forced: false,
@@ -147,6 +148,8 @@ pub fn new_profile() -> Profile {
         hearing_aid_volume: -20,
         // LE Audio: LC3 unless LC3 LL is chosen (issue #86)
         le_low_latency: false,
+        le_game: false,
+        mic_gain_db: 0,
         le_preset: String::new(),
         le_call_preset: String::new(),
         le_call_game: false,
@@ -161,6 +164,7 @@ pub fn new_profile() -> Profile {
         mic_default_input: true,
         voice_codec: String::new(),
         mic_rate: 0,
+        le_mic_side: String::new(),
         mic_processing: MIC_PROCESSING_OFF,
         sbc_bitpool: 0,
         sbcxq_bitpool: 0,
@@ -264,7 +268,7 @@ pub fn hearing_aids_on(s: &Settings) -> bool {
 /// hearing aids only with hearing aids on.
 pub fn audio_entries(snap: &Snapshot) -> Vec<AudioEntry> {
     let listed = listed_devices(&snap.devices, le_audio_on(&snap.settings), hearing_aids_on(&snap.settings));
-    let mut listed = first_sides(listed, &snap.devices, &snap.settings, side_in_use(snap));
+    let mut listed = first_sides(listed, snap);
     if devices_by_name(&snap.settings) {
         listed.sort_by(|a, b| name_order((&a.name, &a.address), (&b.name, &b.address)));
     }
@@ -770,16 +774,13 @@ pub fn listed_devices(devices: &[Device], le_audio: bool, aids: bool) -> Vec<Dev
 
 /// Both modes (Settings.le_mode "both"): a device with both sides, listed
 /// as its LE Audio side by [`listed_devices`], shows the side it connects
-/// in first ([`first_le`]); the rest as listed
-pub fn first_sides(
-    listed: Vec<Device>,
-    devices: &[Device],
-    s: &Settings,
-    in_use: Option<(String, bool)>,
-) -> Vec<Device> {
-    if !dual_mode_on(s) {
+/// in first ([`starts_le`]); the rest as listed
+pub fn first_sides(listed: Vec<Device>, snap: &Snapshot) -> Vec<Device> {
+    if !dual_mode_on(&snap.settings) {
         return listed;
     }
+    let devices = &snap.devices;
+    let in_use = side_in_use(snap);
     listed
         .into_iter()
         .map(|d| {
@@ -787,7 +788,7 @@ pub fn first_sides(
             // before the one it connects in first
             let le = match &in_use {
                 Some((a, le)) if a.eq_ignore_ascii_case(&d.address) => *le,
-                _ => first_le(&device_modes(s, &d.address)),
+                _ => starts_le(snap, &d.address),
             };
             if !d.le_audio || d.hearing_aid || le {
                 return d;
@@ -819,6 +820,13 @@ pub fn side_in_use(snap: &Snapshot) -> Option<(String, bool)> {
 /// when it has none
 pub fn device_modes(s: &Settings, address: &str) -> DeviceModes {
     s.device_modes.get(&address.trim().to_uppercase()).cloned().unwrap_or_default()
+}
+
+/// Both modes: the device connects over LE Audio first, as the core does:
+/// as chosen ([`first_le`]), but over classic on an adapter known to have
+/// no LE Audio (the core then starts the classic side at once)
+pub fn starts_le(snap: &Snapshot, address: &str) -> bool {
+    snap.adapter.le_audio != Some(false) && first_le(&device_modes(&snap.settings, address))
 }
 
 /// Both modes: the device connects over LE Audio first (as the core's

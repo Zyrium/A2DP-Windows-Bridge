@@ -57,6 +57,12 @@ pub trait LeModule: Any {
     /// are up, HCI is not powered on yet.
     fn on_stack_init(&mut self, _ctx: &mut LeCtx<'_>) {}
 
+    /// HCI init read the adapter's address and its own LE bonds file is in
+    /// place (once per session, before any LE link). Until then the bond
+    /// store is a placeholder: data kept per bond is checked against the
+    /// bonds here, not in `on_stack_init`.
+    fn on_bonds_loaded(&mut self, _ctx: &mut LeCtx<'_>) {}
+
     /// Add the PC's GATT services of this profile; runs after
     /// `on_stack_init`, before att_server_init(). Services cannot be added
     /// later. Reads and writes of the characteristics added here come to

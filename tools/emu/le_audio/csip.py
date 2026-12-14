@@ -108,6 +108,9 @@ def add_arguments(parser):
                         help='sink S (default 1) denies the first N lock requests (another coordinator)')
     parser.add_argument('--csip-no-lock', action='store_true',
                         help='the CSIS has no Set Member Lock (it is optional)')
+    parser.add_argument('--csip-no-rsi', action='store_true',
+                        help='the sinks advertise no RSI (as a WF-1000XM6): a bonded member is known only '
+                             'by its resolved identity')
 
 
 def _set_size(args):
@@ -134,7 +137,8 @@ def configure_sink(sink, args):
                           set_member_rank=rank, deny_locks=deny)
     sink.device.add_service(service)
     rsi = csip.generate_rsi(DEFAULT_SIRK)
-    sink.adv_structures.append((AdvertisingData.RESOLVABLE_SET_IDENTIFIER, rsi))
+    if not args.csip_no_rsi:
+        sink.adv_structures.append((AdvertisingData.RESOLVABLE_SET_IDENTIFIER, rsi))
     sink.state['csip'] = dict(service=service, rank=rank, size=size, rsi=rsi)
 
 

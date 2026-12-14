@@ -54,7 +54,18 @@ pub struct DevOverrides {
     /// to the sink's and the MTU's maximum; LDAC climbs one quality step
     /// per second of a drained queue instead of libldac's 2 to 6 s
     pub abr_extended: bool,
+    /// The most ACL packets of the media link the controller may hold
+    /// before the next media packet is handed to it (1..=
+    /// [`CONTROLLER_MEDIA_MAX`]); 0 = whatever its buffers take. Packets
+    /// held back wait in the send queue, where the oldest are dropped
+    pub controller_media_max: u8,
+    /// Silence fill runs half a device period behind, so that the first
+    /// packet of audio after it does not repeat time the silence covered
+    pub silence_behind: bool,
 }
+
+/// The most [`DevOverrides::controller_media_max`] may be
+pub const CONTROLLER_MEDIA_MAX: u8 = 32;
 
 /// Range of [`DevOverrides::queue_max_wait_ms`] (ms)
 pub const QUEUE_WAIT_MIN: u32 = 50;
@@ -82,6 +93,8 @@ static CURRENT: RwLock<DevOverrides> = RwLock::new(DevOverrides {
     keep_bitrate_on_slow_link: false,
     auto_mic_tick_poll: false,
     abr_extended: false,
+    controller_media_max: 0,
+    silence_behind: false,
 });
 
 /// The overrides in force

@@ -38,6 +38,8 @@ static TRANSFORM: AtomicU8 = AtomicU8::new(0);
 static KEEP_UNTIL_US: AtomicU64 = AtomicU64::new(0);
 static INPUT: Mutex<Ring> = Mutex::new(Ring::new());
 static OUTPUT: Mutex<Ring> = Mutex::new(Ring::new());
+/// The headset microphone (crate::mic_monitor's tap)
+static MIC: Mutex<Ring> = Mutex::new(Ring::new());
 /// The last delay found and when (µs): it is looked for once a second
 static DELAY: Mutex<(u64, Option<analysis::Delay>)> = Mutex::new((0, None));
 
@@ -152,13 +154,15 @@ fn keeping() -> bool {
 /// its own copies the round only then)
 pub fn active() -> bool {
     let bits = TRANSFORM.load(Ordering::Relaxed);
-    (bits & ON != 0 && bits != ON) || keeping()
+    (bits & ON != 0 && bits != ON) || keeping() || crate::mic_monitor::mixing()
 }
 
 /// One round of captured audio (interleaved, `in_ch` channels of `t`, at
 /// `rate`): through the options when they are on (front left and right),
 /// kept as the input when the window asks
 pub fn process(raw: &mut [u8], t: SampleType, in_ch: usize, rate: u32) {
+    // The headset microphone's monitor first: it is part of what plays
+    crate::mic_monitor::mix_into(raw, t, in_ch, rate);
     let bits = TRANSFORM.load(Ordering::Relaxed);
     let keep = keeping();
     if (bits & ON == 0 || bits == ON) && !keep {
@@ -188,6 +192,8 @@ pub enum Side {
     Input,
     /// What the recorder hears
     Output,
+    /// The headset microphone
+    Mic,
 }
 
 /// Keeps frames for the window from a thread that must not wait (the
@@ -214,6 +220,7 @@ impl Keeper {
         let ring = match self.side {
             Side::Input => &INPUT,
             Side::Output => &OUTPUT,
+            Side::Mic => &MIC,
         };
         let Ok(mut m) = ring.try_lock() else {
             // At most a ring's worth waits
@@ -299,6 +306,9 @@ fn write(f: &mut [u8], c: usize, t: SampleType, v: f32) {
 pub struct Analysis {
     pub input: Option<Spectrum>,
     pub output: Option<Spectrum>,
+    /// The headset microphone's, on the same grid (its bands above half its
+    /// rate at the floor)
+    pub mic: Option<Spectrum>,
     pub delay: Option<analysis::Delay>,
 }
 
@@ -333,7 +343,13 @@ pub fn analyse(bands: usize, fft_len: usize) -> Analysis {
         }
         d.1
     };
-    let high = f64::from(input.map_or(0, |i| i.0).max(output.as_ref().map_or(0, |o| o.rate))) / 2.0;
+    let mic = {
+        let m = MIC.lock().unwrap_or_else(|e| e.into_inner());
+        m.fresh(now).then(|| m.copy(n))
+    };
+    let high = f64::from(
+        input.map_or(0, |i| i.0).max(output.as_ref().map_or(0, |o| o.rate)).max(mic.as_ref().map_or(0, |m| m.rate)),
+    ) / 2.0;
     // The input as it was `delay` before the output's newest frame
     let input = input.map(|(rate, at_us, _)| {
         let skip = match (&output, delay) {
@@ -352,7 +368,8 @@ pub fn analyse(bands: usize, fft_len: usize) -> Analysis {
         spectrum(rate, &frames, bands, high)
     });
     let output = output.map(|o| spectrum(o.rate, &o.frames, bands, high));
-    Analysis { input, output, delay }
+    let mic = mic.map(|m| spectrum(m.rate, &m.frames, bands, high));
+    Analysis { input, output, mic, delay }
 }
 
 #[cfg(test)]

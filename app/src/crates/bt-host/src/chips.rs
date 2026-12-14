@@ -81,6 +81,8 @@ pub static OEM_TABLE: &[OemChipMapping] = &[
     OemChipMapping { vid: 0x37AD, pid: 0x0600, realtek_pid: 0x8771 },
     // Generic RTL8761B dongles (issues #66, #86: rtl8761bu firmware)
     OemChipMapping { vid: 0x0BDA, pid: 0xA729, realtek_pid: 0x8771 },
+    // The same kind of dongle under 0BDA:A728 (issue #808: RTL8761B ROM in the probe)
+    OemChipMapping { vid: 0x0BDA, pid: 0xA728, realtek_pid: 0x8771 },
     // Realtek's Windows drivers (RtkBtFilter2 18.4021 to 246.4050: its USB ID
     // to chip table; older RtkBtfilter 1.4 to 1.10: its PidVid list): the
     // IDs of the chips above that BTstack's table does not hold
@@ -839,12 +841,14 @@ pub fn company_name(company_id: u16) -> Option<&'static str> {
         0x0000 => "Ericsson",
         0x0002 => "Intel",
         0x0006 => "Microsoft",
+        0x0008 => "Motorola",
         0x000A => "Qualcomm (CSR)",
         0x000D => "Texas Instruments",
         0x000F => "Broadcom",
         0x001D => "Qualcomm",
         0x0025 => "NXP",
         0x0030 => "STMicroelectronics",
+        0x003A => "Panasonic (Technics)",
         0x0045 => "Atheros",
         0x0046 => "MediaTek",
         0x0048 => "Marvell",
@@ -856,6 +860,7 @@ pub fn company_name(company_id: u16) -> Option<&'static str> {
         0x0061 => "RDA Microelectronics",
         0x0067 => "GN Audio",
         0x0075 => "Samsung",
+        0x0076 => "Creative",
         0x0082 => "DSEA (Sennheiser)",
         0x0094 => "Airoha",
         0x009E => "Bose",
@@ -871,31 +876,56 @@ pub fn company_name(company_id: u16) -> Option<&'static str> {
         0x012D => "Sony",
         0x0131 => "Cypress",
         0x0009 => "Infineon",
+        0x014F => "Bowers & Wilkins",
+        0x018E => "Google",
         0x01EC => "Spreadtrum (Unisoc)",
         0x0211 => "Telink",
         0x027D => "Huawei",
+        0x0282 => "Sonova (Sennheiser)",
         0x02B0 => "Bestechnic (BES)",
+        0x02C5 => "Lenovo",
         0x02E5 => "Espressif",
         0x02FF => "Silicon Labs",
         0x038F => "Xiaomi",
         0x03E0 => "Actions",
         0x0494 => "Sennheiser",
+        0x04A5 => "FiiO",
         0x04F7 => "Goodix",
+        0x0531 => "D&M (Denon)",
         0x05D6 => "Zhuhai Jieli",
         0x05F0 => "Beken",
         0x0618 => "Audio-Technica",
         0x0642 => "Bluetrum",
+        0x065A => "Marshall",
         0x06AC => "Ingchips",
+        0x072F => "OnePlus",
         0x073F => "Unisoc",
+        0x076E => "WuQi",
         0x079A => "OPPO",
+        0x07C9 => "Skullcandy",
+        0x07E0 => "Edifier",
         0x07E3 => "Airoha",
+        0x0837 => "vivo",
+        0x08A4 => "realme",
         0x08E7 => "Barrot",
+        0x0942 => "Transsion",
+        0x09C6 => "Honor",
+        0x0A2A => "Yamaha",
         0x0A76 => "Synaptics",
+        0x0A80 => "Cleer",
         0x0AC2 => "RealMega",
+        0x0B9E => "Cambridge Audio",
         0x0C1B => "Rockchip",
         0x0C85 => "Amlogic",
+        0x0CAC => "Shokz",
         0x0CC2 => "Anker",
         0x0CCB => "Nothing",
+        0x0D10 => "JVC Kenwood",
+        0x0D72 => "EarFun",
+        0x0D81 => "Beyerdynamic",
+        0x0E66 => "Baseus",
+        0x0E7C => "final",
+        0x0FA6 => "UGREEN",
         _ => return None,
     })
 }
@@ -906,18 +936,23 @@ pub fn company_name(company_id: u16) -> Option<&'static str> {
 /// "0x1234:0x5678"
 pub fn display_name(vid: u16, pid: u16, realtek_pid: Option<u16>, vendor: ChipVendor) -> String {
     if let Some(chip) = realtek_pid.and_then(realtek_chip_name) {
-        return format!("{chip} (0x{vid:04X}:0x{pid:04X})");
+        return chip_display_name(chip, vid, pid);
     }
     if vendor == ChipVendor::Realtek
         && let Some((chip, _)) = crate::realtek_btnic::chip(vid, pid)
     {
-        return format!("{chip} (0x{vid:04X}:0x{pid:04X})");
+        return chip_display_name(chip, vid, pid);
     }
     if vendor != ChipVendor::Unknown && vendor != ChipVendor::Realtek {
         let tag = chip_support_tag(vendor, vid, pid).map(|t| format!(" [{t}]")).unwrap_or_default();
         return format!("{} (0x{vid:04X}:0x{pid:04X}){tag}", vendor.name());
     }
     format!("0x{vid:04X}:0x{pid:04X}")
+}
+
+/// The adapter's name in the list for a known chip: "RTL8852BD (0x1234:0x5678)"
+pub fn chip_display_name(chip: &str, vid: u16, pid: u16) -> String {
+    format!("{chip} (0x{vid:04X}:0x{pid:04X})")
 }
 
 /// True if the chip setting is Auto

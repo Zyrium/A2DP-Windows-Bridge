@@ -49,7 +49,7 @@ v1 veya 2.0.x (A2DP Windows Bridge) sürümünden mi yükseltiyorsunuz? Kurulum 
 USB Bluetooth bağdaştırıcısını takın ve BlueCaster'ı başlatın. **Kurulum sihirbazı**, dört adımda ilk bağlantınızı kurmanızı sağlar.
 
 - Henüz ses cihazı yoksa veya WinUSB atanmış bir bağdaştırıcı yoksa sihirbaz açılır.
-- **Daha sonra kur** kalan adımları atlar. Sihirbazı yeniden açmak için **Ayarlar > Kurulumu başlat** seçeneğini kullanın.
+- **Daha sonra kur** kalan adımları atlar. Sihirbazı yeniden açmak için **Ayarlar > Gelişmiş > Kurulumu başlat** seçeneğini kullanın.
 
 ### 1. Bağdaştırıcıyı seçin
 
@@ -100,7 +100,7 @@ Sihirbazdaki **Bu bağdaştırıcıyı kur** düğmesi bu işlemi sizin için ya
 
 1. **Bağdaştırıcılar** ekranını açın.
 2. **WinUSB sürücüsüyle değiştir** düğmesine tıklayın ve yönetici izni istemini onaylayın.
-3. Sürücü satırında artık **WinUSB sürücüsü** yazar.
+3. Sürücü satırında artık **WinUSB** yazar.
 
 Sürücü satırında **Yeniden takın veya Windows'u yeniden başlatın** yazıyorsa bağdaştırıcıyı çıkarıp yeniden takın (yerleşik bağdaştırıcıda Windows'u yeniden başlatın). Bu yapılana kadar bağlantı `failed to initialize WinUSB (error 50)` hatasıyla başarısız olur.
 

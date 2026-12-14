@@ -170,6 +170,7 @@ mod tests {
         ClientMessage::export_all(&cfg).unwrap();
         ServerMessage::export_all(&cfg).unwrap();
         LinkSample::export_all(&cfg).unwrap();
+        SinkSample::export_all(&cfg).unwrap();
         AudioDevice::export_all(&cfg).unwrap();
         AudioApp::export_all(&cfg).unwrap();
         MixerApp::export_all(&cfg).unwrap();
@@ -185,9 +186,12 @@ mod tests {
         MeasureAnalysis::export_all(&cfg).unwrap();
         MeasureRecorder::export_all(&cfg).unwrap();
         MeasureSecondOutput::export_all(&cfg).unwrap();
+        MeasureMic::export_all(&cfg).unwrap();
+        MeasureMicFrames::export_all(&cfg).unwrap();
         DiagInfoParams::export_all(&cfg).unwrap();
         SettingsApplied::export_all(&cfg).unwrap();
         DiagBundle::export_all(&cfg).unwrap();
+        BackupInfo::export_all(&cfg).unwrap();
         DiagBundleParams::export_all(&cfg).unwrap();
         ProbeResult::export_all(&cfg).unwrap();
         ScriptCheck::export_all(&cfg).unwrap();

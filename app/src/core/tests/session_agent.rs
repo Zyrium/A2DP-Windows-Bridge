@@ -166,7 +166,8 @@ fn the_core_starts_its_agent_and_a_new_one_after_a_kill() {
     let host = RemoteHost::new(hub.clone());
     let info = hub.wait_agent(WAIT).expect("the hub starts an agent");
     // Two captures at once: the stream's and a microphone uplink's
-    let opts = |rate| CaptureOptions { preferred_rate: Some(rate), fill_silence: false, raw: false };
+    let opts =
+        |rate| CaptureOptions { preferred_rate: Some(rate), fill_silence: false, raw: false, silence_behind: false };
     let music = host.open_capture(&Source::TestTone, &opts(48_000)).unwrap();
     let voice = host.open_capture(&Source::TestTone, &opts(16_000)).unwrap();
     let (m, v) = (Arc::new(Mutex::new(Counted::default())), Arc::new(Mutex::new(Counted::default())));
@@ -429,6 +430,7 @@ fn a_test_agent_keeps_run_values_in_memory_and_runs_nothing_elevated() {
     let model = TrayModel {
         tooltip: "BlueCaster".into(),
         items: vec![TrayItem::Item { id: "exit".into(), label: "Exit".into(), enabled: true }],
+        battery: None,
     };
     assert!(host.show_tray(&model));
     wait_for("the test tray's model", || {

@@ -67,6 +67,11 @@ pub struct CigParams {
     pub max_transport_latency_p_to_c: u16,
     /// 1..=4 (MAX_NR_CIS)
     pub cis: Vec<CisParams>,
+    /// A Game Mode CIG (5 or 6.25 ms SDU interval): LE Set CIG Parameters
+    /// Test with this NSE and flush timeout C->P (0: BTstack's defaults, 2
+    /// and 1); both 0: LE Set CIG Parameters
+    pub test_nse: u8,
+    pub test_ft: u8,
 }
 
 /// Broadcasts (advertising set + BIG) the shim holds at once
@@ -852,8 +857,10 @@ impl Stack {
             })
             .collect();
         // SAFETY: on the BTstack thread after le_init; cis has num_cis
-        // entries, copied by the shim.
+        // entries, copied by the shim. The test values stay until the next
+        // CIG (hci.c reads them when it sends the command).
         let status = unsafe {
+            ffi::bluecaster_set_cig_test(params.test_nse, params.test_ft);
             ffi::bluecaster_cig_create(
                 params.cig_id,
                 params.sdu_interval_c_to_p,

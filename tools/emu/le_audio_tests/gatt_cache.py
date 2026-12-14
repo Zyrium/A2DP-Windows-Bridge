@@ -28,6 +28,11 @@ CASES = [
     Case('gatt-cache-no-hash-changed', 'stereo', STEREO,
          sink_args=['--empty-db-hash', '--gatt-change', '--drop-link-after', '3'],
          tags=('gatt_cache',), streams=2, lossy=True, duration=20, min_audio=0.35),
+    # The sink answers no ATT request after encryption (issue #811): the
+    # connect times out, and the log names the request it waited for
+    Case('gatt-silent', 'stereo', r'.*', sink_args=['--silent-gatt'],
+         expect_error=r'LE Audio: \S+: the connection setup stopped at the GATT services '
+                      r'\(Database Hash or discovery\); GATT discovery of the primary services \(sent, no answer\)'),
 ]
 
 

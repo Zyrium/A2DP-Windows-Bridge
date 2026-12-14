@@ -249,7 +249,7 @@ impl IsoInterface {
         let writer = {
             let (stop, counters) = (stop.clone(), counters.clone());
             std::thread::Builder::new().name("usb-iso-out".into()).spawn(move || {
-                let _priority = crate::acl_out_priority();
+                let _priority = crate::thread_priority("USB ISO writer");
                 write_loop(&mut out, out_rx, &stop, &counters)
             })
         };

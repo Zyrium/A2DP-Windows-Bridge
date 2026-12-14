@@ -84,10 +84,10 @@ pub(crate) fn apply(level: u8, silenced: bool) {
 }
 
 /// The Windows device whose volume a broadcast of `source` follows; None:
-/// the test tone and recording devices have none
+/// the test tone, recording devices and the received audio have none
 pub fn endpoint_for(source: &SourceRequest) -> Option<EndpointChoice> {
     match source {
-        SourceRequest::InputDevice { .. } => None,
+        SourceRequest::InputDevice { .. } | SourceRequest::Received | SourceRequest::PcLink => None,
         _ => EndpointChoice::for_stream(&VolumeSync::Auto, source),
     }
 }

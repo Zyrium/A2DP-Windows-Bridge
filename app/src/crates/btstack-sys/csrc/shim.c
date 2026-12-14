@@ -36,6 +36,7 @@
 #include "hci_event.h"
 #include "hci_transport.h"
 #include "l2cap.h"
+#include "classic/a2dp_sink.h"
 #include "classic/a2dp_source.h"
 #include "classic/avdtp.h"
 #include "classic/avdtp_sink.h"
@@ -352,6 +353,7 @@ enum {
     SOURCE_HID = 15,
     SOURCE_L2CAP_CBM = 16,
     SOURCE_L2CAP_CLASSIC = 17,
+    SOURCE_SINK_MEDIA = 18,
 };
 
 /* A keyboard being added that may ask for a passkey (bluecaster_hid_pairing_target) */
@@ -397,7 +399,12 @@ void bluecaster_add_hci_event_handler(void) {
     hci_add_event_handler(&hci_event_registration);
 }
 
+static void sink_reset(void);
+static void source_endpoints_reset(void);
+
 void bluecaster_a2dp_source_init(void) {
+    sink_reset();
+    source_endpoints_reset();
     a2dp_source_init();
     a2dp_source_register_packet_handler(&handler_a2dp);
     /* No sink SEPs are registered, so the AVDTP sink callback only gets the
@@ -808,11 +815,12 @@ static bd_addr_t sdp_services_addr;
 /* Own buffers: the SDP client reads them while the query runs */
 static const uint8_t sdp_services_pattern[] = {0x35, 0x03, 0x19, 0x01, 0x00};
 static const uint8_t sdp_services_device_id_pattern[] = {0x35, 0x03, 0x19, 0x12, 0x00};
-/* Service class list, service name, and the Device ID record's vendor id,
- * product id and vendor id source (other records use these ids for other
- * things: read only where the class is PnP Information) */
-static const uint8_t sdp_services_attributes[] = {0x35, 0x0F, 0x09, 0x00, 0x01, 0x09, 0x01, 0x00, 0x09,
-                                                  0x02, 0x01, 0x09, 0x02, 0x02, 0x09, 0x02, 0x05};
+/* Service class list, protocol descriptor list (its RFCOMM channel),
+ * service name, and the Device ID record's vendor id, product id and vendor
+ * id source (other records use these ids for other things: read only where
+ * the class is PnP Information) */
+static const uint8_t sdp_services_attributes[] = {0x35, 0x12, 0x09, 0x00, 0x01, 0x09, 0x00, 0x04, 0x09, 0x01,
+                                                  0x00, 0x09, 0x02, 0x01, 0x09, 0x02, 0x02, 0x09, 0x02, 0x05};
 
 static void sdp_services_start(void *context);
 
@@ -924,6 +932,14 @@ void bluecaster_gap_setup(uint32_t class_of_device, uint16_t page_timeout, const
 static uint8_t sdp_a2dp_source_service[150];
 static uint8_t sdp_avrcp_controller_service[200];
 static uint8_t sdp_avrcp_target_service[200];
+static uint32_t sdp_avrcp_target_handle;
+
+static void sdp_register_avrcp_target(uint16_t target_features) {
+    memset(sdp_avrcp_target_service, 0, sizeof(sdp_avrcp_target_service));
+    sdp_avrcp_target_handle = sdp_create_service_record_handle();
+    avrcp_target_create_sdp_record(sdp_avrcp_target_service, sdp_avrcp_target_handle, target_features, NULL, NULL);
+    sdp_register_service(sdp_avrcp_target_service);
+}
 
 void bluecaster_sdp_register_records(uint16_t controller_features, uint16_t target_features) {
     memset(sdp_a2dp_source_service, 0, sizeof(sdp_a2dp_source_service));
@@ -936,10 +952,14 @@ void bluecaster_sdp_register_records(uint16_t controller_features, uint16_t targ
                                        controller_features, NULL, NULL);
     sdp_register_service(sdp_avrcp_controller_service);
 
-    memset(sdp_avrcp_target_service, 0, sizeof(sdp_avrcp_target_service));
-    avrcp_target_create_sdp_record(sdp_avrcp_target_service, sdp_create_service_record_handle(),
-                                   target_features, NULL, NULL);
-    sdp_register_service(sdp_avrcp_target_service);
+    sdp_register_avrcp_target(target_features);
+}
+
+/* The AVRCP target record again with other supported features (the A2DP
+ * sink tool adds category 2, where a phone sends its absolute volume) */
+void bluecaster_sdp_avrcp_target_features(uint16_t target_features) {
+    if (sdp_avrcp_target_handle != 0) sdp_unregister_service(sdp_avrcp_target_handle);
+    sdp_register_avrcp_target(target_features);
 }
 
 #define BLUECASTER_MAX_ENDPOINTS MAX_NR_AVDTP_STREAM_ENDPOINTS
@@ -947,6 +967,15 @@ void bluecaster_sdp_register_records(uint16_t controller_features, uint16_t targ
 #define BLUECASTER_CODEC_INFO_MAX 40
 static uint8_t endpoint_caps[BLUECASTER_MAX_ENDPOINTS][BLUECASTER_CODEC_INFO_MAX];
 static uint8_t endpoint_config[BLUECASTER_MAX_ENDPOINTS][BLUECASTER_CODEC_INFO_MAX];
+/* The source endpoints created in this stack, by slot, and whether each is
+ * in BTstack's list (bluecaster_source_endpoint_listed) */
+static avdtp_stream_endpoint_t *source_endpoints[BLUECASTER_MAX_ENDPOINTS];
+static uint8_t source_endpoint_listed[BLUECASTER_MAX_ENDPOINTS];
+
+static void source_endpoints_reset(void) {
+    memset(source_endpoints, 0, sizeof(source_endpoints));
+    memset(source_endpoint_listed, 0, sizeof(source_endpoint_listed));
+}
 
 /* Returns the local SEID, 0 on failure */
 uint8_t bluecaster_create_stream_endpoint(int slot, uint8_t media_codec_type, const uint8_t *caps, uint16_t caps_len,
@@ -962,7 +991,200 @@ uint8_t bluecaster_create_stream_endpoint(int slot, uint8_t media_codec_type, co
     /* Delay Reporting: a sink that lists it sends its playout delay
        (A2DP_SUBEVENT_SIGNALING_DELAY_REPORT) once the stream is configured */
     avdtp_source_register_delay_reporting_category(avdtp_local_seid(ep));
+    source_endpoints[slot] = ep;
+    source_endpoint_listed[slot] = 1;
     return avdtp_local_seid(ep);
+}
+
+/* More headphones (developer mode): the source endpoint in `slot` in
+ * BTstack's list (a remote's DISCOVER sees it, and it can be configured) or
+ * out of it. A further headphone's endpoints are listed only while that
+ * headphone uses one, so the first headphone never finds them. One that an
+ * AVDTP connection uses stays listed. Returns whether it is listed now. */
+int bluecaster_source_endpoint_listed(int slot, int listed) {
+    if (slot < 0 || slot >= BLUECASTER_MAX_ENDPOINTS) return 0;
+    avdtp_stream_endpoint_t *ep = source_endpoints[slot];
+    if (ep == NULL) return 0;
+    listed = listed ? 1 : 0;
+    if (listed == source_endpoint_listed[slot]) return listed;
+    if (listed) {
+        ep->sep.in_use = 0;
+        ep->state = AVDTP_STREAM_ENDPOINT_IDLE;
+        ep->connection = NULL;
+        btstack_linked_list_add(avdtp_get_stream_endpoints(), (btstack_linked_item_t *)ep);
+    } else {
+        if (ep->connection != NULL) return 1;
+        btstack_linked_list_remove(avdtp_get_stream_endpoints(), (btstack_linked_item_t *)ep);
+    }
+    source_endpoint_listed[slot] = (uint8_t)listed;
+    return listed;
+}
+
+/* ======================================================================== */
+/* A2DP sink (developer tool): stream endpoints, SDP record, media          */
+/* ======================================================================== */
+
+/* The sink's stream endpoints, created once per stack and taken out of
+ * BTstack's list while the tool is off. BTstack numbers each new endpoint
+ * with the next SEID and never reuses one, so creating them anew at each
+ * switch would run past SEID 62 after a few. */
+static avdtp_stream_endpoint_t *sink_endpoints[BLUECASTER_MAX_ENDPOINTS];
+/* Each one in BTstack's list (DISCOVER lists it) or out of it: the tool
+ * offers only the codecs chosen */
+static uint8_t sink_endpoint_listed[BLUECASTER_MAX_ENDPOINTS];
+static uint8_t sdp_a2dp_sink_service[150];
+static uint32_t sdp_a2dp_sink_handle;
+
+static int sink_tool_on;
+
+static void sink_reset(void) {
+    sink_tool_on = 0;
+    memset(sink_endpoints, 0, sizeof(sink_endpoints));
+    memset(sink_endpoint_listed, 0, sizeof(sink_endpoint_listed));
+    sdp_a2dp_sink_handle = 0;
+    sdp_avrcp_target_handle = 0;
+}
+
+static void handler_sink_media(uint8_t local_seid, uint8_t *packet, uint16_t size) {
+    bluecaster_rs_on_packet(SOURCE_SINK_MEDIA, L2CAP_DATA_PACKET, local_seid, packet, size);
+}
+
+/* A remote's SET_CONFIGURATION of a sink endpoint. BTstack copies the
+ * configuration (and emits its event) only when it is exactly as long as
+ * the endpoint's configuration buffer; codecs with more than one length
+ * (aptX LL: 8 or 17 bytes) would be taken without it. The length offered
+ * is taken here, up to the buffer's size. A vendor codec must be the
+ * endpoint's own (vendor and codec ID). */
+static uint8_t sink_config_validator(const avdtp_stream_endpoint_t *ep, const uint8_t *event, uint16_t size) {
+    uint16_t len;
+    if (size < 3) return AVDTP_ERROR_CODE_UNSUPPORTED_CONFIGURATION;
+    switch (event[2]) {
+        case AVDTP_SUBEVENT_SIGNALING_MEDIA_CODEC_SBC_CONFIGURATION:
+            if (ep->sep.capabilities.media_codec.media_codec_type != AVDTP_CODEC_SBC)
+                return AVDTP_ERROR_CODE_UNSUPPORTED_CONFIGURATION;
+            len = 4;
+            break;
+        case AVDTP_SUBEVENT_SIGNALING_MEDIA_CODEC_MPEG_AAC_CONFIGURATION:
+            if (ep->sep.capabilities.media_codec.media_codec_type != AVDTP_CODEC_MPEG_2_4_AAC)
+                return AVDTP_ERROR_CODE_UNSUPPORTED_CONFIGURATION;
+            len = 6;
+            break;
+        case AVDTP_SUBEVENT_SIGNALING_MEDIA_CODEC_OTHER_CONFIGURATION: {
+            /* 1211112LV: the codec information from byte 13 */
+            if (size < 13) return AVDTP_ERROR_CODE_UNSUPPORTED_CONFIGURATION;
+            len = little_endian_read_16(event, 11);
+            const uint8_t *caps = ep->sep.capabilities.media_codec.media_codec_information;
+            if (len < 6 || size < 13 + len || caps == NULL ||
+                ep->sep.capabilities.media_codec.media_codec_information_len < 6 ||
+                memcmp(caps, &event[13], 6) != 0) {
+                return AVDTP_ERROR_CODE_UNSUPPORTED_CONFIGURATION;
+            }
+            break;
+        }
+        default:
+            return AVDTP_ERROR_CODE_UNSUPPORTED_CONFIGURATION;
+    }
+    if (len > BLUECASTER_CODEC_INFO_MAX) return AVDTP_ERROR_CODE_UNSUPPORTED_CONFIGURATION;
+    ((avdtp_stream_endpoint_t *)ep)->media_codec_configuration_len = len;
+    return 0;
+}
+
+/* A sink endpoint in slot (after the source's), created at its first use
+ * in this stack and listed again afterwards. Returns the local SEID, 0 on
+ * failure. */
+uint8_t bluecaster_sink_endpoint(int slot, uint8_t media_codec_type, const uint8_t *caps, uint16_t caps_len) {
+    if (slot < 0 || slot >= BLUECASTER_MAX_ENDPOINTS || caps_len > BLUECASTER_CODEC_INFO_MAX) return 0;
+    avdtp_stream_endpoint_t *ep = sink_endpoints[slot];
+    if (ep != NULL) return avdtp_local_seid(ep);
+    memcpy(endpoint_caps[slot], caps, caps_len);
+    memset(endpoint_config[slot], 0, sizeof(endpoint_config[slot]));
+    ep = avdtp_sink_create_stream_endpoint(AVDTP_SINK, AVDTP_AUDIO);
+    if (!ep) return 0;
+    uint8_t seid = avdtp_local_seid(ep);
+    avdtp_sink_register_media_transport_category(seid);
+    avdtp_sink_register_media_codec_category(seid, AVDTP_AUDIO, (avdtp_media_codec_type_t)media_codec_type,
+                                             endpoint_caps[slot], caps_len);
+    ep->media_codec_configuration_info = endpoint_config[slot];
+    ep->media_codec_configuration_len = caps_len; /* sink_config_validator sets the one offered */
+    sink_endpoints[slot] = ep;
+    sink_endpoint_listed[slot] = 1;
+    return seid;
+}
+
+/* The sink endpoint in slot in BTstack's list (DISCOVER lists it) or out of
+ * it. Out only while no AVDTP connection uses it. */
+void bluecaster_sink_endpoint_listed(int slot, int listed) {
+    if (slot < 0 || slot >= BLUECASTER_MAX_ENDPOINTS) return;
+    avdtp_stream_endpoint_t *ep = sink_endpoints[slot];
+    listed = listed ? 1 : 0;
+    if (ep == NULL || listed == sink_endpoint_listed[slot]) return;
+    if (listed) {
+        ep->sep.in_use = 0;
+        ep->state = AVDTP_STREAM_ENDPOINT_IDLE;
+        ep->connection = NULL;
+        btstack_linked_list_add(avdtp_get_stream_endpoints(), (btstack_linked_item_t *)ep);
+    } else {
+        btstack_linked_list_remove(avdtp_get_stream_endpoints(), (btstack_linked_item_t *)ep);
+    }
+    sink_endpoint_listed[slot] = (uint8_t)listed;
+}
+
+/* The A2DP sink tool is on: devices may open an AVDTP connection beside an
+ * open one (the patched avdtp.c asks bluecaster_avdtp_incoming_allowed) */
+void bluecaster_sink_set_on(int on) {
+    sink_tool_on = on ? 1 : 0;
+}
+
+/* For the patched a2dp.c: no SEP discovery of the source role on a connection
+ * a device opened while the tool is on */
+int bluecaster_sink_tool_on(void) {
+    return sink_tool_on;
+}
+
+/* An incoming AVDTP signaling connection: always for a device that has one
+ * already or when none is open; another one only while the tool is on */
+int bluecaster_avdtp_incoming_allowed(int have_connection) {
+    if (have_connection || sink_tool_on) return 1;
+    return btstack_linked_list_count(avdtp_get_connections()) == 0;
+}
+
+/* The media handler and the configuration check of the sink endpoints:
+ * set at the tool's first start in a stack (no sink endpoint before) */
+void bluecaster_sink_init(void) {
+    avdtp_sink_register_media_handler(&handler_sink_media);
+    avdtp_sink_register_media_config_validator(&sink_config_validator);
+}
+
+/* The A2DP sink SDP record (headphone, speaker) while the tool is on */
+void bluecaster_sdp_a2dp_sink_record(int on) {
+    if (on && sdp_a2dp_sink_handle == 0) {
+        memset(sdp_a2dp_sink_service, 0, sizeof(sdp_a2dp_sink_service));
+        sdp_a2dp_sink_handle = sdp_create_service_record_handle();
+        a2dp_sink_create_sdp_record(sdp_a2dp_sink_service, sdp_a2dp_sink_handle,
+                                    AVDTP_SINK_FEATURE_MASK_HEADPHONE | AVDTP_SINK_FEATURE_MASK_SPEAKER, NULL, NULL);
+        sdp_register_service(sdp_a2dp_sink_service);
+    } else if (!on && sdp_a2dp_sink_handle != 0) {
+        sdp_unregister_service(sdp_a2dp_sink_handle);
+        sdp_a2dp_sink_handle = 0;
+    }
+}
+
+/* Inquiry scan on or off (page scan stays as L2CAP set it), and the class
+ * of device sent to the controller */
+void bluecaster_gap_discoverable(int on) {
+    gap_discoverable_control(on ? 1 : 0);
+}
+
+void bluecaster_gap_class_of_device(uint32_t class_of_device) {
+    gap_set_class_of_device(class_of_device);
+}
+
+uint8_t bluecaster_avdtp_disconnect(uint16_t avdtp_cid) {
+    return avdtp_disconnect(avdtp_cid);
+}
+
+uint8_t bluecaster_avrcp_target_volume_changed(uint16_t avrcp_cid, uint8_t volume) {
+    return avrcp_target_volume_changed(avrcp_cid, volume);
 }
 
 /* ======================================================================== */
@@ -1053,6 +1275,14 @@ int bluecaster_avdtp_state_for_cid(uint16_t avdtp_cid) {
     return avdtp_state(avdtp_get_connection_for_avdtp_cid(avdtp_cid));
 }
 
+/* The answer to a query of ours (SEP discovery, capabilities) is still
+ * awaited on this AVDTP connection: BTstack takes the answer to a stream
+ * command sent meanwhile for that one, and drops it */
+int bluecaster_avdtp_query_pending(uint16_t avdtp_cid) {
+    const avdtp_connection_t *c = avdtp_get_connection_for_avdtp_cid(avdtp_cid);
+    return c != NULL && c->initiator_connection_state == AVDTP_SIGNALING_CONNECTION_INITIATOR_W4_ANSWER;
+}
+
 /* ======================================================================== */
 /* HCI commands                                                             */
 /* ======================================================================== */
@@ -1086,6 +1316,14 @@ uint8_t bluecaster_cmd_read_clock(uint16_t con_handle) {
 
 uint8_t bluecaster_cmd_read_link_quality(uint16_t con_handle) {
     return hci_send_cmd(&hci_read_link_quality, con_handle);
+}
+
+/* HCI LE Read ISO Link Quality (not in BTstack's table): the controller's
+   counters of a CIS (unacked, flushed, retransmitted packets and more) */
+static const hci_cmd_t cmd_le_read_iso_link_quality = {0x2075, "H"};
+
+uint8_t bluecaster_cmd_le_read_iso_link_quality(uint16_t cis_handle) {
+    return hci_send_cmd(&cmd_le_read_iso_link_quality, cis_handle);
 }
 
 uint8_t bluecaster_cmd_read_remote_version(uint16_t con_handle) {
@@ -1719,6 +1957,16 @@ typedef struct {
     uint16_t max_sdu_c_to_p;
     uint16_t max_sdu_p_to_c;
 } bluecaster_cis_params_t;
+
+/* hci.c (BlueCaster's change): LE Set CIG Parameters Test for a Game Mode
+   CIG with this NSE and FT C->P; 0 and 0: LE Set CIG Parameters */
+extern uint8_t bluecaster_cig_test_nse;
+extern uint8_t bluecaster_cig_test_ft;
+
+void bluecaster_set_cig_test(uint8_t nse, uint8_t ft) {
+    bluecaster_cig_test_nse = nse;
+    bluecaster_cig_test_ft = ft;
+}
 
 uint8_t bluecaster_cig_create(uint8_t cig_id, uint32_t sdu_interval_c_to_p, uint32_t sdu_interval_p_to_c,
                           uint8_t worst_case_sca, uint8_t packing, uint8_t framing,

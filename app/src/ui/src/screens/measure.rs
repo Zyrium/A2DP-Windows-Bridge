@@ -25,8 +25,8 @@ use gpui_kit::{
     SharedString, Styled as _, WeakEntity, Window, div, px, relative,
 };
 use ipc::{
-    AudioDevice, HeadsetMicMode, MeasureAnalysis, MeasureRecorder, MeasureSecondOutput, MeasureSpectrum, Method,
-    StreamState,
+    AudioDevice, HeadsetMicMode, MeasureAnalysis, MeasureMic, MeasureRecorder, MeasureSecondOutput, MeasureSpectrum,
+    Method, Profile, StreamState,
 };
 use test_signal::{Channels, Signal};
 use ui_model::i18n::t;
@@ -47,6 +47,14 @@ use crate::host;
 use crate::theme::{self, ActivePalette as _};
 use crate::ui::charts::{Mark, ViewBox, plot};
 use crate::ui::{self, BannerKind, ButtonKind, Choice, IconName, icon};
+
+/// The microphone pre-gain's steps (dB; pipeline::mic_monitor's range)
+fn pipeline_gain_steps() -> impl Iterator<Item = i8> {
+    (-12..=30).step_by(2)
+}
+
+/// The monitor's level steps (dB)
+const MONITOR_STEPS: [i8; 12] = [-30, -24, -18, -15, -12, -9, -6, -3, 0, 3, 6, 12];
 
 /// How often the spectrum is asked for
 const SPECTRUM_EVERY: Duration = Duration::from_millis(100);
@@ -110,6 +118,13 @@ pub struct Measure {
     analysis: Option<MeasureAnalysis>,
     sonogram_in: VecDeque<Vec<f32>>,
     sonogram_out: VecDeque<Vec<f32>>,
+    sonogram_mic: VecDeque<Vec<f32>>,
+    /// The headset microphone's monitor, recording and pre-gain as the
+    /// core last said, a change of them under way, and the loudest RMS
+    /// seen since it opened (dBFS)
+    mic_tools: MeasureMic,
+    mic_tools_busy: bool,
+    mic_loudest: Option<f32>,
     /// The recording devices to choose from, the one recording (its id),
     /// and measure.record under way
     recorders: Vec<AudioDevice>,
@@ -174,6 +189,10 @@ impl Measure {
             analysis: None,
             sonogram_in: VecDeque::new(),
             sonogram_out: VecDeque::new(),
+            sonogram_mic: VecDeque::new(),
+            mic_tools: MeasureMic { monitor_db: -6, ..MeasureMic::default() },
+            mic_tools_busy: false,
+            mic_loudest: None,
             recorders: Vec::new(),
             outputs: Vec::new(),
             second: None,
@@ -217,9 +236,13 @@ impl Measure {
         .detach();
         // The recorder and the second output end with the tab: no
         // microphone left open, no speaker left playing the signal
-        cx.on_release(|_: &mut Measure, cx| {
+        cx.on_release(|this: &mut Measure, cx| {
             app::request::<serde_json::Value>(Method::MeasureRecord { device: None }, cx).detach();
             app::request::<serde_json::Value>(Method::MeasureSecondOutput { device: None }, cx).detach();
+            // Nor the microphone left in the headphones or recording
+            let level_db = this.mic_tools.monitor_db;
+            app::request::<serde_json::Value>(Method::MeasureMicMonitor { on: false, level_db }, cx).detach();
+            app::request::<serde_json::Value>(Method::MeasureMicRecord { on: false }, cx).detach();
         })
         .detach();
         // The spectrum while the tab shows (the task ends with it)
@@ -324,6 +347,18 @@ impl Measure {
         let a = a.unwrap_or_default();
         push_row(&mut self.sonogram_in, a.input.as_ref());
         push_row(&mut self.sonogram_out, a.output.as_ref());
+        push_row(&mut self.sonogram_mic, a.mic.as_ref());
+        match &a.mic {
+            Some(m) => {
+                let loudest = self.mic_loudest.map_or(m.rms_left, |l| l.max(m.rms_left));
+                self.mic_loudest = Some(loudest);
+            }
+            None if answered => self.mic_loudest = None,
+            None => {}
+        }
+        if answered && !self.mic_tools_busy {
+            self.mic_tools = a.mic_tools.clone();
+        }
         if let (Some(i), Some(o)) = (&a.input, &a.output) {
             self.hold.take(i, o);
         }
@@ -601,11 +636,11 @@ impl Measure {
             div().child(text)
         });
         let input = match &an.input {
-            Some(s) => side_view(t("ui.dev.measure_input"), s, &self.sonogram_in, a, &p),
+            Some(s) => side_view(t("ui.dev.measure_input"), s, &self.sonogram_in, a, false, &p),
             None => titled(t("ui.dev.measure_input"), &p).child(ui::hint(t("ui.dev.measure_spectrum_none"), cx)),
         };
         let output = match (&an.output, &self.recorder) {
-            (Some(s), _) => Some(side_view(t("ui.dev.measure_output"), s, &self.sonogram_out, a, &p)),
+            (Some(s), _) => Some(side_view(t("ui.dev.measure_output"), s, &self.sonogram_out, a, false, &p)),
             (None, Some(_)) => {
                 Some(titled(t("ui.dev.measure_output"), &p).child(ui::hint(t("ui.dev.measure_output_waiting"), cx)))
             }
@@ -622,8 +657,19 @@ impl Measure {
         });
         // The XY scopes right of their side; under them, right of the
         // difference, the summary (below everything without either)
-        let xy_in = a.xy.then(|| xy_view(t("ui.dev.measure_xy_input"), an.input.as_ref(), &p));
-        let xy_out = (a.xy && output.is_some()).then(|| xy_view(t("ui.dev.measure_xy_output"), an.output.as_ref(), &p));
+        // The headset microphone below them, on the same bands, its
+        // statistics in the column right of it (a mono microphone has no
+        // XY scope); the rows above keep that column so the bands line up
+        let mic = an.mic.as_ref().map(|s| side_view(t("ui.dev.measure_mic_side"), s, &self.sonogram_mic, a, true, &p));
+        let mic_row = mic.map(|m| side_by_side(m, Some(self.mic_stats_view(&an, &p, cx))));
+        let keep_column = || (mic_row.is_some()).then(|| div());
+        let xy_in =
+            if a.xy { Some(xy_view(t("ui.dev.measure_xy_input"), an.input.as_ref(), &p)) } else { keep_column() };
+        let xy_out = if a.xy && output.is_some() {
+            Some(xy_view(t("ui.dev.measure_xy_output"), an.output.as_ref(), &p))
+        } else {
+            keep_column()
+        };
         let summary = self.summary_view(cx);
         let beside = a.xy && diff.is_some();
         let (diff_row, summary_below) = match diff {
@@ -635,6 +681,7 @@ impl Measure {
             .children(delay)
             .child(side_by_side(input, xy_in))
             .children(output.map(|o| side_by_side(o, xy_out)))
+            .children(mic_row)
             .children(diff_row)
             .children(summary_below)
             .child(ui::hint(t("ui.dev.measure_spectrum_hint"), cx))
@@ -729,6 +776,191 @@ impl Measure {
         .detach();
     }
 
+    /// The microphone's statistics, in the column right of its spectrum
+    fn mic_stats_view(&self, an: &MeasureAnalysis, p: &theme::Palette, cx: &App) -> gpui_kit::Div {
+        let voice = app::core(cx).read(cx).snap().and_then(|s| s.stream.voice.clone());
+        let mic = an.mic.as_ref();
+        let tools = &self.mic_tools;
+        let codec = voice.as_ref().map_or_else(
+            || "—".to_owned(),
+            |v| {
+                let name = ui_model::view::stream::voice_codec_name(&v.codec);
+                let frame =
+                    if v.frame_us > 0 { format!(" · {} ms", v.frame_us as f32 / 1000.0) } else { String::new() };
+                format!("{name} · {}{frame}", ui_model::codecdetails::khz(v.rate))
+            },
+        );
+        let level = mic.map_or_else(
+            || "—".to_owned(),
+            |m| {
+                let loudest = self.mic_loudest.unwrap_or(m.rms_left);
+                t!("ui.dev.measure_mic_level_value", format!("{:.1}", m.rms_left), format!("{loudest:.1}"))
+            },
+        );
+        let frames = tools.frames.map_or_else(
+            || "—".to_owned(),
+            |f| {
+                let all = (f.decoded + f.concealed).max(1);
+                let share = format!("{:.1} %", f.concealed as f64 * 100.0 / all as f64);
+                t!("ui.dev.measure_mic_frames_value", f.decoded.to_string(), f.concealed.to_string(), share)
+            },
+        );
+        let late = tools.frames.map_or_else(|| "—".to_owned(), |f| f.late.to_string());
+        let rows = [
+            (t("ui.dev.measure_mic_codec"), codec),
+            (t("ui.dev.measure_mic_level"), level),
+            (t("ui.dev.measure_mic_frames"), frames),
+            (t("ui.dev.measure_mic_late"), late),
+            (t("ui.dev.measure_mic_gain"), format!("{:+} dB", tools.gain_db)),
+        ];
+        // As the summary's table: the label left of its value
+        titled(t("ui.dev.measure_mic_stats"), p).child(
+            div().flex().flex_col().gap(theme::S1).text_size(theme::FS_SMALL).children(rows.into_iter().map(
+                |(label, value)| {
+                    div()
+                        .flex()
+                        .gap(theme::S2)
+                        .child(div().w(px(SUMMARY_LABEL_W)).flex_none().text_color(p.text_2).child(label))
+                        .child(div().flex_1().min_w_0().child(value))
+                },
+            )),
+        )
+    }
+
+    /// The stream's profile (the device whose microphone runs)
+    fn stream_profile(cx: &App) -> Option<Profile> {
+        let snap = app::core(cx).read(cx).snap()?;
+        let name = snap.stream.profile.as_ref()?;
+        snap.profiles.iter().find(|p| &p.name == name).cloned()
+    }
+
+    /// The device's microphone pre-gain saved (and in force at once)
+    fn set_mic_gain(&mut self, db: i8, cx: &mut Context<Self>) {
+        let Some(p) = Self::stream_profile(cx) else { return };
+        if p.mic_gain_db == db {
+            return;
+        }
+        self.mic_tools.gain_db = db;
+        self.mic_tools_busy = true;
+        cx.notify();
+        let profile = ui_model::profile::normalize_profile(&Profile { mic_gain_db: db, ..p.clone() });
+        let method = Method::ProfileSave { profile: Box::new(profile), original_name: Some(p.name.clone()) };
+        let task = app::run(app::request::<serde_json::Value>(method, cx), cx);
+        cx.spawn(async move |this: WeakEntity<Measure>, cx: &mut gpui_kit::AsyncApp| {
+            task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.mic_tools_busy = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The monitor on or off, at `level_db`
+    fn set_mic_monitor(&mut self, on: bool, level_db: i8, cx: &mut Context<Self>) {
+        self.mic_tools.monitor = on;
+        self.mic_tools.monitor_db = level_db;
+        self.mic_tools_tool(Method::MeasureMicMonitor { on, level_db }, cx);
+    }
+
+    /// A recording of the microphone starts or ends
+    fn mic_record(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.mic_tools.recording_on = on;
+        self.mic_tools_tool(Method::MeasureMicRecord { on }, cx);
+    }
+
+    fn mic_tools_tool(&mut self, method: Method, cx: &mut Context<Self>) {
+        self.mic_tools_busy = true;
+        cx.notify();
+        let task = app::run(app::request::<MeasureMic>(method, cx), cx);
+        cx.spawn(async move |this: WeakEntity<Measure>, cx: &mut gpui_kit::AsyncApp| {
+            let got = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.mic_tools_busy = false;
+                if let Some(m) = got {
+                    this.mic_tools = m;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The microphone's pre-gain, monitor and recording
+    fn mic_tools_rows(&mut self, open: bool, cx: &mut Context<Self>) -> [AnyElement; 3] {
+        let tools = self.mic_tools.clone();
+        let busy = self.mic_tools_busy;
+        let profile = Self::stream_profile(cx);
+        // The pre-gain: the device's (shown as saved, else as in force)
+        let gain = profile.as_ref().map_or(tools.gain_db, |p| p.mic_gain_db);
+        let this = cx.weak_entity();
+        let gain_choices = (pipeline_gain_steps()).map(|db| Choice::new(db, format!("{db:+} dB"))).collect();
+        let gain_select =
+            ui::select("measure-mic-gain", &gain, gain_choices, busy || profile.is_none(), move |db: &i8, _, cx| {
+                let db = *db;
+                let _ = this.update(cx, |this, cx| this.set_mic_gain(db, cx));
+            });
+        let gain_row = ui::field(
+            t("ui.dev.measure_mic_gain"),
+            Some(t("ui.dev.measure_mic_gain_hint").into()),
+            None,
+            gain_select,
+            cx,
+        )
+        .into_any_element();
+        // The monitor and its level
+        let this = cx.weak_entity();
+        let level = tools.monitor_db;
+        let monitor = ui::check(
+            "measure-mic-monitor",
+            t("ui.dev.measure_mic_monitor"),
+            tools.monitor,
+            busy || !open,
+            move |v: &bool, _, cx| {
+                let v = *v;
+                let _ = this.update(cx, |this, cx| this.set_mic_monitor(v, level, cx));
+            },
+        );
+        let this = cx.weak_entity();
+        let on = tools.monitor;
+        let level_choices = MONITOR_STEPS.iter().map(|&db| Choice::new(db, format!("{db:+} dB"))).collect();
+        let level_select =
+            ui::select("measure-mic-monitor-level", &level, level_choices, busy, move |db: &i8, _, cx| {
+                let db = *db;
+                let _ = this.update(cx, |this, cx| this.set_mic_monitor(on, db, cx));
+            });
+        let monitor_row = div()
+            .flex()
+            .flex_col()
+            .gap(theme::S1)
+            .child(ui::row().justify_start().gap(theme::S4).child(monitor).child(level_select))
+            .child(ui::hint(t("ui.dev.measure_mic_monitor_hint"), cx))
+            .into_any_element();
+        // The recording
+        let button = if tools.recording_on {
+            ui::button("measure-mic-record-stop", t("ui.dev.measure_mic_record_stop"), ButtonKind::Default)
+                .icon(icon(IconName::MicOff))
+                .disabled(busy)
+                .on_click(cx.listener(|this, _, _, cx| this.mic_record(false, cx)))
+        } else {
+            ui::button("measure-mic-record", t("ui.dev.measure_mic_record"), ButtonKind::Default)
+                .icon(icon(IconName::Mic))
+                .disabled(busy || !open)
+                .on_click(cx.listener(|this, _, _, cx| this.mic_record(true, cx)))
+        };
+        let recorded = tools.recording.as_ref().map(|name| {
+            div().child(t!("ui.dev.measure_mic_recorded", name.clone(), format!("{:.1}", tools.recorded_s)))
+        });
+        let record_row = div()
+            .flex()
+            .flex_col()
+            .gap(theme::S1)
+            .child(ui::row().justify_start().gap(theme::S2).child(button).children(recorded))
+            .child(ui::hint(t("ui.dev.measure_mic_record_hint"), cx))
+            .into_any_element();
+        [gain_row, monitor_row, record_row]
+    }
+
     fn mic_section(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let (streaming, voice) = app::core(cx)
             .read(cx)
@@ -751,9 +983,13 @@ impl Measure {
                 .disabled(self.mic_switching || !streaming)
                 .on_click(cx.listener(|this, _, _, cx| this.set_mic(true, cx)))
         };
+        let [gain, monitor, record] = self.mic_tools_rows(voice.is_some(), cx);
         ui::section(t("ui.dev.measure_mic"), None, cx)
             .child(ui::row().justify_start().gap(theme::S2).child(button).child(div().child(status)))
             .child(ui::hint(t("ui.dev.measure_mic_hint"), cx))
+            .child(gain)
+            .child(monitor)
+            .child(record)
             .into_any_element()
     }
 
@@ -1174,6 +1410,7 @@ fn side_view(
     s: &MeasureSpectrum,
     sonogram: &VecDeque<Vec<f32>>,
     a: Analysis,
+    mono: bool,
     p: &theme::Palette,
 ) -> gpui_kit::Div {
     let p = *p;
@@ -1194,8 +1431,17 @@ fn side_view(
             dashed: true,
         })
         .collect();
+    // A mono side (the microphone): one line, and what lies above half
+    // its rate shaded (the grid is the stream's)
+    if mono && let Some(x) = freq_x(&s.bands_hz, s.rate as f32 / 2.0) {
+        let mut fill = p.surface_2;
+        fill.a = 0.8;
+        lines.insert(0, Mark::Rect { x, y: 0.0, w: 1.0 - x, h: 1.0, fill, stroke: None });
+    }
     lines.extend(mark_lines(&marks, &keys, &p));
-    lines.push(line(&s.right, p.warn));
+    if !mono {
+        lines.push(line(&s.right, p.warn));
+    }
     lines.push(line(&s.left, p.accent_fill));
     if let Some(x) = freq_x(&s.bands_hz, s.peak_hz) {
         lines.push(Mark::Line { points: vec![(x, 0.0), (x, 1.0)], color: p.good, width: 1.0, dashed: false });
@@ -1228,9 +1474,14 @@ fn side_view(
         .bg(p.surface_2)
         .child(plot(ViewBox::new(0.0, 0.0, n, rows), cells, None).size_full());
     let (bin_hz, window_ms) = fft_resolution(s.rate, a.fft_len);
+    let rms = if mono {
+        t!("ui.dev.measure_mic_rms", db_field(s.rms_left))
+    } else {
+        t!("ui.dev.measure_rms", db_field(s.rms_left), db_field(s.rms_right))
+    };
     let readout = readout([
         t!("ui.dev.measure_peak", hz_field(s.peak_hz), db_field(s.peak_db)),
-        t!("ui.dev.measure_rms", db_field(s.rms_left), db_field(s.rms_right)),
+        rms,
         ui_model::codecdetails::khz(s.rate),
         t!("ui.dev.measure_resolution", format!("{bin_hz:.1}"), format!("{window_ms:.0}")),
     ]);

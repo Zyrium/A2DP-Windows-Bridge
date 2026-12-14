@@ -74,7 +74,11 @@ fn snapshot() -> Snapshot {
         hid_checks: Vec::new(),
         hid_rolled_back: None,
         hid_health: None,
+        sink: None,
+        outputs: Vec::new(),
+        pc_link: None,
         service_mode: false,
+        hotkeys_failed: Vec::new(),
     }
 }
 
@@ -143,6 +147,75 @@ fn connects_and_disconnects_with_the_devices_own_button() {
     let connecting = with_stream(StreamState::Connecting, "status.connecting");
     assert_eq!(card(&connecting, "WH-1000XM5").label, t("modal.cancel"));
     assert_eq!(press(&connecting, "WH-1000XM5"), CardPress::Stop);
+}
+
+fn output(address: &str, state: &str) -> ipc::OutputState {
+    ipc::OutputState {
+        address: address.into(),
+        state: state.into(),
+        codec: (state == "playing").then(|| "SBC, 48 kHz".into()),
+        bitrate_kbps: if state == "playing" { 328 } else { 0 },
+        ..ipc::OutputState::default()
+    }
+}
+
+#[test]
+fn a_headphone_added_in_more_headphones_shows_that_it_plays_and_removes_with_its_button() {
+    let mut snap = with_stream(StreamState::Streaming, "status.connected");
+    snap.outputs = vec![output(XB13, "playing")];
+    let xb = card(&snap, "SRS-XB13");
+    assert!(xb.added && !xb.live && !xb.running);
+    assert_eq!(xb.state, StreamState::Streaming);
+    assert_eq!(xb.status, "Playing");
+    assert_eq!(xb.label, "Stop playing here");
+    assert_eq!(xb.added_codec.as_deref(), Some("SBC, 48 kHz, 328 kbps"));
+    assert_eq!(press(&snap, "SRS-XB13"), CardPress::Remove(XB13.into()));
+    // The stream's card says where the audio also goes
+    let wh = card(&snap, "WH-1000XM5");
+    assert!(!wh.added);
+    assert_eq!(wh.also_on.as_deref(), Some("Also playing on: SRS-XB13"));
+    // Still connecting: not named on the stream's card yet
+    snap.outputs = vec![output(XB13, "connecting")];
+    assert_eq!(card(&snap, "SRS-XB13").status, t("status.connecting"));
+    assert_eq!(card(&snap, "WH-1000XM5").also_on, None);
+    // Without a stream it waits: the card is the usual one, with Connect
+    let mut idle = snapshot();
+    idle.outputs = vec![output(XB13, "waiting")];
+    let xb = card(&idle, "SRS-XB13");
+    assert!(!xb.added);
+    assert_eq!(xb.label, "Connect");
+}
+
+#[test]
+fn more_headphones_offers_each_classic_device_once_and_not_the_streams_own() {
+    use crate::view::multi::{candidates, stream_address};
+    let mut snap = with_stream(StreamState::Streaming, "status.connected");
+    let le = |address: &str, hearing_aid: bool| Device {
+        name: "LE".into(),
+        saved: true,
+        le_audio: true,
+        hearing_aid,
+        ..sample_device(address)
+    };
+    // XB13 is dual-mode (a classic and an LE Audio entry), one LE-only
+    // device and a hearing aid
+    snap.devices.push(le(XB13, false));
+    snap.devices.push(le("11:22:33:44:55:66", false));
+    snap.devices.push(le("22:33:44:55:66:77", true));
+    let addresses = |snap: &Snapshot| candidates(snap).into_iter().map(|d| d.address).collect::<Vec<_>>();
+    assert_eq!(stream_address(&snap).as_deref(), Some(XM5));
+    assert_eq!(addresses(&snap), [XB13, MOTO]);
+    // An entry of the stream's own headphones (the core drops it): not listed
+    snap.outputs = vec![output(XM5, "waiting"), output(MOTO, "playing")];
+    assert_eq!(addresses(&snap), [XB13, MOTO]);
+    let added: Vec<&str> = crate::view::multi::added(&snap).iter().map(|o| o.address.as_str()).collect();
+    assert_eq!(added, [MOTO]);
+    // No stream: every classic device
+    let mut idle = snap.clone();
+    idle.stream = StreamStatus::default();
+    idle.outputs.clear();
+    assert_eq!(stream_address(&idle), None);
+    assert_eq!(addresses(&idle), [XM5, XB13, MOTO]);
 }
 
 #[test]
@@ -282,6 +355,37 @@ fn names_another_bluetooth_adapter() {
     );
 }
 
+#[test]
+fn suggests_moving_the_adapter_only_near_a_receiver_while_packets_drop() {
+    use crate::view::stream::{LinkQuality, QualityCause, QualityStatus};
+    let q = |status, pc_busy, causes: Vec<QualityCause>| LinkQuality { level: 1, status, pc_busy, causes };
+    let poor = q(QualityStatus::Bad, false, vec![QualityCause::Drops]);
+    let mut snap = snapshot();
+    snap.stream.state = StreamState::Streaming;
+    let id = snap.adapter.adapters[0].instance_id.clone();
+    snap.adapter.active_instance = Some(id.to_ascii_lowercase());
+    // No receiver on the adapter's hub
+    assert!(!receiver_near_adapter(&snap));
+    assert!(!receiver_hint(&snap, Some(&poor)));
+    snap.adapter.near_receiver = vec![id];
+    assert!(receiver_near_adapter(&snap));
+    assert!(receiver_hint(&snap, Some(&poor)));
+    // A good or fair link, a busy PC, the air time, no reading: no hint
+    assert!(!receiver_hint(&snap, Some(&q(QualityStatus::Good, false, vec![]))));
+    assert!(!receiver_hint(&snap, Some(&q(QualityStatus::Warn, false, vec![QualityCause::Queue]))));
+    assert!(!receiver_hint(&snap, Some(&q(QualityStatus::Bad, true, vec![QualityCause::Drops]))));
+    assert!(!receiver_hint(&snap, Some(&q(QualityStatus::Bad, false, vec![QualityCause::Airtime]))));
+    assert!(!receiver_hint(&snap, None));
+    // Not streaming, or another adapter in use
+    snap.stream.state = StreamState::Idle;
+    assert!(!receiver_hint(&snap, Some(&poor)));
+    snap.stream.state = StreamState::Streaming;
+    snap.adapter.active_instance = Some(r"USB\VID_0BDA&PID_8771\OTHER".into());
+    assert!(!receiver_hint(&snap, Some(&poor)));
+    snap.adapter.active_instance = None;
+    assert!(!receiver_near_adapter(&snap));
+}
+
 fn entry(snap: &Snapshot, name: &str) -> crate::profile::AudioEntry {
     audio_entries(snap).into_iter().find(|e| e.name == name).unwrap()
 }
@@ -325,6 +429,29 @@ fn a_device_never_connected_offers_sbc_and_its_own_codec() {
     // Auto with the codecs not known: none to show yet
     let moto = entry(&snap, "moto buds+");
     assert_eq!(codec_picker(&snap, &moto).value, None);
+}
+
+#[test]
+fn the_makers_app_hint_shows_while_its_stream_plays() {
+    // LDAC chosen, AAC streams, and the core names Sony's app
+    let mut snap = with_stream(StreamState::Streaming, "status.connected");
+    snap.stream.message = msg("status.connected_fallback_app", &["LDAC", "Sony"]);
+    snap.stream.info = Some(StreamInfo { requested_codec: Some("LDAC".into()), ..info("AAC", 256) });
+    let text = app_hint_text(&snap).unwrap();
+    assert!(text.starts_with("To use LDAC, turn it on in the Sony app."), "{text}");
+    // Another reason for the fallback, or no fallback: none
+    let mut other = snap.clone();
+    other.stream.message = msg("status.connected_fallback", &["LDAC", "AAC"]);
+    assert_eq!(app_hint_text(&other), None);
+    let mut chosen = snap.clone();
+    chosen.stream.info.as_mut().unwrap().requested_codec = None;
+    assert_eq!(app_hint_text(&chosen), None);
+    // Gone with the stream
+    for state in [StreamState::Idle, StreamState::Connecting, StreamState::Reconnecting, StreamState::Error] {
+        let mut s = snap.clone();
+        s.stream.state = state;
+        assert_eq!(app_hint_text(&s), None, "{state:?}");
+    }
 }
 
 #[test]
@@ -388,6 +515,24 @@ fn both_modes_show_the_side_that_streams_after_a_fallback() {
     // Stopped: the side to start in again
     snap.stream.state = StreamState::Idle;
     assert!(xm5(&snap).le_audio);
+}
+
+#[test]
+fn both_modes_offer_no_le_audio_on_an_adapter_without_it() {
+    // LE Audio chosen first, but the adapter has none: the core connects
+    // the classic side, so the list shows that side and no LE Audio codec
+    let mut snap = dual();
+    snap.adapter.le_audio = Some(false);
+    let entry = xm5(&snap);
+    assert!(!entry.le_audio, "the side the core connects");
+    let d = dual_picker(&snap, &entry).unwrap();
+    assert!(!d.classic_choices.is_empty());
+    assert!(d.le_choices.is_empty());
+    // Not checked yet: LE Audio stays a choice
+    snap.adapter.le_audio = None;
+    let entry = xm5(&snap);
+    assert!(entry.le_audio);
+    assert_eq!(dual_picker(&snap, &entry).unwrap().le_choices, ["lc3", "lc3_ll"]);
 }
 
 #[test]

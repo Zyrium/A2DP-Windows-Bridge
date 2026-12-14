@@ -622,6 +622,46 @@ impl ChipLoader for Loader {
 
 // ---- Qualcomm's Windows driver ----
 
+/// A Qualcomm firmware file as this loader reads it, by its name: a
+/// rampatch (AthrBT_*, rampatch_*) or an NVM file (ramps_*, nvm_*) whose TLV
+/// header holds what it says ([`check_tlv`], with the shortest rampatch
+/// header of [`ROMS`])
+pub fn check_file(name: &str, data: &[u8]) -> Result<(), &'static str> {
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with("athrbt_") || lower.starts_with("rampatch_") {
+        let header = ROMS.iter().map(|r| r.rampatch_header).min().unwrap_or(28);
+        check_tlv(data, TYPE_RAMPATCH, header)
+    } else if lower.starts_with("ramps_") || lower.starts_with("nvm_") {
+        check_tlv(data, TYPE_NVM, NVM_HEADER)
+    } else {
+        Err("not a Qualcomm firmware file name")
+    }
+}
+
+/// A rampatch file name (lower case)
+fn rampatch_file(f: &str) -> bool {
+    (f.starts_with("athrbt_") && f.ends_with(".dfu")) || (f.starts_with("rampatch_usb_") && f.ends_with(".bin"))
+}
+
+/// Where the Qualcomm loader finds its files (crate::firmware_pick): the
+/// .dfu files of its driver (atheros_bth.inf, btfilter.inf, or the
+/// adapter's own package)
+pub const SOURCE: crate::firmware_pick::Source = crate::firmware_pick::Source {
+    vendor: "Qualcomm",
+    sub: "qca",
+    check: check_file,
+    holds: |f| f.ends_with(".dfu"),
+    entries: crate::firmware_pick::plain_entries,
+    packages: |n| n.starts_with("atheros_bth.inf") || n.starts_with("btfilter.inf"),
+    extra: crate::firmware_pick::no_extra,
+};
+
+/// The firmware of a Qualcomm adapter before it starts: a rampatch (which
+/// one, the chip's ROM version decides at start)
+pub fn family() -> crate::firmware_pick::Family {
+    crate::firmware_pick::Family { src: SOURCE, wants: Box::new(rampatch_file), optional: false }
+}
+
 /// A firmware file from Qualcomm's Windows driver, if it is installed. Its
 /// files are the Windows names (`.dfu`); linux-firmware's are not there.
 /// Newest first (crate::driver_files): its packages in the driver store

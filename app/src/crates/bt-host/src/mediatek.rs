@@ -829,6 +829,87 @@ pub fn driver_container_file(container: &[u8], name: &str) -> Option<Vec<u8>> {
     })
 }
 
+/// Every file in such a container: (name, data); none for another file or
+/// an entry outside it
+pub fn driver_container_entries(container: &[u8]) -> Vec<(String, Vec<u8>)> {
+    const FIRST: usize = 0x10;
+    const ENTRY: usize = 0x4C;
+    if !container.starts_with(b"MTK-") || container.len() < 6 {
+        return Vec::new();
+    }
+    let count = u16::from_le_bytes([container[4], container[5]]) as usize;
+    (0..count)
+        .filter_map(|i| {
+            let entry = container.get(FIRST + i * ENTRY..FIRST + (i + 1) * ENTRY)?;
+            let stored = entry[..0x30].split(|&b| b == 0).next()?;
+            let name = std::str::from_utf8(stored).ok().filter(|n| !n.is_empty())?.to_owned();
+            let word =
+                |at: usize| u32::from_le_bytes([entry[at], entry[at + 1], entry[at + 2], entry[at + 3]]) as usize;
+            let (offset, size) = (word(0x40), word(0x44));
+            Some((name, container.get(offset..offset.checked_add(size)?)?.to_vec()))
+        })
+        .collect()
+}
+
+/// The chip a firmware file name is for ("BT_RAM_CODE_MT7925_1_1_hdr.bin":
+/// 0x7925)
+fn chip_of_name(name: &str) -> Option<u16> {
+    let lower = name.to_ascii_lowercase();
+    let hex = lower.strip_prefix("bt_ram_code_mt")?.get(..4)?;
+    u16::from_str_radix(hex, 16).ok()
+}
+
+/// A MediaTek firmware file as this loader reads it: an MT7663 patch, or
+/// the MT79xx layout [`parse_firmware`] reads, for the chip its name names
+pub fn check_file(name: &str, data: &[u8]) -> Result<(), &'static str> {
+    if name.to_ascii_lowercase().starts_with("mt7663_patch_") {
+        return mt7663::patch_body(data).map(|_| ());
+    }
+    parse_firmware(data, chip_of_name(name).unwrap_or(0)).map(|_| ())
+}
+
+/// Firmware file names of this loader (lower case)
+fn firmware_file(f: &str) -> bool {
+    (f.starts_with("bt_ram_code_mt") && f.ends_with("_hdr.bin")) || f.starts_with("mt7663_patch_")
+}
+
+/// Where the MediaTek loader finds its files (crate::firmware_pick): the
+/// driver's containers (mtkbt*.dat) and plain firmware files, in its
+/// packages (mtkbtfilter.inf, mtkbtfilterx.inf) or the adapter's own
+pub const SOURCE: crate::firmware_pick::Source = crate::firmware_pick::Source {
+    vendor: "MediaTek",
+    sub: "mediatek",
+    check: check_file,
+    holds: |f| (f.starts_with("mtkbt") && f.ends_with(".dat")) || firmware_file(f),
+    entries: |file, data| {
+        if data.starts_with(b"MTK-") {
+            driver_container_entries(data)
+        } else if firmware_file(file) {
+            crate::firmware_pick::plain_entries(file, data)
+        } else {
+            Vec::new()
+        }
+    },
+    packages: |n| n.starts_with("mtkbt"),
+    extra: crate::firmware_pick::no_extra,
+};
+
+/// The firmware of a MediaTek adapter before it starts: the chip's files
+/// when its PID is the chip (0E8D:7925), else any of this loader's
+pub fn family(pid: u16) -> crate::firmware_pick::Family {
+    let chip = CHIPS.contains(&pid).then(|| format!("bt_ram_code_mt{pid:04x}_"));
+    let mt7663 = pid == mt7663::CHIP_ID as u16;
+    crate::firmware_pick::Family {
+        src: SOURCE,
+        wants: Box::new(move |f: &str| match (&chip, mt7663) {
+            (Some(prefix), _) => f.starts_with(prefix.as_str()) && f.ends_with("_hdr.bin"),
+            (None, true) => f.starts_with("mt7663_patch_"),
+            (None, false) => firmware_file(f),
+        }),
+        optional: false,
+    }
+}
+
 /// The containers (mtkbt*.dat) of MediaTek's Windows driver on this PC,
 /// newest first (crate::driver_files): its packages in the driver store
 /// (mtkbtfilter.inf, mtkbtfilterx.inf; its INF keeps the container there),

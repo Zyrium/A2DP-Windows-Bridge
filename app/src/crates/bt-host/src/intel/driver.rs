@@ -185,7 +185,7 @@ fn descriptor<'a>(pe: &Pe<'a>, at: usize) -> Option<Entry<'a>> {
 }
 
 /// An .sfi blob: a CSS header (module type 6)
-fn is_sfi(blob: &[u8]) -> bool {
+pub(crate) fn is_sfi(blob: &[u8]) -> bool {
     blob.len() > 12 && blob[0..4] == [0x06, 0, 0, 0]
 }
 
@@ -250,29 +250,57 @@ pub fn find(sys: &[u8], req: &Request) -> Option<Found> {
 /// newest first. A whole key match in any of them comes before a prefix
 /// match.
 pub fn from_windows_driver(req: &Request) -> Option<Vec<u8>> {
+    from_windows_driver_for(req, None)
+}
+
+/// [`from_windows_driver`], the driver of the packages whose INF lists
+/// `adapter`'s USB ID first (crate::driver_package, as far as read)
+pub fn from_windows_driver_for(req: &Request, adapter: Option<(u16, u16)>) -> Option<Vec<u8>> {
     let windows = std::env::var_os("SystemRoot").map(PathBuf::from)?;
-    from_driver_in(&windows, req)
+    let index = crate::driver_package::this_pc_if_ready();
+    let own: Vec<PathBuf> = match (index.as_deref(), adapter) {
+        (Some(index), Some((vid, pid))) => index
+            .packages(vid, pid)
+            .iter()
+            .filter_map(|p| p.folder().map(|f| f.join("ibtusb.sys")))
+            .filter(|p| p.is_file())
+            .collect(),
+        _ => Vec::new(),
+    };
+    from_driver_in_order(&windows, req, &own)
 }
 
 /// [`from_windows_driver`] with this Windows folder
 pub fn from_driver_in(windows: &Path, req: &Request) -> Option<Vec<u8>> {
+    from_driver_in_order(windows, req, &[])
+}
+
+/// [`from_driver_in`], the copies of `first` before the others
+fn from_driver_in_order(windows: &Path, req: &Request, first: &[PathBuf]) -> Option<Vec<u8>> {
     let names = ["ibtusb.sys".to_string()];
+    let mut paths: Vec<PathBuf> = first.to_vec();
+    for p in driver_files::find(windows, driver_files::Names::Exact(&names), &driver_files::any_package, &[]) {
+        if !paths.contains(&p) {
+            paths.push(p);
+        }
+    }
     let mut by_prefix = None;
-    for path in driver_files::find(windows, driver_files::Names::Exact(&names), &driver_files::any_package, &[]) {
-        let Some(found) = std::fs::read(&path).ok().and_then(|sys| find(&sys, req)) else { continue };
+    for (i, path) in paths.iter().enumerate() {
+        let own = i < first.len();
+        let Some(found) = std::fs::read(path).ok().and_then(|sys| find(&sys, req)) else { continue };
         // The package folder, for the log (no user path in it)
         let package = path.parent().map(driver_files::file_name).unwrap_or_default();
         if found.exact {
             tracing::info!("intel: {:?} read from Intel's driver ({package}), {} bytes", req.kind, found.data.len());
-            driver_files::note_driver_file(&driver_files::file_name(&path), &path);
+            driver_files::note_driver_file_of(&driver_files::file_name(path), path, own);
             return Some(found.data);
         }
         if by_prefix.is_none() {
-            by_prefix = Some((package, found.data, path));
+            by_prefix = Some((package, found.data, path.clone(), own));
         }
     }
-    let (package, data, path) = by_prefix?;
-    driver_files::note_driver_file(&driver_files::file_name(&path), &path);
+    let (package, data, path, own) = by_prefix?;
+    driver_files::note_driver_file_of(&driver_files::file_name(&path), &path, own);
     tracing::info!(
         "intel: {:?} read from Intel's driver ({package}), {} bytes; only the chip's IDs matched",
         req.kind,

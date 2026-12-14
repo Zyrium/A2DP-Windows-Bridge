@@ -190,7 +190,7 @@ fn main() {
         "hfp_ag.c" => patched_hfp_ag(&btstack),
         f => btstack.join("src/classic").join(f),
     }));
-    build.file(btstack.join("platform/windows/btstack_run_loop_windows.c"));
+    build.file(patched_run_loop_windows(&btstack));
     // Software P-256 for LE Secure Connections (ENABLE_MICRO_ECC_P256)
     build.file(btstack.join("3rd-party/micro-ecc/uECC.c"));
     build.file(btstack.join("chipset/bcm/btstack_chipset_bcm.c"));
@@ -251,6 +251,26 @@ fn patched_a2dp(btstack: &Path) -> PathBuf {
             ),
         );
     }
+    // The A2DP sink tool (developer mode): while it is on, a connection a
+    // device opened is the tool's, and the source role does not look for
+    // sink endpoints on it (BTstack would send its DISCOVER while the device
+    // discovers ours, and drop a response it owed the device)
+    replace_once(
+        &mut source,
+        "#define AVDTP_MAX_SEP_NUM 62",
+        "#define AVDTP_MAX_SEP_NUM 62\n\
+         /* BlueCaster: patched by btstack-sys build.rs (patched_a2dp) */\n\
+         int bluecaster_sink_tool_on(void);",
+    );
+    replace_once(
+        &mut source,
+        "                if (connection->a2dp_source_config_process.outgoing_active || \
+         !connection->a2dp_sink_config_process.outgoing_active){",
+        "                if ((connection->a2dp_source_config_process.outgoing_active || \
+         !connection->a2dp_sink_config_process.outgoing_active)\n\
+         \x20                   && (connection->a2dp_source_config_process.outgoing_active || \
+         !bluecaster_sink_tool_on())){ /* BlueCaster */",
+    );
     let path = PathBuf::from(env::var("OUT_DIR").unwrap()).join("a2dp.c");
     std::fs::write(&path, source).unwrap();
     path
@@ -316,9 +336,82 @@ fn patched_hci(btstack: &Path) -> PathBuf {
         ),
     );
     patch_hci_media_flush(&mut source);
+    patch_hci_cig_test(&mut source);
     let path = PathBuf::from(env::var("OUT_DIR").unwrap()).join(FILE);
     std::fs::write(&path, source).unwrap();
     path
+}
+
+/// Game Mode CIG, part of [`patched_hci`]: a CIG of 5 or 6.25 ms SDUs
+/// (the game codec) goes with LE Set CIG Parameters Test while the shim's
+/// `bluecaster_set_cig_test` set an NSE or a flush timeout (0 and 0: LE Set
+/// CIG Parameters, as BTstack sends it). NSE n (default 2), FT f C->P
+/// (default 1), BN 1, max PDU = max SDU, as the CIS of the reference dongle;
+/// its Command Complete is taken as Set CIG Parameters' own.
+///
+/// The controller picks FT 1 from LE Set CIG Parameters for a 5 ms latency;
+/// a Realtek adapter then lost about one SDU a second to a BNC500 (one
+/// retransmission in the interval), FT 3 none (the flush timeout setting
+/// of Game Mode, bt-host bap.rs).
+fn patch_hci_cig_test(source: &mut String) {
+    const FILE: &str = "hci.c";
+    let case = "        case HCI_OPCODE_HCI_LE_SET_CIG_PARAMETERS:\n            // lookup CIG\n";
+    replace_once(
+        source,
+        FILE,
+        case,
+        "        case HCI_OPCODE_HCI_LE_SET_CIG_PARAMETERS:\n        case HCI_OPCODE_HCI_LE_SET_CIG_PARAMETERS_TEST: /* BlueCaster: \
+         patched by btstack-sys build.rs (patch_hci_cig_test) */\n            // lookup CIG\n",
+    );
+    let run = "static bool hci_run_iso_tasks(void){\n";
+    replace_once(
+        source,
+        FILE,
+        run,
+        &format!(
+            "/* BlueCaster: patched by btstack-sys build.rs (patch_hci_cig_test); set by the shim's \
+             bluecaster_set_cig_test */\nuint8_t bluecaster_cig_test_nse = 0;\nuint8_t bluecaster_cig_test_ft = \
+             0;\n\n{run}"
+        ),
+    );
+    let send = "                hci_send_cmd(&hci_le_set_cig_parameters,\n";
+    let test = r#"                /* BlueCaster: patched by btstack-sys build.rs (patch_hci_cig_test) */
+                if (((bluecaster_cig_test_nse > 0u) || (bluecaster_cig_test_ft > 0u)) &&
+                    ((params->sdu_interval_c_to_p == 6250u) || (params->sdu_interval_c_to_p == 5000u))){
+                    uint8_t bluecaster_nse[MAX_NR_CIS];
+                    uint8_t bluecaster_bn_c_to_p[MAX_NR_CIS];
+                    uint8_t bluecaster_bn_p_to_c[MAX_NR_CIS];
+                    uint8_t bluecaster_ft = (bluecaster_cig_test_ft > 0u) ? bluecaster_cig_test_ft : 1u;
+                    for (i = 0; i < params->num_cis; i++){
+                        bluecaster_nse[i] = (bluecaster_cig_test_nse > 0u) ? bluecaster_cig_test_nse : 2u;
+                        bluecaster_bn_c_to_p[i] = (max_sdu_c_to_p[i] > 0u) ? 1u : 0u;
+                        bluecaster_bn_p_to_c[i] = (max_sdu_p_to_c[i] > 0u) ? 1u : 0u;
+                    }
+                    log_info("BlueCaster: Set CIG Parameters Test, NSE %u, FT %u", bluecaster_nse[0], bluecaster_ft);
+                    hci_send_cmd(&hci_le_set_cig_parameters_test,
+                                 cig->cig_id,
+                                 params->sdu_interval_c_to_p,
+                                 params->sdu_interval_p_to_c,
+                                 bluecaster_ft, 1,
+                                 (uint16_t) (params->sdu_interval_c_to_p / 1250u),
+                                 params->worst_case_sca,
+                                 params->packing,
+                                 params->framing,
+                                 params->num_cis,
+                                 cis_id,
+                                 bluecaster_nse,
+                                 max_sdu_c_to_p,
+                                 max_sdu_p_to_c,
+                                 max_sdu_c_to_p,
+                                 max_sdu_p_to_c,
+                                 phy_c_to_p,
+                                 phy_p_to_c,
+                                 bluecaster_bn_c_to_p,
+                                 bluecaster_bn_p_to_c);
+                    return true;
+                }
+"#;
+    replace_once(source, FILE, send, &format!("{test}{send}"));
 }
 
 /// Media flush, part of [`patched_hci`]: `bluecaster_enable_media_flush`
@@ -496,8 +589,20 @@ fn patched_avdtp(btstack: &Path) -> PathBuf {
         include,
         &format!(
             "{include}/* BlueCaster: patched by btstack-sys build.rs (patched_avdtp) */\n\
-             void bluecaster_l2cap_set_flushable(uint16_t local_cid, bool flushable);\n"
+             void bluecaster_l2cap_set_flushable(uint16_t local_cid, bool flushable);\n\
+             int bluecaster_avdtp_incoming_allowed(int have_connection);\n"
         ),
+    );
+    // A device's own AVDTP connection beside one that is open already only
+    // while the A2DP sink tool is on (MAX_NR_AVDTP_CONNECTIONS is 2 for it):
+    // otherwise declined, as with a pool of one
+    let incoming = "connection = avdtp_handle_incoming_connection(connection, event_addr, con_handle, local_cid);";
+    replace_once(
+        &mut source,
+        FILE,
+        incoming,
+        "connection = bluecaster_avdtp_incoming_allowed(connection != NULL) ? \
+         avdtp_handle_incoming_connection(connection, event_addr, con_handle, local_cid) : NULL; /* BlueCaster */",
     );
     let opened = "stream_endpoint->l2cap_media_cid = l2cap_event_channel_opened_get_local_cid(packet);";
     replace_once(
@@ -506,9 +611,55 @@ fn patched_avdtp(btstack: &Path) -> PathBuf {
         opened,
         &format!("{opened} bluecaster_l2cap_set_flushable(stream_endpoint->l2cap_media_cid, true); /* BlueCaster */"),
     );
+    patch_avdtp_late_sdp(&mut source);
     let path = PathBuf::from(env::var("OUT_DIR").unwrap()).join(FILE);
     std::fs::write(&path, source).unwrap();
     path
+}
+
+/// An SDP query that ends after the device opened AVDTP itself starts no
+/// capabilities request. Our connect queries the sink's record first; when
+/// the device opens AVDTP meanwhile, BTstack takes that connection and asks
+/// for the first SEP's capabilities. The query ending later was taken for
+/// the version query of that request and sent it again with the same label:
+/// one answer more than requests, so A2DP matched every later answer to the
+/// SEP before it and configured LDAC on an SBC endpoint, refused with
+/// INVALID_CAPABILITIES (MediaTek-based headphones, 2026-12-08).
+fn patch_avdtp_late_sdp(source: &mut String) {
+    const FILE: &str = "avdtp.c";
+    const WAITING: &str = "connection->initiator_connection_state != AVDTP_SIGNALING_CONNECTION_INITIATOR_W4_SDP_QUERY_COMPLETE_THEN_GET_ALL_CAPABILITIES";
+    let succeeded = "        case AVDTP_SIGNALING_CONNECTION_OPENED:\n\
+                     \x20           avdtp_start_sep_query_if_idle(connection, connection->avdtp_version >= 0x0103);\n";
+    replace_once(
+        source,
+        FILE,
+        succeeded,
+        &format!(
+            "        case AVDTP_SIGNALING_CONNECTION_OPENED:\n\
+             \x20           /* BlueCaster: patched by btstack-sys build.rs (patch_avdtp_late_sdp) */\n\
+             \x20           if ({WAITING}) {{\n\
+             \x20               log_info(\"BlueCaster: AVDTP: an SDP query ended after the device opened AVDTP: nothing sent again\");\n\
+             \x20               break;\n\
+             \x20           }}\n\
+             \x20           avdtp_start_sep_query_if_idle(connection, connection->avdtp_version >= 0x0103);\n"
+        ),
+    );
+    let failed = "            // SDP query failed: try query that must be supported\n\
+                  \x20           avdtp_start_sep_query_if_idle(connection, false);\n";
+    replace_once(
+        source,
+        FILE,
+        failed,
+        &format!(
+            "            // SDP query failed: try query that must be supported\n\
+             \x20           /* BlueCaster: patched by btstack-sys build.rs (patch_avdtp_late_sdp) */\n\
+             \x20           if ({WAITING}) {{\n\
+             \x20               log_info(\"BlueCaster: AVDTP: an SDP query failed after the device opened AVDTP: nothing sent again\");\n\
+             \x20               return;\n\
+             \x20           }}\n\
+             \x20           avdtp_start_sep_query_if_idle(connection, false);\n"
+        ),
+    );
 }
 
 /// l2cap.c with an outgoing SDP channel that asks for authentication and
@@ -537,6 +688,61 @@ fn patched_l2cap(btstack: &Path) -> PathBuf {
          \tlog_info(\"create channel addr",
     );
     patch_l2cap_media_flush(&mut source);
+    let path = PathBuf::from(env::var("OUT_DIR").unwrap()).join(FILE);
+    std::fs::write(&path, source).unwrap();
+    path
+}
+
+/// platform/windows/btstack_run_loop_windows.c reading its time from the
+/// performance counter, written to OUT_DIR.
+///
+/// BTstack 1.8.3 takes the run loop's time from GetSystemTime, the wall
+/// clock. Windows' time service slews that clock and sets it, so a timer
+/// could fire early or late, and the LE Audio sender, which sends one SDU
+/// per interval of this time, ran at another rate than the audio it sends:
+/// its jitter buffer slowly filled up or ran empty. A clock set back made
+/// every timer wait for the time to catch up. The performance counter only
+/// counts up, at a steady rate.
+fn patched_run_loop_windows(btstack: &Path) -> PathBuf {
+    const FILE: &str = "btstack_run_loop_windows.c";
+    // LF patterns: a checkout with core.autocrlf (CI) has CRLF
+    let mut source =
+        std::fs::read_to_string(btstack.join("platform/windows").join(FILE)).unwrap().replace("\r\n", "\n");
+    replace_once(
+        &mut source,
+        FILE,
+        "    FILETIME    file_time;\n\
+         \x20   SYSTEMTIME  system_time;\n\
+         \x20   ULARGE_INTEGER now_time;\n\
+         \x20   GetSystemTime(&system_time);\n\
+         \x20   SystemTimeToFileTime(&system_time, &file_time);\n\
+         \x20   now_time.LowPart =  file_time.dwLowDateTime;\n\
+         \x20   now_time.HighPart = file_time.dwHighDateTime;\n\
+         \x20   uint32_t time_ms = (uint32_t)((now_time.QuadPart - start_time.QuadPart) / 10000);\n",
+        "    /* BlueCaster: patched by btstack-sys build.rs (patched_run_loop_windows) */\n\
+         \x20   LARGE_INTEGER bluecaster_now;\n\
+         \x20   LARGE_INTEGER bluecaster_frequency;\n\
+         \x20   QueryPerformanceCounter(&bluecaster_now);\n\
+         \x20   QueryPerformanceFrequency(&bluecaster_frequency);\n\
+         \x20   uint64_t bluecaster_ticks = (uint64_t)bluecaster_now.QuadPart - start_time.QuadPart;\n\
+         \x20   uint64_t bluecaster_per_s = (uint64_t)bluecaster_frequency.QuadPart;\n\
+         \x20   uint32_t time_ms = (uint32_t)((bluecaster_ticks / bluecaster_per_s) * 1000u\n\
+         \x20                               + ((bluecaster_ticks % bluecaster_per_s) * 1000u) / bluecaster_per_s);\n",
+    );
+    replace_once(
+        &mut source,
+        FILE,
+        "    FILETIME    file_time;\n\
+         \x20   SYSTEMTIME  system_time;\n\
+         \x20   GetSystemTime(&system_time);\n\
+         \x20   SystemTimeToFileTime(&system_time, &file_time);\n\
+         \x20   start_time.LowPart =  file_time.dwLowDateTime;\n\
+         \x20   start_time.HighPart = file_time.dwHighDateTime;\n",
+        "    /* BlueCaster: patched by btstack-sys build.rs (patched_run_loop_windows) */\n\
+         \x20   LARGE_INTEGER bluecaster_start;\n\
+         \x20   QueryPerformanceCounter(&bluecaster_start);\n\
+         \x20   start_time.QuadPart = (ULONGLONG)bluecaster_start.QuadPart;\n",
+    );
     let path = PathBuf::from(env::var("OUT_DIR").unwrap()).join(FILE);
     std::fs::write(&path, source).unwrap();
     path
@@ -601,6 +807,9 @@ fn patched_avdtp_acceptor(btstack: &Path) -> PathBuf {
         FILE,
         "        command[pos++] = (stream_endpoint->sep.seid << 2) | (stream_endpoint->sep.in_use<<1);\n",
         "        if ((pos + 2) > (int) sizeof(command)) break;\n\
+         \x20       /* BlueCaster: an endpoint another AVDTP connection uses is not listed (the A2DP sink\n\
+         \x20        * tool's second connection): BTstack would never answer its GET_CAPABILITIES there */\n\
+         \x20       if ((stream_endpoint->connection != NULL) && (stream_endpoint->connection->l2cap_signaling_cid != cid)) continue;\n\
          \x20       command[pos++] = (stream_endpoint->sep.seid << 2) | (stream_endpoint->sep.in_use<<1);\n",
     );
     let path = PathBuf::from(env::var("OUT_DIR").unwrap()).join(FILE);

@@ -4,6 +4,10 @@
 //! it the same way: they then offer LDAC on the next connection. Earbuds that
 //! had the mode off get it back when no LDAC came of it.
 //!
+//! Their low latency mode, which their app offers for games, is set the same
+//! way (issue #842): on at each connection when the profile asks for it, and
+//! on or off from Home while connected.
+//!
 //! The protocol as HFreebuds documents it, and its way of cutting the bytes
 //! received into packets (N2K02, MIT, THIRD_PARTY_LICENSES.md). A packet is `5A | length (2 bytes, big endian)
 //! | 00 | command (2 bytes) | params | CRC-16/XMODEM of all before it`; the
@@ -34,6 +38,8 @@ const QUALITY_READ_CAPTURED: [u8; 10] = [0x5A, 0x00, 0x05, 0x00, 0x2B, 0xA3, 0x0
 const ANSWER_TIMEOUT: Duration = Duration::from_millis(1500);
 /// From a write to its read back
 const WRITE_SETTLE: Duration = Duration::from_millis(400);
+/// From a low latency write to its read back, as the earbuds' app waits
+const LOW_LATENCY_SETTLE: Duration = Duration::from_millis(600);
 /// Longest packet accepted (more: not a packet start)
 const MAX_LENGTH: usize = 4096;
 
@@ -254,6 +260,39 @@ impl<'a> Link<'a> {
         }
     }
 
+    /// Low latency on (1) or off (0), when the earbuds answer: the answer's
+    /// param 2
+    fn read_low_latency(&mut self) -> Read {
+        self.read(packet(LOW_LATENCY, &[(2, &[])]), LOW_LATENCY, 2)
+    }
+
+    /// Sets low latency, then reads it back: the mode in force, or the one
+    /// asked for when the read back has no answer. None: the channel closed.
+    fn write_low_latency(&mut self, on: bool) -> Option<bool> {
+        if !self.channel.send(packet(LOW_LATENCY, &[(1, &[u8::from(on)])])) {
+            tracing::info!("Huawei: low latency could not be sent");
+            return None;
+        }
+        // An answer to the write is not the state yet: the read after it is
+        let _ = self.wait_for(LOW_LATENCY, 2, LOW_LATENCY_SETTLE);
+        match self.read_low_latency() {
+            Read::Value(v) => {
+                let now = v == 1;
+                if now == on {
+                    tracing::info!("Huawei: low latency set {}", if on { "on" } else { "off" });
+                } else {
+                    tracing::warn!("Huawei: the earbuds did not take low latency {on} (they report {v})");
+                }
+                Some(now)
+            }
+            Read::NoAnswer => {
+                tracing::info!("Huawei: low latency sent, not read back");
+                Some(on)
+            }
+            Read::Closed => None,
+        }
+    }
+
     /// A read for the log: its value, or how it came out. None: the channel
     /// closed.
     fn read_for_log(&mut self, command: u16, ask: u8, kind: u8) -> Option<String> {
@@ -324,6 +363,29 @@ pub fn ask_for_ldac(host: &BtHost, addr: [u8; 6]) -> Option<u8> {
     link.write_quality(1).then_some(before)
 }
 
+/// The connected earbuds' low latency mode (less audio delay, for games),
+/// first set to `want` when given and not in force already. None: they report
+/// no such mode, or the channel closed. Earbuds that do not answer the read
+/// get no write.
+pub fn low_latency(host: &BtHost, addr: [u8; 6], want: Option<bool>) -> Option<bool> {
+    let mut link = Link::open(host, addr)?;
+    let now = match link.read_low_latency() {
+        Read::Value(v) => v == 1,
+        Read::NoAnswer => {
+            tracing::info!("Huawei: these earbuds report no low latency mode");
+            return None;
+        }
+        Read::Closed => return None,
+    };
+    match want {
+        Some(on) if on != now => link.write_low_latency(on),
+        _ => {
+            tracing::info!("Huawei: low latency is {}", if now { "on" } else { "off" });
+            Some(now)
+        }
+    }
+}
+
 /// Sets the connected earbuds back to connection first, the mode that costs
 /// them neither battery nor stability. True when a new connection is due:
 /// the write may end the audio connection.
@@ -345,6 +407,7 @@ mod tests {
         assert_eq!(packet(QUALITY_WRITE, &[(1, &[1])]), hex("5A0006002BA2010101B5EF"));
         assert_eq!(packet(0x2B10, &[(1, &[0])]), hex("5A0006002B10010100B977"));
         assert_eq!(packet(0x2B2A, &[(1, &[])]), hex("5A0005002B2A0100427E"));
+        assert_eq!(packet(LOW_LATENCY, &[(1, &[1])]), hex("5A0006002B6C010101A411"));
         assert_eq!(packet(0x0108, &[(1, &[]), (2, &[]), (3, &[])]), hex("5A0009000108010002000300FBB9"));
     }
 

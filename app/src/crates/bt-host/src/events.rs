@@ -83,6 +83,7 @@ pub fn hci_error_string(status: u8) -> &'static str {
         0x24 => "LMP PDU Not Allowed",
         0x25 => "Encryption Mode Not Acceptable",
         0x29 => "Pairing With Unit Key Not Supported",
+        0x2A => "Different Transaction Collision",
         0x2F => "Insufficient Security",
         0x3D => "Connection Terminated due to MIC Failure",
         _ => "Unknown",

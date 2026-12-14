@@ -9,7 +9,7 @@ nav_order: 3.3
 
 Tools for testing devices, tuning the link and checking what BlueCaster sends. Most users never need them.
 
-- Most of these tools need **Settings > Developer mode**.
+- Most of these tools need **Settings > Advanced > Developer mode**.
 - The others are expert tools: the command line, HCI captures and the peer receiver test.
 
 ## Table of contents
@@ -22,20 +22,28 @@ Tools for testing devices, tuning the link and checking what BlueCaster sends. M
 
 ## Developer Mode {#developer-mode}
 
-**Settings > Developer mode** takes effect without a restart. Developer mode adds:
+**Settings > Advanced > Developer mode** takes effect without a restart. Developer mode adds:
 
-- the [Developer](#developer) screen
+- the [Developer](#developer) and **Tools** screens
 - the SBC **Frame setup** in the codec settings (see [Codec options](#developer-codec-options))
-- the **Opus (PipeWire)** codec
-- the pairing keys under the **Services** tag on **Audio Devices** (see [Services and Pairing Keys](#shared-pairing))
-- **Read chip info** on **Adapters** (see [Chip](#developer-chip))
 - more details in the log
+- the **Microphone earbud** setting for LE Audio earbuds (see [Microphone earbud](#mic-earbud))
+
+The following also need their own switch:
+
+- the **Opus (PipeWire)** codec: **Opus (PipeWire) codec** on **Developer > Stream > Codec settings**
+- the **Services** tag on **Audio Devices** and its pairing keys: **Show services** and **Show pairing keys** on **Developer > Debug** (see [Services and Pairing Keys](#shared-pairing))
+- **Read chip info** on **Adapters**: **Chip tools and unsupported adapters** on **Tools > Choose tools** (see [Chip](#developer-chip))
 
 ## Developer {#developer}
 
-The **Developer** screen is for testing devices and troubleshooting. Some of its settings work only with certain devices. The screen has seven tabs.
+The **Developer** screen is for testing devices and troubleshooting. Some of its settings work only with certain devices. The screen has five tabs: **Features**, **Stream**, **Adapters**, **Logging** and **Debug**.
 
-### App settings {#developer-app-settings}
+In developer mode, the menu also shows the **Tools** screen. Choose the tools it offers under **Tools > Choose tools**.
+
+### Features {#developer-app-settings}
+
+The **Features** tab groups its switches under **Audio**, **Display** and **Updates**. A feature that is off is hidden and not used.
 
 | Setting | What it does | Default |
 |:--------|:-------------|:--------|
@@ -44,9 +52,14 @@ The **Developer** screen is for testing devices and troubleshooting. Some of its
 | **Hide the virtual audio device warning** | Removes the warning about a missing VB-Audio cable (see [Virtual cables](usage#virtual-cables)) | Off |
 | **Include Alphas in Update Checks** | Also offers alpha releases: builds between betas, for example with new chip support, released more often and tested less | On in alpha builds |
 
+The tab also has **Crossfeed** (see [Crossfeed](#crossfeed)) and **Show battery level on the tray icon** (see [Tray and Flyout](usage#tray)).
+
 ### Codec settings {#developer-codec-settings}
 
-- Switches for finding out why a device stays silent: RTP marker bit, logging the first media packets, AAC configuration and encoder options.
+On the **Stream** tab, under **Codec settings**:
+
+- **Opus (PipeWire) codec**: adds the **Opus (PipeWire)** card to **Codecs** (see [Opus (PipeWire)](#opus-pipewire)).
+- Switches for finding out why a device stays silent: RTP marker bit, AAC configuration and encoder options.
 - Each saved device's **Max media packet size** (see [Max Media Packet Size](#max-packet)).
 - **Use each codec's settings when the codec is auto-selected**: with Auto-select on, a codec card's **…** opens without turning Auto-select off. The codec Auto picks then connects with those settings instead of Auto's.
 - **Match the sample rate and bit depth to the PC's output**: a sample rate or bit depth set to Auto follows the format of the output device in Windows' sound settings, instead of 48 kHz.
@@ -69,15 +82,30 @@ All of these are off by default and take effect when the next stream starts. Whi
 
 ### Vendors {#developer-vendors}
 
-Vendors sets whether BlueCaster uses earbuds' own protocols: Huawei for LDAC, OPPO for Hi-Res, AirPods for battery and noise control (see [Codecs](usage#codecs)).
+On the **Stream** tab, **Vendors** sets whether BlueCaster uses earbuds' own protocols: Huawei for LDAC and low latency, OPPO for Hi-Res, vivo for LE Audio, AirPods and many other earbuds for battery, noise control, equalizer and multipoint (see [Codecs](usage#codecs)).
 
 - Each vendor has **Vendor protocol**:
   - **Auto** (the default): earbuds that report that vendor as their maker, whatever their name
   - **Always**: any device
   - **Never**
 - OPPO also has **Ask for Hi-Res on every connection (reconnects each time)**.
+- vivo also has **Check for LE Audio on every connection**.
+- Sony: when you choose LDAC, BlueCaster turns on the headphones' sound quality mode. This hasn't been tried with real headphones yet, so it works only in developer mode.
+- Nothing and CMF: when you choose LDAC or LHDC V5, BlueCaster switches the earbuds' hi-res codec setting to that codec. This hasn't been tried with real earbuds yet, so it works only in developer mode.
+- Soundcore: when you choose LDAC, BlueCaster turns on the earbuds' LDAC setting. This hasn't been tried with real earbuds yet, so it works only in developer mode.
+- EarFun: when you choose LDAC or an aptX codec, BlueCaster changes the earbuds' codec setting to match. For earbuds that don't report EarFun as their maker, choose **Always**. This hasn't been tried with real earbuds yet, so it works only in developer mode.
+- Technics, Edifier, Audio-Technica, UGREEN and Cambridge Audio: when you choose LDAC, BlueCaster turns on the headphones' LDAC setting. Only some Audio-Technica models support this. This hasn't been tried with real headphones yet, so it works only in developer mode.
+- FiiO receivers (BTR series): when you choose LDAC, aptX, aptX HD or AAC and the receiver doesn't offer it, BlueCaster adds that codec to the receiver's codec list. This is needed because FiiO Control turns off every codec that isn't ticked in the app. BlueCaster never turns a codec off. If the codec still doesn't appear, BlueCaster restores the earlier codec list. BlueCaster changes only the models it knows. This hasn't been tried with real receivers yet, so it works only in developer mode.
+- SoundPEATS, QCY and Moondrop: when you choose LDAC, BlueCaster turns on the earbuds' LDAC setting. BlueCaster can't recognize these earbuds by their maker, so **Auto** never changes them. Choose **Always** for the maker instead. BlueCaster then changes only earbuds that respond the way that maker's earbuds do. SoundPEATS earbuds are left alone while multipoint is on. For QCY, turn on LE Audio or hearing aids, because BlueCaster finds QCY earbuds over Bluetooth LE. This hasn't been tried with real earbuds yet, so it works only in developer mode.
 - Changes take effect when the next stream starts. While any setting is changed, a banner says so, and **Turn all off** resets them.
 - These settings are not used while developer mode is off.
+
+### Adapters {#developer-adapters}
+
+- **Blend mode for avoiding Wi-Fi channels** (see [Blend](#afh-blend)).
+- **Use firmware from the adapter's driver for Realtek chips other than RTL8761B**.
+- **Show devices that are not Bluetooth adapters**: for an adapter that is missing from the **Adapters** list.
+- **MediaTek LE Audio**: experiments for MediaTek adapters.
 
 ### Logging {#developer-logging}
 
@@ -85,30 +113,64 @@ Vendors sets whether BlueCaster uses earbuds' own protocols: Huawei for LDAC, OP
 - The daily size limit (default 100 MB).
 - Verbose logging that stays on: no 24-hour or 1-hour limit, and active from the moment the core starts.
 - The stream health line, every 10 seconds.
+- **Log the first packets**: writes the size, timestamp and first bytes of each packet to the log.
 - **Add marker**: writes a numbered line to the log, so you can find that moment later.
 
 Turning developer mode off restores the defaults.
 
 ### Peer Receiver Test {#developer-receiver}
 
-Streams to the measuring receiver on another PC, and compares what was sent with what arrived (see [Peer Receiver Test](#receiver)).
+To use this tool, turn on **Peer Receiver Test** under **Tools > Choose tools**. The tool streams to the measuring receiver on another PC, and compares what was sent with what arrived (see [Peer Receiver Test](#receiver)).
+
+### A2DP sink {#developer-sink}
+
+Plays a phone or another PC through this PC, as a Bluetooth speaker does (see [A2DP Sink](#a2dp-sink)).
+
+### More headphones {#developer-more-headphones}
+
+Plays the stream on more headphones at the same time (see [More Headphones](#more-headphones)).
+
+### PC audio link {#developer-pc-link}
+
+Plays other PCs' audio on this PC's headphones over your home network. The PCs pair once with a code (see [PC Audio Link](#pc-audio-link)).
+
+### TWS {#developer-tws}
+
+To use this tool, turn on **TWS** under **Tools > Choose tools**. It contains the **TWS matrix mixer** and **Earbud shift**.
+
+**Earbud shift** re-centres the sound on true wireless earbuds whose left and right sides play out of step over LE Audio.
+
+- Works during LE Audio playback (not Auracast).
+- Drag the slider towards the side you want the sound to move to. The buttons change the shift by 0.1 ms or one codec frame. The earbuds' offset is often a whole number of frames.
+- Turn on **Mono** to play the same sound on both sides. This makes the centre easier to find.
+- The shift applies to the current stream only and resets to 0 when the stream is set up again, because the offset usually changes. **Mono** stays on until the next connection.
+- Changing the shift may cause a click.
+- Turning off **TWS** or developer mode resets the shift and turns off **Mono**.
+
+If a shift centres the sound, please report it on GitHub with your earbuds, adapter, codec and the number of frames. These reports help us build automatic correction.
 
 ### Chip {#developer-chip}
 
+- To use this tool, turn on **Chip tools and unsupported adapters** under **Tools > Choose tools**.
 - Runs a chip script on an adapter with WinUSB: requests to the chip, typed in or loaded from a file.
-- The tab is for anyone adding support for a chip (see [Adding Chip Support](chip-support#chip-scripts)).
+- The tool is for anyone adding support for a chip (see [Adding Chip Support](chip-support#chip-scripts)).
 - Lines that may change the chip run only after you click **Run them**.
 - Bluetooth stops for this, and restarts the next time it is needed.
 
-On **Adapters**, developer mode also adds:
+With the same switch on, **Adapters** also has:
 
 - **Read chip info**, on an adapter with WinUSB: saves the chip's answers to a few read commands to `logs\probe\`, for anyone adding support for the chip. Bluetooth stops for this, and restarts the next time it is needed. **Report on GitHub** then opens an issue with this information filled in.
 - WinUSB for an adapter BlueCaster cannot use (see [Adapters BlueCaster cannot use](usage#unsupported-adapters)).
 
 ### Debug {#developer-debug}
 
-Experiments, all off by default. Under **Pairing keys and Windows**:
+Experiments, all off by default.
 
+- **Show services** (see [Services and Pairing Keys](#shared-pairing)).
+
+Under **Pairing keys and Windows**:
+
+- **Show pairing keys** (see [Pairing keys](#pairing-keys)).
 - **Also copy the LE keys to Windows when restoring the original driver**: on **Restore original driver**, writes BlueCaster's LE keys (Long Term Key, EDIV, Rand, key size, Identity Resolving Key) to Windows.
   - Only for devices whose LE keys Windows already keeps for that adapter.
   - Windows' old keys are saved in `pairing\replaced_windows_keys.json`, readable only by your Windows user.
@@ -130,17 +192,16 @@ Experiments, all off by default. Under **Pairing keys and Windows**:
 
 ### aptX Adaptive: Source-timed {#aptx-adaptive-source-timed}
 
-The **Source-timed** switch, in the settings of aptX Adaptive and aptX Adaptive LL, needs developer mode.
+The **Source-timed** switch is in the settings of aptX Adaptive and aptX Adaptive LL. It does not need developer mode.
 
 - It is for headphones that stay silent with aptX Adaptive, such as the Bose QC Ultra Headphones.
 - BlueCaster marks each packet with the time to play it, taken from the Bluetooth adapter's clock.
 - The adapter must be able to report that clock. If it cannot, the stream does not start and the log says why.
-- Your choice stays saved, but is not used while developer mode is off.
 
 ### Opus (PipeWire) {#opus-pipewire}
 
-- The **Opus (PipeWire)** card is PipeWire's Opus 05 codec, for PipeWire sinks. The card appears in developer mode only.
-- BlueCaster uses Opus 05 only when you choose it, wherever its card is. Without developer mode, Opus 05 is not used even when chosen.
+- The **Opus (PipeWire)** card is PipeWire's Opus 05 codec, for PipeWire sinks. The card appears only with **Developer > Stream > Codec settings > Opus (PipeWire) codec** on.
+- BlueCaster uses Opus 05 only when you choose it, wherever its card is. With that switch off, Opus 05 is not used even when chosen.
 
 #### Opus 05 details {#opus-05}
 
@@ -149,7 +210,7 @@ Opus 05 is PipeWire's own A2DP Opus vendor codec (vendor ID 0x000005F1, codec 0x
 - BlueCaster sends stereo music only (no 5.1 / 7.1, no return channel).
 - 48 kHz, 10 ms frames (20 ms if the sink supports only that).
 - The same libopus encoder and bit rates as Opus, capped at the sink's limit.
-- Auto never picks it. Choose it on **Codecs** (developer mode) or with `-c opus05`.
+- Auto never picks it. Choose it on **Codecs** (with the **Opus (PipeWire) codec** switch on) or with `-c opus05`.
 - Opus 05 passes the end-to-end test against a virtual sink that offers PipeWire's capabilities, but has not been tried with a real PipeWire receiver.
 
 | Ubuntu | PipeWire | Decodes |
@@ -188,12 +249,20 @@ As an A2DP sink, PipeWire has decoded Opus 05 since 0.3.57 and Android's Opus (`
 
 ### Crossfeed {#crossfeed}
 
-In developer mode, each device on **Audio Devices** has a **Crossfeed** setting below **Equalizer**. This makes headphones sound more like speakers: below the preset's frequency, each ear also hears a little of the other channel.
+With **Developer > Features > Crossfeed** on, each device on **Audio Devices** has a **Crossfeed** setting below **Equalizer**. This makes headphones sound more like speakers: below the preset's frequency, each ear also hears a little of the other channel.
 
 - The presets come from bs2b: **Default** (700 Hz, 4.5 dB), **Chu Moy** (700 Hz, 6 dB) and **Jan Meier** (650 Hz, 9.5 dB).
 - **Very strong** (1000 Hz, 2 dB) and **Strong** (700 Hz, 3 dB) mix in more of the other channel than any bs2b preset.
 - The flyout has a **Crossfeed** switch for the device in use. Turning it off keeps the preset.
 - Crossfeed only affects stereo streams. Changes apply immediately, even during playback.
+
+### Microphone earbud {#mic-earbud}
+
+In developer mode, LE Audio earbuds have a **Microphone earbud** setting on **Audio Devices**, under **Microphone adjustments**: **Auto**, **Left** or **Right**.
+
+- **Left** or **Right** uses that earbud's microphone. If that earbud has no microphone or is not connected, BlueCaster uses the other one.
+- Changing this setting sets up the stream again.
+- This has not been tested on real earbuds yet. Outside developer mode, BlueCaster always uses **Auto**.
 
 ### Windows default devices {#developer-default-devices}
 
@@ -206,7 +275,7 @@ The microphone's **On** mode keeps the microphone open. An app that records an o
 
 ### Every audio device in the source lists {#every-audio-device}
 
-With **Developer > App settings > Show every audio device in the source lists** on, the **Output Source** and **Input Source** lists offer every device:
+With **Developer > Features > Show every audio device in the source lists** on, the **Output Source** and **Input Source** lists offer every device:
 
 - Outputs without a recording side (speakers etc.) appear under **Monitoring**, since they only play the microphone.
 - VB-CABLE's 16-channel cable appears as *CABLE Output · CABLE In 16ch*: the recording side it shares, then its own name.
@@ -214,7 +283,7 @@ With **Developer > App settings > Show every audio device in the source lists** 
 
 ### Volume Mixer and output mute {#volume-mixer}
 
-With **Developer > App settings > Use the Volume Mixer** on, BlueCaster can mute the PC's output and set each app's volume.
+With **Developer > Features > Use the Volume Mixer** on, BlueCaster can mute the PC's output and set each app's volume.
 
 - **Mute Windows default output while connected** (on the **Volume Mixer** screen; off by default) mutes that device while streaming, and unmutes it when streaming stops.
   - The mute applies to every capture source except the test tone.
@@ -234,19 +303,20 @@ If BlueCaster exits unexpectedly, the device stays muted. Unmute it in Windows.
 
 **Max media packet size** sets the upper limit for the audio data in each Bluetooth packet, from 679 to 1679 bytes. Audio devices that need a different value can each have their own.
 
-- Set it on **Developer > Codec settings**, one field per saved device, or with `--max-packet <bytes>` in CLI mode.
+- Set it on **Developer > Stream > Codec settings**, one field per saved device, or with `--max-packet <bytes>` in CLI mode.
 - The audio device's own limit (MTU) always applies too, and BlueCaster uses the smaller of the two.
 - Changes take effect from the next connection.
+- The value stays saved, but is not used while developer mode is off. The default applies instead.
 
-**1023 (default) is recommended.**
+**1005 (default) is recommended.**
 
-- 1023 fits one Bluetooth baseband packet (3-DH5).
+- 1005 fits one Bluetooth baseband packet (3-DH5).
 - Larger values save only 1-2% overhead, and each lost packet then loses more audio.
 - 679 fits one 2-DH5 packet, and is the minimum LDAC accepts.
 
 ## Send Queue Limit {#send-queue-limit}
 
-**Developer > Codec settings > Send queue limit** sets how long a media packet may wait in the send queue before it is dropped: 50 to 2000 ms (empty = 100 ms).
+**Developer > Stream > Codec settings > Send queue limit** sets how long a media packet may wait in the send queue before it is dropped: 50 to 2000 ms (empty = 100 ms).
 
 - The limit adds no delay itself, and on a good link no packet comes close to it. The limit does not reduce the delay on a good link (see [Latency](usage#latency)).
 - The limit matters only when the radio stalls. A shorter limit then trades a gap in the sound for less delay afterwards.
@@ -317,9 +387,11 @@ In developer mode, **Scan** asks Windows for a fresh Wi-Fi scan, and draws each 
 - On Windows 11 24H2 and later, the list counts as location data. Windows may ask for location access, and with **Let desktop apps access your location** off, Windows returns no list.
 - The scan does not change AFH: Auto still avoids only the PC's own channel (see [Avoiding Wi-Fi channels](usage#avoid-wifi) for why).
 
+In developer mode, the device card also shows **Reported maker**: the maker that the headphones report. This is often the maker of their Bluetooth chip rather than the brand. The log records it on every connection. Include it when you report a problem, so BlueCaster can learn to recognize more headphones.
+
 ### Blend {#afh-blend}
 
-In developer mode, **Avoid Wi-Fi channels** also offers **Blend**, with **Mild**, **Medium** or **Strong**. Blend avoids what Auto avoids, plus Bluetooth channels where two signals point to interference:
+With **Developer > Adapters > Blend mode for avoiding Wi-Fi channels** on, **Avoid Wi-Fi channels** also offers **Blend**, with **Mild**, **Medium** or **Strong**. Blend avoids what Auto avoids, plus Bluetooth channels where two signals point to interference:
 
 - Wi-Fi networks heard within 11 MHz, counted from -90 dBm, in full at -50 dBm.
 - How often the adapter itself left the channel out of its recent channel maps.
@@ -333,7 +405,7 @@ In developer mode, **Avoid Wi-Fi channels** also offers **Blend**, with **Mild**
 - The stricter the setting, the more readily a channel is avoided, and the fewer channels always stay in use.
 - At Mild or Medium, a loud network alone is not enough if the adapter keeps using the channel without trouble.
 - While Blend is active, BlueCaster scans for Wi-Fi every 2 minutes. The scan needs location access, just as **Scan** does. Without it, the adapter's map alone decides.
-- Without developer mode, Blend runs as Auto.
+- With the switch or developer mode off, Blend runs as Auto.
 - In `settings.json` and with `--afh`, the values are `blend-mild`, `blend-medium` and `blend-strong`.
 
 {: .warning }
@@ -378,7 +450,7 @@ The link quality view shows what BlueCaster sends. To see what actually arrives,
 
 You do not need to quit anything first: the window uses the running BlueCaster.
 
-1. With **Settings > Developer mode** on, open **Developer > Peer Receiver Test**.
+1. Open **Tools > Choose tools** and turn on **Peer Receiver Test**, then open **Tools > Peer Receiver Test**.
 2. Leave **Receiver** empty to find the receiver on the local network, or enter its address. **Connect** connects to its statistics.
 3. Choose the codec, its settings and the source (**Test tone** or **System audio**). If needed, set the L2CAP MTU and playout buffer the receiver offers.
 4. Click **Start**. The test checks each step, and shows what this PC sent next to what the receiver counted.
@@ -397,16 +469,128 @@ Notes:
 - Discovery uses a UDP broadcast on port 51201, so both PCs must be on the same network segment. Otherwise, enter the address.
 - See `tools/linux_sink/README.md` for all options and the statistics protocol.
 
+## A2DP Sink {#a2dp-sink}
+
+A phone or another PC streams to BlueCaster, and the audio plays on a Windows output.
+
+- Open **Tools > Choose tools** and turn on **A2DP sink**. Then turn on **Receive audio** in **Tools > A2DP sink**.
+- For 3 minutes, other devices find the PC as an audio receiver. Pair and connect from the phone. A device that paired before can connect later while the tool is on.
+- Choose the output in the tool. The default output is used otherwise.
+- The phone's volume sets the playback volume (AVRCP absolute volume).
+- The codecs: SBC (with SBC XQ), AAC, aptX, aptX HD, aptX LL, FastStream, Opus, Opus 05 and SSC. BlueCaster has no decoder for LDAC, LHDC V5 or aptX Adaptive, so it doesn't offer them.
+- **Allowed codecs** sets which codecs the phone can choose. Change them while **Receive audio** is off. SBC is always allowed. Google's Opus is off by default: a Pixel switched between Opus and aptX HD each time playback started, and no sound played.
+- A stream to headphones keeps running while the tool receives. Both share one adapter's airtime: with a high bit rate codec on both, either stream may stutter. A lower quality for the headphones helps, or a [second adapter](#a2dp-sink-second-adapter).
+- Turning the tool off disconnects the device and makes the PC undiscoverable again. Restarting BlueCaster or Bluetooth turns it off too.
+- The phone's clock never runs exactly at the PC's. BlueCaster plays a little faster or slower to keep the buffer level, without dropping or repeating samples. **Clock correction** shows by how much, in ppm.
+- The tool shows the codec, bit rate, volume, buffer, and counts of lost packets, underruns (audio that came too late) and decoder errors.
+- While the tool is on, **Diagnostics > Receiving** charts these over the last minute, so you can see crackle and drift as they happen. The page also charts the phone's link: signal (RSSI), channel hopping (AFH) and how much radio time the received stream uses. Radio time is estimated from the packets that arrive, so it leaves out resent packets.
+- **Diagnostics > Radio** also shows the phone's link in its own **Receiving** card. When the tool uses the headphones' adapter, **Total incl. receiving** adds up the radio time of both streams. Above about 80 %, either stream may stutter.
+
+From the command line: `bluecaster-core.exe --cli --a2dp-sink`, optionally with `--sink-output <file>.wav` or beside a stream (`-d <address>`). `--sink-codecs sbc,aac,aptxhd,opus` sets the allowed codecs.
+
+{: .warning }
+While the tool is on, any nearby device can pair with the PC without a confirmation. Turn it off when you're done.
+
+### Sending the received audio on {#a2dp-sink-relay}
+
+The received audio can be the source of a stream, so a phone plays through BlueCaster to headphones or to an Auracast broadcast. This works for a phone without LE Audio too.
+
+- On **Audio Devices**, choose **Received over Bluetooth** as the device's source. For a broadcast, choose it as the source on the **Auracast** tab.
+- The audio goes to the stream directly, not through a Windows device. While a stream uses it, the PC's output doesn't play it.
+- The stream sends silence while nothing is received, and keeps running.
+- When the phone's sample rate differs from the stream's, BlueCaster converts it. BlueCaster also follows the phone's clock, so the buffer stays at about 80 ms.
+- The audio is decoded and encoded again. The delay adds up: the phone's link, the 80 ms buffer, then the headphones' or the broadcast's own delay.
+- Outside developer mode, a device with this source sends what Windows plays instead.
+- This works with the tool on a [second adapter](#a2dp-sink-second-adapter) too. Receiving and sending then each have a radio of their own.
+
+From the command line: add `-m bluetooth` to `--a2dp-sink -d <address>` or to `--a2dp-sink --auracast <name>`.
+
+### On a second adapter {#a2dp-sink-second-adapter}
+
+Receiving on a second USB adapter gives receiving and the stream to headphones a radio each. The second adapter must use WinUSB.
+
+- Choose the adapter under **Adapter for receiving**. **Same as for headphones** is the default. The list cannot be changed while only one adapter is on WinUSB.
+- **Adapter for headphones** shows the adapter the headphones use.
+- The second adapter runs in a process of its own while the tool is on. BlueCaster's own Bluetooth stays off that adapter until the tool is turned off.
+- A phone pairs with the second adapter separately. These pairings are kept in `sink-adapter\pairing\`, apart from your headphones' pairings.
+- Turning the tool off or exiting BlueCaster ends that process. If the process stops unexpectedly, the tool turns off and the headphones keep playing.
+- **Diagnostics > Receiving** shows the second adapter's link and radio time. That radio time does not count toward the headphones' adapter.
+- Two adapters next to each other still share the 2.4 GHz band. A USB extension cable helps to put some distance between them.
+- This hasn't been tested with two real adapters yet.
+
+From the command line: add `--sink-adapter <instance ID>` to `--a2dp-sink`. The instance ID is the one `-u` takes.
+## More Headphones {#more-headphones}
+
+Windows audio plays on up to 3 more headphones at once, alongside the stream's own headphones (A2DP only).
+
+- Open **Tools > Choose tools** and turn on **More headphones**. Then choose **Add** next to the saved headphones you want in **Tools > More headphones**.
+- Added headphones connect whenever a stream is running. They reconnect automatically after being turned off or going out of range. **Remove** disconnects them.
+- **Codec.** Added headphones each use their own codec. On **Auto**, BlueCaster picks a codec with a moderate bit rate so that all streams fit on one adapter: the stream's codec if it's AAC, aptX Adaptive, aptX or SBC and the headphones support it, otherwise the first codec on that list that they support. AAC runs at 192 kbps, SBC at bitpool 35, and aptX Adaptive starts at its middle bit rate with ABR. Auto never picks aptX HD, LDAC, LHDC V5, SBC XQ or Opus for added headphones. The **Codec** list shows what Auto picked. You can choose any codec the headphones support, and BlueCaster uses it unchanged. Changing the codec reconnects the headphones.
+- If headphones on Auto keep dropping audio (at least 2% of packets for 15 seconds), BlueCaster reconnects them once at a lower bit rate: AAC at 128 kbps or SBC at bitpool 29. They keep that bit rate until the stream ends or you choose another codec.
+- Added headphones use the stream's sample rate if their codec supports it, up to 48 kHz on Auto. Otherwise, BlueCaster resamples the audio.
+- Added headphones each have their own send queue, ABR and stale-audio drops (see [Stale Audio](#stale-audio)). The stream's own settings (EQ, crossfeed, Swap L/R, volume sync) apply only to the stream's headphones. Headphones you add keep their own volume.
+- **Alignment.** Headphones play each packet a short time after it arrives, and many report this delay (**Device delay** on Diagnostics). BlueCaster sends audio later to headphones with a shorter delay, so all of them play together if their reports are accurate. The tool shows this extra delay as **Sync delay**. If some headphones report the wrong delay, use **Offset** to make them play earlier or later.
+- If added headphones have a longer delay than the stream's own headphones, BlueCaster delays the stream's headphones to match, so their audio pauses once.
+- **Airtime.** One adapter carries every stream. Classic Bluetooth carries about 1 to 1.4 Mbit/s of audio on a good link, and less with interference. Three or four streams of 200 to 380 kbps should fit. High-bit-rate codecs (LDAC, LHDC V5, aptX HD) on two or more headphones may not. A stream that can't keep up drops old audio. If its codec supports ABR, ABR lowers the bit rate. Added headphones always have ABR on. Adding headphones doesn't change the stream's own codec. If that codec uses a high bit rate, choose a lower bit rate on the stream's codec card.
+- Headphones with different codecs may still play slightly apart, even with accurate delay reports. Using the same codec on all of them usually keeps them in closest sync.
+- The A2DP sink tool can run at the same time: a phone that connects to the PC goes to the sink tool, and headphones that BlueCaster connects go to the streams.
+- Doesn't work with LE Audio streams. Headset mode (the voice link) pauses the added headphones along with the stream.
+
+From the command line: `bluecaster-core.exe --cli -d <address> --also <address>[,<address>]`, with `--also-at`, `--also-for`, `--also-offset`, `--also-codec` and `--also-codec-at` (see `--help`).
+
+## PC Audio Link {#pc-audio-link}
+
+Hear other PCs on the headphones connected to this PC. Each PC sends what it plays over your home network. Apps on those PCs can also use the headphones' microphone. Up to 4 PCs can send to one PC.
+
+Pair the PCs once with a code, as you would a Bluetooth device:
+
+1. On every PC, turn on **Settings > Advanced > Developer mode**. Then open **Tools > Choose tools** and turn on **PC audio link**.
+2. On the PC with the headphones, choose **Play other PCs' audio** in **Tools > PC audio link**. When Windows asks, allow BlueCaster through Windows Firewall.
+3. On that PC, select **Allow a new PC** under **Paired PCs**. A 6-digit code appears and stays valid for 2 minutes.
+4. On the sending PC, choose **Send this PC's audio**, then select **Search** under **Receiving PCs on the network**.
+5. Select **Pair** next to the receiving PC, enter the code, and select **Pair** again. The tool shows **Connected to the receiving PC** once the audio is flowing.
+
+More about pairing:
+
+- Pairing closes after 3 wrong codes or 2 minutes. Select **Allow a new PC** again to get a new code.
+- The code appears only in the window where you selected **Allow a new PC**. If you closed that window, select **Get a new code**. The old code then stops working.
+- Both PCs remember the pairing. **Remove** under **Paired PCs** forgets a PC only on the PC where you select it. To unpair two PCs completely, select **Remove** on both.
+- A PC paired with several receiving PCs sends to the one chosen under **Send to**.
+- The audio between paired PCs is encrypted. A PC that isn't paired can't send audio or hear the microphone.
+- While a PC is set to **Play other PCs' audio**, other PCs on the local network can see its PC name when they search.
+
+Some networks block searches between PCs. If the receiving PC doesn't appear in the list, enter its IP address or PC name under **Receiving PC's address**, then select **Search** again. The sending PC then always connects to that address.
+
+All PCs use port 51210 unless you change **Port**. Use the same port on every PC.
+
+**Playback.**
+
+- On the receiving PC, the other PCs' audio plays on the Windows default output and mixes with that PC's own sound. With the usual Output Source, the headphones play both.
+- To send one PC's audio straight to the headphones, choose **Received from another PC** as the device's Output Source on **Audio Devices**. Then only the first PC to send audio plays.
+- The sending PC keeps playing through its own speakers, unless its default output is muted or is a virtual device.
+- The audio arrives about 50 to 100 ms later than the sending PC's own sound.
+- Surround sound is mixed down to stereo on the sending PC.
+- The sending PC shows where it found the receiving PC, and the packets sent and lost. The receiving PC lists each sending PC with its packet counts and whether that PC is playing.
+
+**Microphone.** Apps on the sending PC can use the headphones' microphone, for example for a call:
+
+- On the sending PC, turn on **Use the headphones' microphone on this PC**.
+- Under **Microphone for apps**, choose a virtual cable. The list uses the same cable names as your apps. In the app, choose the same cable as the microphone.
+- If you choose a virtual cable, the sending PC uses the microphone only while an app on that PC records from the cable. With **Default output**, the sending PC uses the microphone as long as **Use the headphones' microphone on this PC** is on.
+- The sending PC shows whether the microphone audio is arriving. The receiving PC marks each PC that uses the microphone.
+- With the headphones' microphone set to **Auto** on the receiving PC's **Audio Devices**, the headphones switch to call quality while a sending PC uses the microphone. Music sounds worse until the sending PC stops using the microphone.
+- The receiving PC's microphone adjustments (gain, noise suppression) don't apply to the audio sent to other PCs.
+
 ## Services and Pairing Keys {#shared-pairing}
 
-A saved device has a **Services** tag on **Audio Devices**.
+With **Developer > Debug > Show services** on, a saved device has a **Services** tag on **Audio Devices**.
 
 - For an LE Audio entry, the tag lists the GATT services the device had at its last connection, with no keys.
-- For a classic device, the tag opens the pairing keys (developer mode only) and the services list.
+- For a classic device, the tag opens the pairing keys (with **Show pairing keys** on) and the services list.
 
 ### Pairing keys {#pairing-keys}
 
-In developer mode, **Pairing keys** comes first, collapsed until you click it. It is a **Name** / **Value** table like the services:
+With **Developer > Debug > Show pairing keys** on, **Pairing keys** comes first, collapsed until you click it. It is a **Name** / **Value** table like the services:
 
 | Name | Value |
 |:-----|:------|
@@ -433,7 +617,7 @@ Anyone with these keys can impersonate the device. Do not share them.
 
 ### Services {#services}
 
-- Below the keys (or alone, outside developer mode), the tag lists the services the device offers, as a **Name** / **GUID** table.
+- Below the keys (or alone, with **Show pairing keys** off), the tag lists the services the device offers, as a **Name** / **GUID** table.
 - **Name** is the Bluetooth name, else the device's own, else a known vendor's name such as Qualcomm GAIA or Google Fast Pair. **Unknown service** appears if there is none.
 - BlueCaster requests the list while the device is connected. Otherwise, the tag shows the list from the device's last connection.
 
@@ -493,7 +677,7 @@ All options of `bluecaster-core.exe --cli` (basic use: [CLI Mode](usage#cli-mode
 |:-------|:------------|
 | `-d <addr>` | Bluetooth address of the headphones / receiver (`AA:BB:CC:DD:EE:FF`; default: the first audio device paired with Windows) |
 | `--device-name <name>` | The device's name, with `-d`, as for a saved device |
-| `--noise-control <mode>` | AirPods: switches to this noise control mode (`off`, `anc`, `transparency`, `adaptive`) once the earbuds support it |
+| `--noise-control <mode>` | Earbuds with noise control: switches to this noise control mode (`off`, `anc`, `transparency`, `adaptive`) once the earbuds support it |
 | `-l` | List the Bluetooth devices paired with Windows and exit |
 | `-u <adapter>` | The USB adapter to use when several have WinUSB: instance ID, device path or `VID:PID` (e.g. `0bda:8771`) |
 | `-c <codec>` | `ldac`, `aptxhd`, `aptxll`, `aptx`, `aptxad`, `aac`, `sbcxq`, `sbc`, `lhdcv5`, `opus`, `opus05`, `ssc`, `faststream`, `auto` (default: `auto`) |
@@ -511,8 +695,8 @@ All options of `bluecaster-core.exe --cli` (basic use: [CLI Mode](usage#cli-mode
 | `--mic-noise-suppression` | With `--headset-mic`: suppresses noise on the microphone |
 | `--rate <hz>` | Capture sample rate (default: 48 kHz, or another rate the device lists if it has no 48 kHz) |
 | `--bits <16\|24>` | Bit depth (default: 24 where the codec carries it) |
-| `--max-packet <bytes>` | Max media packet size, 679-1679, default 1023 (see [Max Media Packet Size](#max-packet)) |
-| `--sbc-blocks <n>`, `--sbc-subbands <n>`, `--sbc-alloc <method>`, `--sbc-bitpool <n>` | SBC / SBC XQ frame setup: blocks 4/8/12/16 (default 16), subbands 4/8 (default 8), allocation `loudness` (default) or `snr`, bitpool (default: by quality) |
+| `--max-packet <bytes>` | Max media packet size, 679-1679, default 1005 (see [Max Media Packet Size](#max-packet)) |
+| `--sbc-blocks <n>`, `--sbc-subbands <n>`, `--sbc-alloc <method>`, `--sbc-bitpool <n>` | SBC / SBC XQ frame setup: blocks 4/8/12/16 (default 16), subbands 4/8 (default 8), allocation `loudness` (default) or `snr`, bitpool (default: by quality; above 53 needs `--unlisted-options`) |
 | `--sbc-mode <mode>` | SBC channel mode: `joint_stereo` (default), `stereo`, `mono` (dual channel is `-c sbcxq`) |
 | `--afh <auto\|off\|6,11>` | AFH host channel classification (see [Link Quality and AFH](usage#link-quality)) |
 | `--remote-sink <host[:port]\|auto>` | Show what the peer receiver gets; without `-d`, stream to that receiver (see [Peer Receiver Test](#receiver)) |
@@ -544,6 +728,7 @@ See [Building](building#emu).
 | `--duration <s>` | Stop after this many seconds |
 | `--sessions <n>` | Stream n times in a row, like Disconnect / Connect in the app |
 | `--restart` | With `--sessions`: restart Bluetooth between them |
+| `--listen-idle` | Before the first session, start Bluetooth and wait for the headphones to connect to the PC on their own |
 | `--restart-on-link` | Restart the session as soon as its link is up, as changing a setting while connecting does |
 | `--wait-off` | Turning the headphones off does not end the run |
 | `--eq <Hz>:<dB>[:<Q>[:<type>]],...` | The Equalizer on with these points; type `peak`, `lowshelf`, `highshelf`, `highpass` or `lowpass` |

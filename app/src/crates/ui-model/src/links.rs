@@ -155,6 +155,55 @@ pub struct BugReport {
     pub what_happened: Option<String>,
     /// The bundle's file name; none when the report comes from an error
     pub bundle: Option<String>,
+    /// "Windows 11 Pro 24H2 (build 26100.2605, x64)" (ipc::ReportFacts);
+    /// without it the info's "OS" line is taken
+    pub windows: Option<String>,
+    /// Another Bluetooth adapter is enabled (ipc::ReportFacts::other_adapters)
+    pub other_adapter: Option<bool>,
+    /// ipc::ReportFacts::wifi_band: "2.4", "5/6", "none"
+    pub wifi: Option<String>,
+}
+
+impl BugReport {
+    /// What the core read about the PC (diag.info's facts), where `self`
+    /// has nothing of its own
+    pub fn with_facts(self, facts: Option<&ipc::ReportFacts>) -> BugReport {
+        let Some(f) = facts else { return self };
+        BugReport {
+            windows: self.windows.or_else(|| f.windows.clone()),
+            other_adapter: self.other_adapter.or(f.other_adapters.map(|n| n > 0)),
+            wifi: self.wifi.or_else(|| f.wifi_band.clone()),
+            ..self
+        }
+    }
+}
+
+/// The issue form's Wi-Fi option for ReportFacts::wifi_band
+fn wifi_option(band: &str) -> Option<&'static str> {
+    Some(match band {
+        "2.4" => "2.4 GHz",
+        "5/6" => "5 or 6 GHz",
+        "none" => "None (wired or off)",
+        _ => return None,
+    })
+}
+
+/// "TP-Link UB500 Adapter (Realtek RTL8761BU, 2357:0604)": the issue
+/// forms' adapter field, as their placeholder has it. The product name is
+/// the one Windows or the device reports (AdapterInfo::windows_name), never
+/// a name the user gave; the chip is the Realtek chip or the vendor.
+pub fn adapter_field(a: &ipc::AdapterInfo) -> String {
+    let id = format!("{:04X}:{:04X}", a.vid, a.pid);
+    let chip = match (&a.realtek_chip, a.vendor.as_str()) {
+        (Some(chip), _) => format!("Realtek {chip}"),
+        (None, "" | "Unknown") => String::new(),
+        (None, vendor) => vendor.to_owned(),
+    };
+    let detail = if chip.is_empty() { id } else { format!("{chip}, {id}") };
+    match a.windows_name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+        Some(name) => format!("{name} ({detail})"),
+        None => detail,
+    }
 }
 
 /// The issue form's dropdown options for a profile's codec
@@ -201,7 +250,7 @@ fn given(s: &Option<String>) -> Option<&str> {
 /// the bundle
 pub fn bug_report_url(r: &BugReport) -> String {
     let mut q = Query::new(&[("template", "bug_report.yml"), ("version", &r.version), ("interface", "Window / tray")]);
-    if let Some(os) = windows_line(&r.info) {
+    if let Some(os) = given(&r.windows).map(str::to_owned).or_else(|| windows_line(&r.info)) {
         q.set("windows", &os);
     }
     if let Some(a) = given(&r.adapter) {
@@ -209,6 +258,12 @@ pub fn bug_report_url(r: &BugReport) -> String {
     }
     if let Some(h) = given(&r.headphones) {
         q.set("headphones", h);
+    }
+    if let Some(other) = r.other_adapter {
+        q.set("other_adapter", if other { "Yes" } else { "No" });
+    }
+    if let Some(wifi) = given(&r.wifi).and_then(wifi_option) {
+        q.set("wifi", wifi);
     }
     if let Some(codec) = given(&r.codec).and_then(codec_option) {
         q.set("codec", codec);
@@ -256,13 +311,27 @@ pub struct ChipReport {
     pub version: String,
     /// "MediaTek (0x0E8D:0x0608) [unsupported]": the user adds where it came from
     pub adapter: String,
+    /// The adapter's USB VID:PID (its line in `info`)
+    pub vid: u16,
+    pub pid: u16,
     /// The probe's summary line
     pub summary: String,
-    /// "copy diagnostic info" text: only the Windows build is taken from it
+    /// "copy diagnostic info" text: the Windows build and the adapter's
+    /// driver ([`driver_text`]) are taken from it
     pub info: String,
     /// The probe report itself, as JSON
     pub report: String,
+    // What the core read about the PC (ipc::ReportFacts); kept after the
+    // probe's own fields
+    /// "Windows 11 Pro 24H2 (build 26100.2605, x64)"; without it the info's
+    /// "OS" line is taken
+    pub windows: Option<String>,
 }
+
+/// The chip report's "What happens" field when the probe report did not
+/// fit in the link: the app put it on the clipboard (the form's own field
+/// stays empty, so GitHub asks for it)
+pub const CHIP_PROBE_PASTE_NOTE: &str = "(BlueCaster copied the probe report to the clipboard: paste it into \"Probe report\" above, or drag the probe-....json file from the Explorer window it opened.)\n\n";
 
 /// Characters of the whole query of a chip report: GitHub refuses very long
 /// URLs (a bug report's info is cut at MAX_INFO_CHARS, plus the other fields)
@@ -273,13 +342,18 @@ const MAX_CHIP_QUERY: usize = 7000;
 pub struct ChipReportLink {
     pub url: String,
     pub attach: bool,
+    /// The report is to go on the clipboard: the issue's text says so
+    /// ([`CHIP_PROBE_PASTE_NOTE`])
+    pub paste: bool,
 }
 
 /// A new chip report with what the probe read. The report itself goes into
 /// the issue when the URL can carry it (attach: false); otherwise its field
 /// stays empty, so GitHub refuses the issue until the file is attached
 /// (attach: true). A file name in the field passed as an answer, and many
-/// reports came without the file (#518).
+/// reports came without the file (#498, #518): a JSON report too long for
+/// the URL goes on the clipboard instead (paste: true), and the issue's
+/// "What happens" field starts with a line that says so.
 pub fn chip_report_url(r: &ChipReport) -> ChipReportLink {
     let title = format!("Chip support: {}", r.summary.split(',').next().unwrap_or_default());
     let mut q = Query::new(&[
@@ -289,12 +363,16 @@ pub fn chip_report_url(r: &ChipReport) -> ChipReportLink {
         ("adapter", &r.adapter),
         ("chip", &r.summary),
     ]);
-    if let Some(os) = windows_line(&r.info) {
+    if let Some(os) = given(&r.windows).map(str::to_owned).or_else(|| windows_line(&r.info)) {
         q.set("windows", &os);
+    }
+    if let Some(driver) = driver_text(&r.info, r.vid, r.pid) {
+        q.set("driver", &driver);
     }
     let mut attach = true;
     // Not JSON: the file is attached instead
-    if serde_json::from_str::<serde_json::Value>(&r.report).is_ok() {
+    let json = serde_json::from_str::<serde_json::Value>(&r.report).is_ok();
+    if json {
         // Readable when it fits, one line when only that fits
         for text in [json_layout(&r.report, true), json_layout(&r.report, false)] {
             let mut p = q.clone();
@@ -307,7 +385,52 @@ pub fn chip_report_url(r: &ChipReport) -> ChipReportLink {
             }
         }
     }
-    ChipReportLink { url: format!("{REPO}/issues/new?{}", q.to_query()), attach }
+    let paste = attach && json;
+    if paste {
+        q.set("notes", CHIP_PROBE_PASTE_NOTE);
+    }
+    ChipReportLink { url: format!("{REPO}/issues/new?{}", q.to_query()), attach, paste }
+}
+
+/// The probe report as it goes on the clipboard for the chip report's
+/// "Probe report" field (ChipReportLink::paste): laid out, in a JSON block
+pub fn chip_probe_paste(report: &str) -> String {
+    format!("```json\n{}\n```\n", json_layout(report, true))
+}
+
+/// What a device report is prefilled with
+/// (.github/ISSUE_TEMPLATE/device_report.yml). Not the headphones: their
+/// name is often the owner's, and the issue is public.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeviceReport {
+    pub version: String,
+    /// [`adapter_field`]
+    pub adapter: Option<String>,
+}
+
+/// A new device report with what the app knows filled in
+pub fn device_report_url(r: &DeviceReport) -> String {
+    let mut q = Query::new(&[("template", "device_report.yml"), ("version", &r.version)]);
+    if let Some(a) = given(&r.adapter) {
+        q.set("adapter", a);
+    }
+    format!("{REPO}/issues/new?{}", q.to_query())
+}
+
+/// The driver details of the adapter `vid`:`pid` in the diagnostic info:
+/// what its line ("RTL8761BU [2357:0604], original driver (BTHUSB); driver
+/// oem12.inf ...; vendor package ...") has after the first "; ", one item
+/// per line, then the lines of its block indented below it ("State: ...",
+/// "Firmware: ...", bluecaster_core::diag::adapter_block). None when the
+/// info has no such line or nothing to tell.
+fn driver_text(info: &str, vid: u16, pid: u16) -> Option<String> {
+    let id = format!("[{vid:04X}:{pid:04X}]");
+    let indent = |l: &str| l.len() - l.trim_start().len();
+    let mut lines = info.lines().skip_while(|l| !l.contains(&id));
+    let line = lines.next()?;
+    let mut out: Vec<&str> = line.split_once("; ").map(|(_, d)| d.split("; ").collect()).unwrap_or_default();
+    out.extend(lines.take_while(|l| indent(l) > indent(line) && !l.trim().is_empty()).map(str::trim));
+    (!out.is_empty()).then(|| out.join("\n"))
 }
 
 /// Valid JSON laid out as JSON.stringify(value, null, 1) (`pretty`) or
@@ -519,11 +642,16 @@ mod tests {
         let link = chip_report_url(&ChipReport {
             version: "3.0.4".into(),
             adapter: "MediaTek (0x0E8D:0x0608) [unsupported]".into(),
+            vid: 0x0E8D,
+            pid: 0x0608,
             summary: "MT7921, ROM 0x8a".into(),
             info: INFO.into(),
             report: json.into(),
+            windows: None,
         });
         assert!(!link.attach);
+        assert!(!link.paste);
+        assert_eq!(get(&link.url, "notes"), None);
         assert_eq!(get(&link.url, "title").as_deref(), Some("Chip support: MT7921"));
         assert_eq!(get(&link.url, "windows").as_deref(), Some("Windows build 26100 (x86_64)"));
         assert!(get(&link.url, "probe").unwrap().starts_with("```json\n{\n \"b\""));
@@ -536,10 +664,64 @@ mod tests {
         ChipReport {
             version: "3.0.2".into(),
             adapter: "Barrot (0x33FA:0x0012)".into(),
+            vid: 0x33FA,
+            pid: 0x0012,
             summary: "Barrot, USB 33FA:0012".into(),
             info: String::new(),
             report,
+            windows: None,
         }
+    }
+
+    #[test]
+    fn the_adapters_driver_comes_from_its_line_in_the_info() {
+        let info = "Adapter\n  RTL8761BU [0BDA:A729], WinUSB driver\n  \
+                    0x33FA:0x0012 [33FA:0012], original driver (brbtusb); driver oem3.inf (brbtusb.inf) 1.2.3.4 Barrot; \
+                    lower filters brbtusb; vendor package brbtusb.inf (oem3.inf) 1.2.3.4, Barrot: brbtusb.sys\n";
+        let link = chip_report_url(&ChipReport { info: info.into(), ..chip_base(String::new()) });
+        assert_eq!(
+            get(&link.url, "driver").as_deref(),
+            Some(
+                "driver oem3.inf (brbtusb.inf) 1.2.3.4 Barrot\nlower filters brbtusb\n\
+                 vendor package brbtusb.inf (oem3.inf) 1.2.3.4, Barrot: brbtusb.sys"
+            )
+        );
+        // An adapter without details, or not in the info
+        assert_eq!(driver_text(info, 0x0BDA, 0xA729), None);
+        assert_eq!(driver_text(info, 0x1234, 0x5678), None);
+    }
+
+    #[test]
+    fn a_chip_report_has_the_drivers_windows_and_the_probe_together() {
+        // An adapter's block of Copy Diagnostics: its line, its state and
+        // firmware below it, then the next adapter
+        let info = "[Adapter]\n  \
+                    0x33FA:0x0012 [33FA:0012], WinUSB driver; generated packages oem14.inf (libwdi WinUSB)\n    \
+                    State: used by BlueCaster\n    \
+                    Firmware: none needed\n  \
+                    Intel [8087:0033], original driver (BTHUSB)\n    \
+                    State: enabled\n\n[Environment]\n  \
+                    Windows: Windows 11 Pro 24H2, build 26100.2605 on x64\n";
+        let windows = Some("Windows 11 Pro 24H2 (build 26100.2605, x64)".to_string());
+        let r = ChipReport { info: info.into(), windows: windows.clone(), ..chip_base(r#"{"a":1}"#.into()) };
+        let link = chip_report_url(&r);
+        assert_eq!(
+            get(&link.url, "driver").as_deref(),
+            Some("generated packages oem14.inf (libwdi WinUSB)\nState: used by BlueCaster\nFirmware: none needed")
+        );
+        assert_eq!(get(&link.url, "windows"), windows);
+        assert!(get(&link.url, "probe").unwrap().contains("\"a\": 1"));
+        assert!(!link.attach && !link.paste);
+        // The probe too long for the link: the driver and Windows fields
+        // stay, the probe goes on the clipboard and the notes say so
+        let big = ChipReport { report: format!(r#"{{"x":"{}"}}"#, "0".repeat(8000)), ..r };
+        let link = chip_report_url(&big);
+        assert!(link.attach && link.paste && link.url.len() < 8000);
+        assert!(get(&link.url, "driver").unwrap().starts_with("generated packages"));
+        assert_eq!(get(&link.url, "windows"), windows);
+        assert_eq!(get(&link.url, "notes").as_deref(), Some(CHIP_PROBE_PASTE_NOTE));
+        // No driver details on its line: its block's lines alone
+        assert_eq!(driver_text(info, 0x8087, 0x0033).as_deref(), Some("State: enabled"));
     }
 
     #[test]
@@ -559,10 +741,141 @@ mod tests {
         let mid = chip_report_url(&chip_base(steps(250)));
         assert!(!mid.attach);
         assert_eq!(get(&mid.url, "probe"), Some(format!("```json\n{}\n```", steps(250))));
-        // Too long either way: GitHub refuses the issue until the file is attached
+        // Too long either way: GitHub refuses the issue until the file is
+        // attached, and the issue's text says it is on the clipboard
         let big = chip_report_url(&chip_base(format!(r#"{{"x":"{}"}}"#, "0".repeat(8000))));
-        assert!(big.attach);
+        assert!(big.attach && big.paste);
         assert_eq!(get(&big.url, "probe"), None);
-        assert!(chip_report_url(&chip_base(String::new())).attach);
+        assert_eq!(get(&big.url, "notes").as_deref(), Some(CHIP_PROBE_PASTE_NOTE));
+        assert!(big.url.len() < 8000);
+        // Nothing to paste: no such line
+        let empty = chip_report_url(&chip_base(String::new()));
+        assert!(empty.attach && !empty.paste);
+        assert_eq!(get(&empty.url, "notes"), None);
+        assert_eq!(chip_probe_paste(r#"{"a":[1]}"#), "```json\n{\n \"a\": [\n  1\n ]\n}\n```\n");
+    }
+
+    #[test]
+    fn chip_report_takes_the_cores_windows_line_and_keeps_non_ascii() {
+        let r = ChipReport {
+            windows: Some("Windows 11 Pro 24H2 (build 26100.2605, ARM64)".into()),
+            info: INFO.into(),
+            adapter: "インテル(R) ワイヤレス Bluetooth(R) (Intel, 8087:0033)".into(),
+            summary: "Intel, USB 8087:0033, Bluetooth 5.3 (HCI 12)".into(),
+            report: r#"{"note":"Ünïcode ✓ 日本語"}"#.into(),
+            ..chip_base(String::new())
+        };
+        let link = chip_report_url(&r);
+        assert_eq!(get(&link.url, "windows").as_deref(), Some("Windows 11 Pro 24H2 (build 26100.2605, ARM64)"));
+        assert_eq!(
+            get(&link.url, "adapter").as_deref(),
+            Some("インテル(R) ワイヤレス Bluetooth(R) (Intel, 8087:0033)")
+        );
+        assert!(get(&link.url, "probe").unwrap().contains("Ünïcode ✓ 日本語"));
+        // A long non-ASCII report: every character takes 6-9 bytes in the
+        // URL; it does not fit and goes to the clipboard
+        let long = ChipReport { report: format!(r#"{{"x":"{}"}}"#, "日本語".repeat(800)), ..r };
+        let link = chip_report_url(&long);
+        assert!(link.paste && link.url.len() < 8000, "{}", link.url.len());
+    }
+
+    #[test]
+    fn the_cores_facts_fill_the_other_fields() {
+        let facts = ipc::ReportFacts {
+            windows: Some("Windows 11 Home 24H2 (build 26100.4652, x64)".into()),
+            other_adapters: Some(1),
+            wifi_band: Some("2.4".into()),
+        };
+        let url = bug_report_url(&base().with_facts(Some(&facts)));
+        // The core's Windows line wins over the info's "OS" line
+        assert_eq!(get(&url, "windows").as_deref(), Some("Windows 11 Home 24H2 (build 26100.4652, x64)"));
+        assert_eq!(get(&url, "other_adapter").as_deref(), Some("Yes"));
+        assert_eq!(get(&url, "wifi").as_deref(), Some("2.4 GHz"));
+        let none = ipc::ReportFacts { other_adapters: Some(0), wifi_band: Some("none".into()), ..facts.clone() };
+        let url = bug_report_url(&base().with_facts(Some(&none)));
+        assert_eq!(get(&url, "other_adapter").as_deref(), Some("No"));
+        assert_eq!(get(&url, "wifi").as_deref(), Some("None (wired or off)"));
+        let five = ipc::ReportFacts { wifi_band: Some("5/6".into()), ..facts.clone() };
+        assert_eq!(get(&bug_report_url(&base().with_facts(Some(&five))), "wifi").as_deref(), Some("5 or 6 GHz"));
+        // Not known: the fields stay for the user (and "I don't know")
+        let unknown = ipc::ReportFacts::default();
+        let url = bug_report_url(&base().with_facts(Some(&unknown)));
+        assert_eq!(get(&url, "other_adapter"), None);
+        assert_eq!(get(&url, "wifi"), None);
+        assert_eq!(get(&url, "windows").as_deref(), Some("Windows build 26100 (x86_64)"));
+        assert_eq!(bug_report_url(&base().with_facts(None)), bug_report_url(&base()));
+        // What the report says itself wins
+        let own = BugReport { other_adapter: Some(false), ..base() }.with_facts(Some(&facts));
+        assert_eq!(get(&bug_report_url(&own), "other_adapter").as_deref(), Some("No"));
+    }
+
+    #[test]
+    fn a_long_non_ascii_log_is_cut_on_a_line_and_the_url_stays_short() {
+        let line = "  T+1.000 INFO  bt_host: 接続中 “<device-1>” Ünïcode ✓\n";
+        let long = INFO.to_owned() + &line.repeat(600);
+        let url = bug_report_url(&BugReport {
+            info: long,
+            headphones: Some("ソニー WH-1000XM5".into()),
+            ..base()
+                .with_facts(Some(&ipc::ReportFacts { windows: Some("Windows 11 Pro".into()), ..Default::default() }))
+        });
+        assert!(url.len() < 8000, "{}", url.len());
+        let logs = get(&url, "logs").unwrap();
+        assert!(logs.ends_with("\n... (cut here: the full text is diagnostics.txt in the bundle)"), "{logs}");
+        // Whole lines only, every character intact
+        let body = logs.trim_end_matches("\n... (cut here: the full text is diagnostics.txt in the bundle)");
+        // (INFO's three lines and its fence come first)
+        assert!(body.lines().skip(4).all(|l| l == line.trim_end_matches('\n')), "{body}");
+        assert_eq!(get(&url, "headphones").as_deref(), Some("ソニー WH-1000XM5"));
+    }
+
+    /// From JSON: fields added later take their defaults
+    fn adapter_info() -> ipc::AdapterInfo {
+        serde_json::from_value(serde_json::json!({
+            "instance_id": r"USB\VID_2357&PID_0604\E848B8C82000",
+            "vid": 0x2357,
+            "pid": 0x0604,
+            "display_name": "RTL8761BU (0x2357:0x0604)",
+            "device_name": "WinUSB Device",
+            "vendor": "Realtek",
+            "driver": "winusb",
+            "driver_service": "WinUSB",
+            "realtek_chip": "RTL8761BU",
+            "firmware_present": true,
+            "firmware_files": [],
+            "address": "E8:48:B8:C8:20:00",
+            "windows_name": "TP-Link UB500 Adapter",
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_adapter_field_names_product_chip_and_usb_id() {
+        let a = adapter_info();
+        assert_eq!(adapter_field(&a), "TP-Link UB500 Adapter (Realtek RTL8761BU, 2357:0604)");
+        let intel = ipc::AdapterInfo {
+            vid: 0x8087,
+            pid: 0x0033,
+            vendor: "Intel".into(),
+            realtek_chip: None,
+            windows_name: Some("インテル(R) ワイヤレス Bluetooth(R)".into()),
+            ..a.clone()
+        };
+        assert_eq!(adapter_field(&intel), "インテル(R) ワイヤレス Bluetooth(R) (Intel, 8087:0033)");
+        let bare = ipc::AdapterInfo { vendor: "Unknown".into(), realtek_chip: None, windows_name: None, ..a };
+        assert_eq!(adapter_field(&bare), "2357:0604");
+        // Never the address or the instance ID
+        assert!(!adapter_field(&adapter_info()).contains("E848"));
+    }
+
+    #[test]
+    fn device_report_has_version_and_adapter() {
+        let url =
+            device_report_url(&DeviceReport { version: "3.1.5".into(), adapter: Some(adapter_field(&adapter_info())) });
+        assert_eq!(get(&url, "template").as_deref(), Some("device_report.yml"));
+        assert_eq!(get(&url, "version").as_deref(), Some("3.1.5"));
+        assert_eq!(get(&url, "adapter").as_deref(), Some("TP-Link UB500 Adapter (Realtek RTL8761BU, 2357:0604)"));
+        assert_eq!(get(&url, "headphones"), None);
+        assert_eq!(get(&device_report_url(&DeviceReport::default()), "adapter"), None);
     }
 }

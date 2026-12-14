@@ -43,7 +43,7 @@ For each fact:
 
 - Vendor-specific values (register addresses, magic values, undocumented
   command codes) never appear in the code. The tester enters them under
-  Developer > Debug.
+  Developer > Adapters.
 - An undocumented command or register write stays in its own module. That module is:
   - **opt-in**: off while its field is empty
   - **limited to its vendor**
@@ -65,7 +65,8 @@ different case.
   - lives in its own module
   - works only with that vendor's headphones
   - can be turned off
-- This exception currently covers AirPods.
+- This exception covers headphones' own control messages in general: AirPods,
+  and the makers' settings under `vendor/`, such as a sound quality mode.
 
 ## Recording it
 

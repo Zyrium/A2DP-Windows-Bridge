@@ -290,6 +290,15 @@ pub struct VoiceDecoder {
     summary_at: u64,
 }
 
+/// What every decoded downlink sample goes through before the render
+/// queue (at the codec's rate, in place): set once by the host
+static DECODED_TAP: std::sync::OnceLock<fn(u32, &mut [i16])> = std::sync::OnceLock::new();
+
+/// Sets [`DECODED_TAP`] (a second call changes nothing)
+pub fn set_decoded_tap(tap: fn(u32, &mut [i16])) {
+    let _ = DECODED_TAP.set(tap);
+}
+
 impl VoiceDecoder {
     pub fn new(codec: VoiceCodec) -> VoiceDecoder {
         let decoder = match codec {
@@ -345,7 +354,29 @@ impl VoiceDecoder {
                     by_status: stats.by_status,
                 });
             }
-            let n = out.push(pcm);
+            let n = match DECODED_TAP.get() {
+                // Developer > Measurements: the pre-gain, the spectrum, the
+                // monitor and the recording, on a copy (in place)
+                Some(tap) => {
+                    let mut n = 0;
+                    let mut buf = [0i16; 256];
+                    for chunk in pcm.chunks(buf.len()) {
+                        let b = &mut buf[..chunk.len()];
+                        b.copy_from_slice(chunk);
+                        tap(rate as u32, b);
+                        let pushed = out.push(b);
+                        n += pushed;
+                        // The queue is full: the rest of the block is
+                        // dropped, as one push drops its tail (no hole in
+                        // the middle)
+                        if pushed < b.len() {
+                            break;
+                        }
+                    }
+                    n
+                }
+                None => out.push(pcm),
+            };
             stats.samples += pcm.len() as u64;
             stats.overflow += (pcm.len() - n) as u64;
             for &x in pcm {

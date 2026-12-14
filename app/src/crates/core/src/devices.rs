@@ -239,6 +239,41 @@ pub fn load_le_presets(dir: &Path) -> BTreeMap<String, LePresets> {
         .unwrap_or_default()
 }
 
+/// An LE Audio entry saved under a private address `from` (an RPA, added
+/// from a scan before its first pairing) moves to the identity address
+/// `to` the pairing told (issue #827): later scans list the device by its
+/// identity, and a dual-mode device shares it with its classic side.
+/// `classic_seen`: the classic devices (address, name) the last scan found;
+/// the classic side of `to` among them is saved with it, so the two are
+/// one device. False: nothing was saved under `from`.
+pub fn move_le_to_identity(
+    dir: &Path,
+    from: &str,
+    to: &str,
+    classic_seen: &[(String, String)],
+) -> std::io::Result<bool> {
+    let all = load_all(dir);
+    let Some(entry) = all.iter().find(|d| d.le_audio && d.address.eq_ignore_ascii_case(from)) else {
+        return Ok(false);
+    };
+    let name = entry.name.clone();
+    if !all.iter().any(|d| d.le_audio && d.address.eq_ignore_ascii_case(to)) {
+        save_le(dir, to, &name)?;
+    }
+    remove_le(dir, from)?;
+    tracing::info!("devices: an LE Audio device saved under a private address moved to its identity address");
+    let classic_saved = all.iter().any(|d| !d.le_audio && d.address.eq_ignore_ascii_case(to));
+    if !classic_saved && let Some((_, seen)) = classic_seen.iter().find(|(a, _)| a.eq_ignore_ascii_case(to)) {
+        save(dir, to, if name.is_empty() { seen } else { &name })?;
+        tracing::info!("devices: its classic side, found by the last scan, saved with it");
+    }
+    let presets = load_le_presets(dir);
+    if let Some(p) = presets.get(&from.to_uppercase()).filter(|_| !presets.contains_key(&to.to_uppercase())) {
+        keep_le_presets(dir, to, p.sinks.clone(), p.mics.clone());
+    }
+    Ok(true)
+}
+
 /// Keeps what an LE Audio device allowed (nothing when it said nothing)
 pub fn keep_le_presets(dir: &Path, address: &str, sinks: Vec<String>, mics: Vec<String>) {
     if sinks.is_empty() {
@@ -365,6 +400,37 @@ mod tests {
         assert!(!classic.iter().any(|(a, _)| a == "00:A2:D0:00:00:71"));
         // Done once
         assert_eq!(save_classic_sides(&dir, &keys), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_le_device_saved_under_an_rpa_moves_to_its_identity_with_its_classic_side() {
+        let dir = temp_dir("identity");
+        let (rpa, identity) = ("4A:00:00:00:00:01", "00:A2:D0:00:00:80");
+        save_le(&dir, rpa, "PX8").unwrap();
+        keep_le_presets(&dir, rpa, vec!["48_4_1".into()], vec![]);
+        let seen = [("00:A2:D0:00:00:81".to_string(), "Other".to_string()), (identity.into(), "PX8 classic".into())];
+        assert!(move_le_to_identity(&dir, rpa, identity, &seen).unwrap());
+        let le: Vec<_> = load_le(&dir).into_iter().map(|d| (d.address, d.name)).collect();
+        assert_eq!(le, [(identity.to_string(), "PX8".to_string())]);
+        // The classic side the scan found, under the saved name; not the other device
+        let classic: Vec<_> = load(&dir).into_iter().map(|d| (d.address, d.name)).collect();
+        assert_eq!(classic, [(identity.to_string(), "PX8".to_string())]);
+        assert_eq!(load_le_presets(&dir)[identity].sinks, ["48_4_1"]);
+        // Done once: nothing under the private address any more
+        assert!(!move_le_to_identity(&dir, rpa, identity, &seen).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_le_device_moved_to_its_identity_without_a_classic_side_found_stays_le_only() {
+        let dir = temp_dir("identity-le-only");
+        save_le(&dir, "4A:00:00:00:00:02", "Buds").unwrap();
+        // Saved under the identity already (a second entry): the one stays
+        save_le(&dir, "00:A2:D0:00:00:82", "Buds").unwrap();
+        assert!(move_le_to_identity(&dir, "4a:00:00:00:00:02", "00:A2:D0:00:00:82", &[]).unwrap());
+        assert_eq!(load_le(&dir).len(), 1);
+        assert!(load(&dir).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

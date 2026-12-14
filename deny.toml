@@ -8,6 +8,11 @@ targets = ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"]
 
 [advisories]
 yanked = "deny"
+ignore = [
+    # Unmaintained, with no fixed release and no vulnerability. gpui-pre
+    # depends on it, so dropping it from ui-model would not remove it.
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained; gpui-pre depends on it" },
+]
 
 [licenses]
 allow = [

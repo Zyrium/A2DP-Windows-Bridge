@@ -23,7 +23,7 @@ For detailed setup instructions, see the [GitHub Pages](https://seiyafunaokajp.g
 **Requirements:**
 
 - Windows 10/11 (x64 or ARM64)
-- Rust (stable, 1.90 or later)
+- Rust via rustup (the first build installs the version set in `rust-toolchain.toml`)
 - Visual Studio 2022 or later with C++ desktop workload (for the C libraries)
 - Git
 - PowerShell 7 (for `build.ps1`) and Python 3.11 or later (for `tools/check_lang.py`)

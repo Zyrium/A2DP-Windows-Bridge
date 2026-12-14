@@ -36,6 +36,11 @@ cases tagged 'mic'. The playback direction is checked as in every case
                  the Game context (--reject-game-enable): the stream is set
                  up again on a new link with the usual configuration, the
                  microphone stays (issue #743)
+  mic-any-chip   stereo headset, no low latency, Game for any controller
+                 (--le-mic-game-any-chip, developer mode's switch): 48 kHz
+                 to it with the Game context, 16 kHz from it, as
+                 mic-ll-game (issue #799; without the switch only a
+                 Qualcomm controller gets it, mic-stereo)
   mic-manual-game  LC3 manual's Game context (--le-preset 48_3_1 --le-game-mic
                  16_2_1): that preset to the headset with the Game context,
                  exactly that microphone preset from it (Conversational)
@@ -70,6 +75,8 @@ CASES = [
          tags=('mic',)),
     Case('mic-ll-game-refused', 'stereo', STEREO, sink_args=['--mic', '--reject-game-enable'],
          bluecaster_args=['--le-low-latency'], tags=('mic',)),
+    Case('mic-any-chip', 'stereo', GAME_DUPLEX, sink_args=['--mic'], bluecaster_args=['--le-mic-game-any-chip'],
+         tags=('mic',)),
     Case('mic-manual-game', 'stereo', r'LC3 48000 Hz 7\.5 ms 90 octets, 2 channel\(s\) over 1 CIS',
          sink_args=['--mic'], bluecaster_args=['--le-preset', '48_3_1', '--le-game-mic', '16_2_1'], tags=('mic',)),
     Case('mic-stereo-agent', 'stereo', STEREO, sink_args=['--mic'], bluecaster_args=['--session-agent'],
@@ -84,6 +91,7 @@ EXPECTED = {
     'mic-rate-16k': ('16_2_2', 16000, 1),
     'mic-ll-game': ('16_2_1', 16000, 1),
     'mic-ll-game-refused': ('32_2_2', 32000, 1),
+    'mic-any-chip': ('16_2_1', 16000, 1),
     'mic-manual-game': ('16_2_1', 16000, 1),
     'mic-stereo-agent': ('32_2_2', 32000, 1),
 }
@@ -192,9 +200,13 @@ def check(case, ctx):
         failures.append(f'microphone planned as {m.group(0)} (expected {preset}, {rate} Hz, {mic_cis} CIS)')
     # Without an explicit preset, the sinks take the microphone's one;
     # not next to the Game context's presets
-    apart = '--le-preset' in case.bluecaster_args or case.name == 'mic-ll-game'
+    apart = '--le-preset' in case.bluecaster_args or case.name in ('mic-ll-game', 'mic-any-chip')
     if apart == (FOLLOW in log):
         failures.append(f'bluecaster.log: "{FOLLOW}..." ' + ('missing' if FOLLOW not in log else 'although apart'))
+    # The stereo headset's Game context next to the microphone without low
+    # latency: for any controller with the switch (issue #799)
+    if case.name == 'mic-any-chip' and 'one stereo headset with Game available (any controller' not in log:
+        failures.append('bluecaster.log: no "one stereo headset with Game available (any controller ..."')
     if case.name == 'mic-ll-game-refused':
         for line in ('Game context available: 48_5_1, 48_3_1 first', 'trying the usual configuration'):
             if line not in log:

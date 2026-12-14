@@ -1,10 +1,10 @@
 //! The headset microphone's chain: gain → noise suppression → noise gate →
-//! limiter, at the microphone's own rate (noise suppression goes through
+//! compressor → limiter, at the microphone's own rate (noise suppression goes through
 //! 48 kHz inside [`Denoiser`]). Everything off is no processing at all: the
 //! caller passes the samples by ([`MicSettings::is_active`]).
 
 use crate::denoise::Denoiser;
-use crate::dynamics::{GATE_OFF_DB, Limiter, NoiseGate, db_to_lin};
+use crate::dynamics::{Compressor, GATE_OFF_DB, Limiter, NoiseGate, db_to_lin};
 
 /// The gain's range in dB
 pub const GAIN_MIN_DB: f32 = -12.0;
@@ -23,23 +23,30 @@ pub struct MicSettings {
     pub suppression: f32,
     /// The gate's threshold in dBFS; [`GATE_OFF_DB`] or lower: off
     pub gate_db: f32,
+    /// 0..1: how hard the compressor evens out the level; 0: off
+    pub compressor: f32,
 }
 
 impl Default for MicSettings {
     fn default() -> Self {
-        MicSettings { gain_db: 0.0, suppression: 0.0, gate_db: GATE_OFF_DB }
+        MicSettings { gain_db: 0.0, suppression: 0.0, gate_db: GATE_OFF_DB, compressor: 0.0 }
     }
 }
 
 impl MicSettings {
     /// Anything to do: off, the samples pass untouched
     pub fn is_active(&self) -> bool {
-        self.gain_db != 0.0 || self.suppresses() || self.gate_db > GATE_OFF_DB
+        self.gain_db != 0.0 || self.suppresses() || self.gate_db > GATE_OFF_DB || self.compresses()
     }
 
     /// Noise suppression is on
     pub fn suppresses(&self) -> bool {
         self.suppression > 0.0
+    }
+
+    /// The compressor is on
+    pub fn compresses(&self) -> bool {
+        self.compressor > 0.0
     }
 
     /// Within the ranges the chain takes
@@ -48,6 +55,7 @@ impl MicSettings {
             gain_db: if self.gain_db.is_finite() { self.gain_db.clamp(GAIN_MIN_DB, GAIN_MAX_DB) } else { 0.0 },
             suppression: if self.suppression.is_finite() { self.suppression.clamp(0.0, 1.0) } else { 0.0 },
             gate_db: if self.gate_db.is_finite() { self.gate_db.clamp(GATE_OFF_DB, GATE_MAX_DB) } else { GATE_OFF_DB },
+            compressor: if self.compressor.is_finite() { self.compressor.clamp(0.0, 1.0) } else { 0.0 },
         }
     }
 }
@@ -62,6 +70,7 @@ pub struct MicChain {
     denoiser: Option<Box<Denoiser>>,
     denoising: bool,
     gate: NoiseGate,
+    compressor: Compressor,
     limiter: Limiter,
     /// Ran the block before: a chain that starts again starts clean
     active: bool,
@@ -76,6 +85,7 @@ impl MicChain {
             denoiser: rate.is_multiple_of(100).then(|| Box::new(Denoiser::new(rate))),
             denoising: false,
             gate: NoiseGate::new(sr),
+            compressor: Compressor::new(sr),
             limiter: Limiter::new(sr),
             active: false,
         }
@@ -110,6 +120,7 @@ impl MicChain {
         if !std::mem::replace(&mut self.active, true) {
             self.gain = target;
             self.denoising = false;
+            self.compressor.reset();
         }
 
         // Linear ramp to the new gain over the block: no zipper noise while dragging
@@ -133,6 +144,7 @@ impl MicChain {
         }
 
         self.gate.process(buf, settings.gate_db);
+        self.compressor.process(buf, settings.compresses().then_some(settings.compressor));
         self.limiter.process(buf, LIMITER_CEILING_DB);
         true
     }
@@ -220,9 +232,27 @@ mod tests {
 
     #[test]
     fn clamped_keeps_values_in_range() {
-        let s = MicSettings { gain_db: 99.0, suppression: 7.0, gate_db: 0.0 }.clamped();
-        assert_eq!((s.gain_db, s.suppression, s.gate_db), (GAIN_MAX_DB, 1.0, GATE_MAX_DB));
+        let s = MicSettings { gain_db: 99.0, suppression: 7.0, gate_db: 0.0, compressor: 3.0 }.clamped();
+        assert_eq!((s.gain_db, s.suppression, s.gate_db, s.compressor), (GAIN_MAX_DB, 1.0, GATE_MAX_DB, 1.0));
         assert_eq!(MicSettings { suppression: f32::NAN, ..MicSettings::default() }.clamped().suppression, 0.0);
+    }
+
+    #[test]
+    fn compressor_brings_quiet_speech_up() {
+        let s = MicSettings { compressor: 0.5, ..MicSettings::default() };
+        assert!(s.is_active());
+        // Quiet comes up by far more than loud: the range narrows
+        let quiet = tone(16_000, db_to_lin(-36.0), 16_000);
+        let loud = tone(16_000, db_to_lin(-6.0), 16_000);
+        let (q, l) = (run(16_000, &quiet, &s, 120), run(16_000, &loud, &s, 120));
+        let range = lin_to_db(rms(&l[8_000..])) - lin_to_db(rms(&q[8_000..]));
+        assert!(range < 20.0, "{range:.1} dB");
+        assert!(lin_to_db(rms(&q[8_000..]) / rms(&quiet[8_000..])) > 12.0);
+        // Nothing past the limiter's ceiling
+        assert!(peak(&l) <= db_to_lin(LIMITER_CEILING_DB) + 1e-6);
+        // No added delay: the compressor looks at the sample it changes
+        let chain = MicChain::new(16_000);
+        assert_eq!(chain.latency(&s), (0.0015f32 * 16_000.0) as usize);
     }
 
     #[test]
@@ -247,7 +277,7 @@ mod tests {
         for rate in [16_000u32, 32_000, 48_000] {
             let secs = 30;
             let input = tone(rate, 0.2, rate as usize * secs);
-            let s = MicSettings { gain_db: 12.0, suppression: 1.0, gate_db: -50.0 };
+            let s = MicSettings { gain_db: 12.0, suppression: 1.0, gate_db: -50.0, compressor: 0.5 };
             let mut chain = MicChain::new(rate);
             let mut buf = input.clone();
             let t = std::time::Instant::now();

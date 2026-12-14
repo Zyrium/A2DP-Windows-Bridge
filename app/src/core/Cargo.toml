@@ -10,6 +10,13 @@ publish.workspace = true
 name = "bluecaster-core"
 path = "src/main.rs"
 
+[features]
+default = ["le-game-codec"]
+# Game Mode (vendor codec, experimental): the le-game-codec crate's encoder.
+# On by default; the app offers it only while its Developer setting is on
+# (off by default). --no-default-features builds without it
+le-game-codec = ["bluecaster-core/le-game-codec", "pipeline/le-game-codec"]
+
 [dependencies]
 bluecaster-core.workspace = true
 bt-host.workspace = true
@@ -23,6 +30,10 @@ codec = { workspace = true, features = ["default"] }
 # cli.rs: --eq's points
 dsp.workspace = true
 ipc.workspace = true
+# cli.rs: the PC audio link's identities and discovery (--pc-link-pair)
+lan-audio.workspace = true
+# state.rs: the pairing code wiped once it is in pc_link.pairing_open's answer
+zeroize = "1"
 win-sys.workspace = true
 input-helper.workspace = true
 audio-capture.workspace = true

@@ -20,6 +20,8 @@ pub(crate) struct SilenceFill {
     silent_since: Option<Duration>,
     /// Frames of silence delivered in the current stretch
     emitted: u64,
+    /// How far behind `now` the fill stays
+    behind: Duration,
 }
 
 /// At most this much silence in one go. A larger gap means the thread did
@@ -43,7 +45,17 @@ impl SilenceFill {
     /// stream start.
     pub fn new(sample_rate: u32, period: Duration, now: Duration) -> SilenceFill {
         let threshold = (period * 2).max(MIN_THRESHOLD);
-        SilenceFill { sample_rate, threshold, last_audio: now, silent_since: None, emitted: 0 }
+        SilenceFill { sample_rate, threshold, last_audio: now, silent_since: None, emitted: 0, behind: Duration::ZERO }
+    }
+
+    /// The fill stays `behind` the time it is asked for. A packet that ends
+    /// a silent stretch holds the device period before its arrival, and the
+    /// fill was last asked up to a period before that: filled to the moment,
+    /// the stream is longer than real time by half a period on average each
+    /// time audio returns; half a period behind, by nothing on average
+    pub fn stay_behind(mut self, behind: Duration) -> SilenceFill {
+        self.behind = behind;
+        self
     }
 
     /// A captured packet arrived at `now`
@@ -62,7 +74,7 @@ impl SilenceFill {
             return 0;
         }
         let since = *self.silent_since.get_or_insert(self.last_audio);
-        let due = frames(now.saturating_sub(since), self.sample_rate);
+        let due = frames(now.saturating_sub(self.behind).saturating_sub(since), self.sample_rate);
         let n = due.saturating_sub(self.emitted);
         let max = frames(MAX_BURST, self.sample_rate);
         if n > max {
@@ -170,6 +182,18 @@ mod tests {
         f.on_audio(70 * MS);
         assert_eq!(f.poll(110 * MS), 0);
         assert_eq!(f.poll(120 * MS), 2400);
+    }
+
+    #[test]
+    fn stays_behind_by_what_it_is_told() {
+        let mut f = SilenceFill::new(48_000, PERIOD, Duration::ZERO).stay_behind(5 * MS);
+        // Starts as soon as without, 5 ms short of the moment
+        assert_eq!(f.poll(49 * MS), 0);
+        assert_eq!(f.poll(50 * MS), 45 * 48);
+        assert_eq!(f.poll(60 * MS), 10 * 48);
+        // A new stretch starts behind again
+        f.on_audio(70 * MS);
+        assert_eq!(f.poll(120 * MS), 45 * 48);
     }
 
     #[test]

@@ -127,7 +127,12 @@ impl Recorder {
     /// installed) at its own rate
     pub fn open(id: &str) -> Result<Recorder, String> {
         let source = Source::CaptureDevice { id: id.to_string() };
-        let options = audio_capture::CaptureOptions { preferred_rate: None, fill_silence: false, raw: true };
+        let options = audio_capture::CaptureOptions {
+            preferred_rate: None,
+            fill_silence: false,
+            raw: true,
+            silence_behind: false,
+        };
         let capture = audio_capture::Capture::open(&source, &options).map_err(|e| without_id(&e))?;
         let f = capture.format();
         tracing::info!("measurements: recorder {} Hz, {} channel(s), {:?}", f.sample_rate, f.channels, f.sample_format);

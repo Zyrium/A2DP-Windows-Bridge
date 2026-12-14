@@ -37,6 +37,7 @@ pub mod events;
 mod ffi;
 mod le;
 mod le_bonds;
+pub mod sbc_decoder;
 mod stack;
 mod timer_resolution;
 mod transport;
@@ -104,6 +105,10 @@ pub enum Source {
     /// [`Stack::l2cap_register_service`]): their events, and their data
     /// (L2CAP_DATA_PACKET, channel = local cid)
     L2capClassic,
+    /// Media packets of the A2DP sink tool's stream endpoints
+    /// (L2CAP_DATA_PACKET, channel = local SEID): the RTP packet as the
+    /// remote sent it, after [`Stack::sink_init`]
+    SinkMedia,
 }
 
 impl Source {
@@ -126,6 +131,7 @@ impl Source {
             15 => Source::Hid,
             16 => Source::L2capCbm,
             17 => Source::L2capClassic,
+            18 => Source::SinkMedia,
             _ => Source::Hci,
         }
     }

@@ -471,7 +471,10 @@ fn capture_loop(
     let fmt = stream.format;
     let frame_bytes = fmt.bytes_per_frame();
     let start = Instant::now();
-    let mut fill = options.fill_silence.then(|| SilenceFill::new(fmt.sample_rate, stream.period, Duration::ZERO));
+    let behind = if options.silence_behind { stream.period / 2 } else { Duration::ZERO };
+    let mut fill = options
+        .fill_silence
+        .then(|| SilenceFill::new(fmt.sample_rate, stream.period, Duration::ZERO).stay_behind(behind));
     // Allocated up front (100 ms) and only grown for an unusually large
     // packet, so the loop does not allocate
     let initial = fmt.frames_in(Duration::from_millis(100)).max(1) * frame_bytes;

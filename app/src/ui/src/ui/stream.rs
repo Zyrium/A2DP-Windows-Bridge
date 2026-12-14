@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -24,7 +25,7 @@ use gpui_kit::{
     SharedString, StatefulInteractiveElement as _, Styled as _, Task, WeakEntity, Window, div, point, px,
 };
 use ipc::{
-    AdapterInfo, DiagInfo, DiagInfoParams, ErrorInfo, Method, Msg, NoiseMode, Profile, StreamState, StreamStatus,
+    AdapterInfo, DiagInfo, DiagInfoParams, ErrorInfo, Method, Msg, Profile, RepairAction, StreamState, StreamStatus,
     WindowsPairedDevice,
 };
 use ui_model::format::{frame_ms, kbps, khz, percent_to_volume, volume_percent};
@@ -32,6 +33,7 @@ use ui_model::i18n::{t, tm};
 use ui_model::links::{BugReport, bug_report_url};
 use ui_model::profile::AudioEntry;
 use ui_model::t;
+use ui_model::view::adapter::adapter_name;
 use ui_model::view::stream::{self as model, BatteryTone, FixAction, QualityStatus};
 
 // The decisions the screens draw with
@@ -500,34 +502,16 @@ pub fn bud_batteries(_key: &str, s: &StreamStatus, cx: &App) -> Option<AnyElemen
     )
 }
 
-/// The earbuds' listening modes in a list, the one in force shown ("—"
-/// while unknown); a choice asks the earbuds for it, which shows once they
-/// confirm it. A list, not a strip of every mode: four modes did not fit a
-/// narrow card (#595).
-pub fn noise_row(key: &str, s: &StreamStatus, cx: &App) -> Option<AnyElement> {
-    let (choices, current) = model::noise_choices(s);
-    if choices.is_empty() {
-        return None;
-    }
+/// The earbuds' low latency (Huawei, issue #842) as they report it; a change
+/// is kept in the profile for each connection and shows once they confirm it
+pub fn low_latency_row(key: &str, s: &StreamStatus, cx: &App) -> Option<AnyElement> {
+    let on = model::low_latency(s)?;
     let p = *cx.palette();
-    let mut list: Vec<super::Choice<Option<NoiseMode>>> =
-        choices.into_iter().map(|(m, label)| super::Choice::new(Some(m), label)).collect();
-    if current.is_none() {
-        list.insert(0, super::Choice::new(None, t("ui.codec.none")).disabled(true));
-    }
-    let label = t("ui.home.noise_control");
-    let select = super::select_labelled(
-        SharedString::from(format!("noise-{key}")),
-        label.clone(),
-        &current,
-        list,
-        false,
-        |mode: &Option<NoiseMode>, _, cx| {
-            if let Some(mode) = *mode {
-                app::send(Method::StreamSetNoiseControl { mode }, cx);
-            }
-        },
-    );
+    let label = t("ui.home.low_latency");
+    let switch = Switch::new(SharedString::from(format!("low-latency-{key}")))
+        .checked(on)
+        .accessibility_label(label.clone())
+        .on_change(|on: &bool, _, cx| app::send(Method::ProfileSetEarbudsLowLatency { name: None, on: *on }, cx));
     Some(
         div()
             .flex()
@@ -536,7 +520,7 @@ pub fn noise_row(key: &str, s: &StreamStatus, cx: &App) -> Option<AnyElement> {
             .gap(theme::S3)
             .min_w_0()
             .child(div().min_w_0().truncate().text_color(p.text_2).child(label))
-            .child(div().flex_none().child(select))
+            .child(div().flex_none().child(switch))
             .into_any_element(),
     )
 }
@@ -594,6 +578,9 @@ pub struct CodecBadge {
     /// Before the details' box, on its line (the card's EQ button, above
     /// the microphone's button, so both boxes start at one edge)
     pub lead: Option<AnyElement>,
+    /// The maker's app hint is on the screen already (Home's bar): the
+    /// warning's tooltip gives the plain reason instead
+    pub hint_shown: bool,
 }
 
 /// The codec in two lines (issue #86): its name, then what it runs with in
@@ -609,7 +596,7 @@ pub fn codec_badge(opts: CodecBadge, cx: &App) -> Option<AnyElement> {
     // The bit rate lowered while the link is slow after the microphone (#86)
     let slow = s.slow_link;
     let message_key = s.message.key.as_str();
-    let help = model::fallback_help(i, message_key);
+    let help = model::fallback_help(i, &s.message, opts.hint_shown);
     let note = model::fallback_note(i, message_key);
     let key = (!note.is_empty()).then(|| format!("{}|{}|{note}", s.profile.as_deref().unwrap_or(""), i.codec));
     let fresh = note_fresh(key, cx);
@@ -931,7 +918,7 @@ pub fn mic_row(entry: &AudioEntry, cx: &App) -> Option<AnyElement> {
 
 /// The link's quality now: none unless it streams, whatever the last
 /// samples said
-fn quality_now(cx: &App) -> Option<LinkQuality> {
+pub fn quality_now(cx: &App) -> Option<LinkQuality> {
     let core = app::core(cx);
     let core = core.read(cx);
     if core.snap()?.stream.state != StreamState::Streaming {
@@ -1070,6 +1057,7 @@ pub fn fix_icon(fix: &FixAction) -> IconName {
         FixAction::FirmwarePage(_) => IconName::Open,
         FixAction::RestartAdapter => IconName::ArrowReset,
         FixAction::Retry(_) | FixAction::Repair { .. } => IconName::ArrowSync,
+        FixAction::RepairAdapter { .. } => IconName::Shield,
         FixAction::Codecs => IconName::Headphones,
         FixAction::Devices => IconName::Bluetooth,
         FixAction::Diagnostics => IconName::Pulse,
@@ -1128,7 +1116,93 @@ pub fn run_fix(fix: &FixAction, window: &mut Window, cx: &mut App) -> Task<()> {
             repair_dialog(address.clone(), *le_audio, profile.clone(), window, cx);
             Task::ready(())
         }
+        FixAction::RepairAdapter { instance_id, action } => {
+            repair_adapter(instance_id.clone(), *action, Vec::new(), cx)
+        }
     }
+}
+
+/// adapter.repair (an administrator prompt, the driver stays or moves as
+/// the adapter's health said) -> done when it ended; "working properly"
+/// once it works, else the core's reason as a notice. `packages`: the
+/// generated driver packages the user confirmed for removal with it
+/// ([`confirm_packages`])
+pub fn repair_adapter(instance_id: String, action: RepairAction, packages: Vec<String>, cx: &mut App) -> Task<()> {
+    let name = snap(cx)
+        .and_then(|s| s.adapter.adapters.iter().find(|a| a.instance_id == instance_id).map(adapter_name))
+        .unwrap_or_default();
+    let remove_packages = (!packages.is_empty()).then_some(packages);
+    let task = app::run(
+        app::request::<Vec<AdapterInfo>>(
+            Method::AdapterRepair { instance_id: instance_id.clone(), action, remove_packages },
+            cx,
+        ),
+        cx,
+    );
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let Some(list) = task.await else { return };
+        // Moved and assigned, but Windows still has to load WinUSB
+        let restart = list.iter().any(|x| x.instance_id == instance_id && x.restart_needed);
+        cx.update(|cx| {
+            if action == RepairAction::MoveDriver {
+                let key = if restart { "ui.adapter.assigned_restart" } else { "ui.adapter.assigned" };
+                let kind = if restart { NoticeKind::Error } else { NoticeKind::Info };
+                app::notify(t!(key, &name), kind, cx);
+            } else if action == RepairAction::RemovePackages {
+                app::notify(t!("ui.adapter.restored", &name), NoticeKind::Info, cx);
+            } else {
+                app::notify(t!("ui.adapter.repaired", &name), NoticeKind::Info, cx);
+            }
+        });
+    })
+}
+
+/// The driver packages another tool generated, one per line, under the
+/// note that they go: what the dialogs that remove them show
+fn packages_note(a: &AdapterInfo, packages: &[String], also: bool, cx: &App) -> Div {
+    let p = *cx.palette();
+    div()
+        .flex()
+        .flex_col()
+        .gap(theme::S1)
+        .child(div().child(t(if also { "ui.adapter.packages_remove_also" } else { "ui.adapter.packages_remove" })))
+        .children(
+            packages
+                .iter()
+                .map(|n| div().pl(theme::S3).text_color(p.text_2).child(ui_model::view::adapter::package_line(a, n))),
+        )
+}
+
+/// Asks before a repair that removes driver packages another tool
+/// generated (`packages`, named in the dialog), then runs it; `on_go` gets
+/// the confirmed names. `title`: the repair's button text.
+pub fn confirm_packages(
+    a: AdapterInfo,
+    title: String,
+    packages: Vec<String>,
+    also: bool,
+    on_go: impl Fn(Vec<String>, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let shown = packages.clone();
+    dialog::ask(
+        Question::new(title.clone()).confirm(title).confirm_icon(IconName::Shield).danger(),
+        move |_, cx| {
+            let p = *cx.palette();
+            div()
+                .flex()
+                .flex_col()
+                .gap(theme::S3)
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(a.display_name.clone()))
+                .child(packages_note(&a, &shown, also, cx))
+                .child(div().text_color(p.text_2).child(t("ui.adapter.uac_note")))
+                .into_any_element()
+        },
+        move |_, cx| on_go(packages.clone(), cx),
+        window,
+        cx,
+    );
 }
 
 /// Asks, then pairs the profile's device again: its keys go
@@ -1177,10 +1251,12 @@ fn repair_dialog(address: String, le_audio: bool, profile: String, window: &mut 
 }
 
 /// The core's diagnostic info, masked, without its fence ("" when it does
-/// not answer)
-fn diag_info(cx: &App) -> Task<String> {
+/// not answer), and the facts a report's form takes
+fn diag_info(cx: &App) -> Task<(String, Option<ipc::ReportFacts>)> {
     let task = app::request::<DiagInfo>(Method::DiagInfo(Some(DiagInfoParams { mask: Some(true) })), cx);
-    cx.spawn(async move |_: &mut AsyncApp| task.await.map(|d| model::diag_info_body(&d.text)).unwrap_or_default())
+    cx.spawn(async move |_: &mut AsyncApp| {
+        task.await.map(|d| (model::diag_info_body(&d.text), d.facts)).unwrap_or_default()
+    })
 }
 
 /// Copies a report, ready to paste: `head` (the error, the crash),
@@ -1188,7 +1264,7 @@ fn diag_info(cx: &App) -> Task<String> {
 pub fn copy_report(head: String, details: String, cx: &App) {
     let info = diag_info(cx);
     cx.spawn(async move |cx: &mut AsyncApp| {
-        let info = info.await;
+        let (info, _) = info.await;
         let report = model::report_text(&head, &details, &info);
         cx.update(|cx| {
             host::copy_text(report.text, cx);
@@ -1203,10 +1279,11 @@ pub fn copy_report(head: String, details: String, cx: &App) {
 pub fn open_report(head: String, details: String, cx: &App) {
     let info = diag_info(cx);
     cx.spawn(async move |cx: &mut AsyncApp| {
-        let info = info.await;
+        let (info, facts) = info.await;
         let report = model::report_text(&head, &details, &info);
         cx.update(|cx| {
-            let extra = BugReport { what_happened: Some(format!("{head}\n\n")), ..BugReport::default() };
+            let extra = BugReport { what_happened: Some(format!("{head}\n\n")), ..BugReport::default() }
+                .with_facts(facts.as_ref());
             let url = match snap(cx) {
                 Some(snap) => bug_report_for(&snap, &report.log, extra),
                 None => bug_report_url(&BugReport { info: report.log.clone(), ..extra }),
@@ -1390,6 +1467,15 @@ pub fn winusb_dialog(
                         })))
                     }
                 })
+                // Another tool's driver packages go with the restore, named
+                // here; one another adapter uses keeps it on WinUSB
+                .when(mode == WinusbMode::Restore, |d| {
+                    let packages = ui_model::view::adapter::packages_for(&adapter, None);
+                    d.when(!packages.is_empty(), |d| d.child(packages_note(&adapter, &packages, true, cx)))
+                        .when_some(ui_model::view::adapter::restore_blocked(&adapter), |d, m| {
+                            d.child(ui::banner_line(BannerKind::Warn, m.into(), div().into_any_element(), cx))
+                        })
+                })
                 .child(div().text_color(p.text_2).child(t("ui.adapter.uac_note")))
                 .into_any_element()
         }
@@ -1410,8 +1496,12 @@ fn winusb_go(a: AdapterInfo, mode: WinusbMode, on_close: OnWinusbClose, cx: &mut
     let id = a.instance_id.clone();
     let assign = (mode == WinusbMode::Assign)
         .then(|| app::request::<Vec<AdapterInfo>>(Method::AdapterAssignWinusb { instance_id: id.clone() }, cx));
-    let restore = (mode == WinusbMode::Restore)
-        .then(|| app::request::<serde_json::Value>(Method::AdapterRestoreDriver { instance_id: id.clone() }, cx));
+    // The packages the dialog named go with the restore
+    let packages = ui_model::view::adapter::packages_for(&a, None);
+    let remove_packages = (!packages.is_empty()).then_some(packages);
+    let restore = (mode == WinusbMode::Restore).then(|| {
+        app::request::<serde_json::Value>(Method::AdapterRestoreDriver { instance_id: id.clone(), remove_packages }, cx)
+    });
     cx.spawn(async move |cx: &mut AsyncApp| {
         let done = match (assign, restore) {
             (Some(task), _) => match task.await {

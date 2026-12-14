@@ -2,6 +2,13 @@
 
 All notable changes in this fork (**Zyrium/A2DP-Windows-Bridge**) are documented in this file.
 
+## [v3.1.6] - 2026-12-14
+
+### Upstream Sync
+- Merged upstream **BlueCaster v3.1.6** (`SeiyaFunaokaJP/BlueCaster`), including A2DP Sink (`a2dp-sink`), PC Link, More Headphones / earbuds EQ (`buds_eq`), shortcut keys, MediaTek/Intel/Broadcom/Realtek driver & firmware improvements, and GPUI UI updates.
+- Resolved `bt-host` (`gatt_client::waiting_for`) for `Op::WriteNoResponse`, `ipc/bindings/Event.ts` (`Event::Qcy`), `home.rs` (`bitrate_picker`), and kept the fork's `.github/workflows/release.yml`.
+- Updated `app/lang/pt-BR.json` (`2111` keys, `0` missing keys vs `en.json`).
+
 ## [v3.1.3] - 2026-12-08
 
 ### Upstream Sync

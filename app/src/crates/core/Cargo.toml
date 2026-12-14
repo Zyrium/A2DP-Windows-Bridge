@@ -9,8 +9,15 @@ publish.workspace = true
 [lib]
 name = "bluecaster_core"
 
+[features]
+default = ["le-game-codec"]
+# Game Mode (vendor codec, experimental): see bluecaster-core-exe
+le-game-codec = ["pipeline/le-game-codec"]
+
 [dependencies]
 bt-host.workspace = true
+# sink.rs: the A2DP sink tool's decoders (developer mode)
+a2dp-sink.workspace = true
 # LE Audio (experimental): plans, SDU sets, --le-sim-volume, the MCP backend
 le-audio.workspace = true
 hci-transport.workspace = true
@@ -41,6 +48,10 @@ time = { version = "0.3", features = ["local-offset"] }
 if-addrs = "0.15"
 # firmware.rs: checks the Realtek files fetched from linux-firmware
 sha2 = "0.10"
+# pc_link.rs: the PC audio link's sender and receiver
+lan-audio.workspace = true
+# pc_link_keys.rs: the keys' plain text wiped after use
+zeroize = "1"
 
 [dev-dependencies]
 # le_stream.rs tests: a microphone ring without a stack

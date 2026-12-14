@@ -7,7 +7,7 @@
 
 use ipc::Device;
 
-use crate::codecs::CodecFields;
+use crate::codecs::{BITPOOL_MAX_UNLISTED, CodecFields};
 use crate::format::parse_address;
 
 pub const SBC_BLOCKS: [u32; 4] = [4, 8, 12, 16];
@@ -163,8 +163,14 @@ pub fn sbc_setup(p: &impl CodecFields, rate: u32, caps: Option<&SbcCaps>) -> Sbc
     } else {
         "joint_stereo".to_owned()
     };
-    // SBC XQ not held to the device's list: up to SBC's 53 (issue #86)
-    let max = if xq && !p.unlisted_options { xq_max_bitpool(rate) } else { 53 };
+    // Not held to the device's list: up to 250 (issues #86, #839)
+    let max = if p.unlisted_options {
+        BITPOOL_MAX_UNLISTED
+    } else if xq {
+        xq_max_bitpool(rate)
+    } else {
+        53
+    };
     let asked = u32::from(if xq { p.sbcxq_bitpool } else { p.sbc_bitpool });
     let auto = if xq { xq_bitpool(&p.quality, rate) } else { quality_bitpool(&p.quality) };
     // Never below the profile's minimum (issue #86)
@@ -233,6 +239,7 @@ pub(crate) mod mock {
             quality: "hq".into(),
             abr: false,
             lhdcv5_low_latency: false,
+            earbuds_low_latency: false,
             aptxad_source_timed: false,
             codec_fallback: true,
             codec_forced: false,
@@ -255,6 +262,8 @@ pub(crate) mod mock {
             hearing_aid_delay_ms: 0,
             hearing_aid_volume: -20,
             le_low_latency: false,
+            le_game: false,
+            mic_gain_db: 0,
             le_preset: String::new(),
             le_call_preset: String::new(),
             le_call_game: false,
@@ -268,6 +277,7 @@ pub(crate) mod mock {
             mic_default_input: true,
             voice_codec: String::new(),
             mic_rate: 0,
+            le_mic_side: String::new(),
             mic_processing: MicProcessing::default(),
             sbc_bitpool: 0,
             sbcxq_bitpool: 0,
@@ -367,6 +377,10 @@ mod tests {
         assert_eq!(sbc_setup(&Profile { sbcxq_bitpool: 53, ..xq.clone() }, 48000, None).bitpool, 43);
         let s = sbc_setup(&Profile { sbcxq_bitpool: 53, unlisted_options: true, ..xq.clone() }, 48000, None);
         assert_eq!(s.bitpool, 53);
+        // Above 53 only when not held to the device's list (issue #839)
+        assert_eq!(sbc_setup(&Profile { sbc_bitpool: 120, ..sbc() }, 48000, None).bitpool, 53);
+        let s = sbc_setup(&Profile { sbc_bitpool: 120, unlisted_options: true, ..sbc() }, 48000, None);
+        assert_eq!((s.bitpool, s.frame_bytes), (120, 253));
         // The minimum (issue #86): the bitpool never below it, nor above the cap
         let s = sbc_setup(&Profile { quality: "mq".into(), sbc_min_bitpool: 30, ..sbc() }, 44100, None);
         assert_eq!(s.bitpool, 30);

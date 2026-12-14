@@ -114,9 +114,77 @@ fn leaves_the_16_channel_cable_and_the_microphones_cable_out_unless_chosen_or_al
 // ---- DeviceSettings: the one list ----
 
 #[test]
+fn the_received_audio_is_offered_with_the_a2dp_sink_feature_and_while_chosen() {
+    let list = devices();
+    let lists = |received| AudioLists {
+        devices: Some(&list),
+        listed: true,
+        apps: None,
+        apps_ok: true,
+        received,
+        pc_link: false,
+    };
+    let has =
+        |p: &Profile, received| device_sources(p, lists(received), false, "").iter().any(|o| o.value == "bluetooth");
+    assert!(!has(&sample_profile(), false));
+    assert!(has(&sample_profile(), true));
+    let chosen = with_capture(&sample_profile(), "bluetooth", &list, &[]);
+    assert_eq!((chosen.capture_mode.as_str(), capture_value(&chosen).as_str()), ("bluetooth", "bluetooth"));
+    assert!(has(&chosen, false));
+    assert_eq!(capture_hint("bluetooth"), t("capture.hint_bluetooth"));
+}
+
+#[test]
+fn the_pc_audio_link_is_offered_while_this_pc_receives_and_while_chosen() {
+    use crate::view::pc_link::as_source;
+    let list = devices();
+    let lists = |pc_link| AudioLists {
+        devices: Some(&list),
+        listed: true,
+        apps: None,
+        apps_ok: true,
+        received: false,
+        pc_link,
+    };
+    let has = |p: &Profile, pc_link| device_sources(p, lists(pc_link), false, "").iter().any(|o| o.value == "pc_link");
+    // The gate: developer mode, the feature and the receive role
+    let mut s: ipc::Settings = serde_json::from_value(serde_json::json!({
+        "language": "en", "theme": "system", "start_with_windows": false, "start_minimized": false,
+        "minimize_to_tray": false, "check_updates_on_startup": true, "include_prereleases": false,
+        "media_keys": true, "developer_mode": true, "bt_chip_pid": 0, "bt_chip_fw_stem": "",
+        "afh": "auto", "remote_sink": ""
+    }))
+    .unwrap();
+    s.dev_features.pc_link = true;
+    s.pc_link.role = "receive".into();
+    assert!(has(&sample_profile(), as_source(&s)));
+    s.pc_link.role = "send".into();
+    assert!(!has(&sample_profile(), as_source(&s)));
+    s.pc_link.role = "receive".into();
+    s.developer_mode = false;
+    assert!(!has(&sample_profile(), as_source(&s)));
+    // Chosen: kept in the list with the gate off, as the received audio is
+    let chosen = with_capture(&sample_profile(), "pc_link", &list, &[]);
+    assert_eq!((chosen.capture_mode.as_str(), capture_value(&chosen).as_str()), ("pc_link", "pc_link"));
+    assert!(has(&chosen, false));
+    let entry = device_sources(&chosen, lists(false), false, "").into_iter().find(|o| o.value == "pc_link").unwrap();
+    assert_eq!(entry.label, t("capture.pc_link"));
+    assert_eq!(capture_hint("pc_link"), t("capture.hint_pc_link"));
+    // Another source chosen: gone again
+    assert_eq!(with_capture(&chosen, "loopback", &list, &[]).capture_mode, "loopback");
+}
+
+#[test]
 fn lists_the_default_output_first_and_says_when_nothing_plays() {
     let list = devices();
-    let lists = AudioLists { devices: Some(&list), listed: true, apps: Some(&[]), apps_ok: true };
+    let lists = AudioLists {
+        devices: Some(&list),
+        listed: true,
+        apps: Some(&[]),
+        apps_ok: true,
+        received: false,
+        pc_link: false,
+    };
     let o = device_sources(&sample_profile(), lists, false, "");
     assert_eq!(o[0].value, "loopback");
     assert!(o[0].group.is_none());
@@ -124,11 +192,13 @@ fn lists_the_default_output_first_and_says_when_nothing_plays() {
     assert_eq!((last.value.as_str(), last.disabled), ("app:", true));
     // No virtual device at all: VB-Cable's line, disabled
     let real = vec![audio_device("spk", "Speakers", true, false)];
-    let lists = AudioLists { devices: Some(&real), listed: true, apps: None, apps_ok: true };
+    let lists =
+        AudioLists { devices: Some(&real), listed: true, apps: None, apps_ok: true, received: false, pc_link: false };
     let o = device_sources(&sample_profile(), lists, false, "");
     assert!(o.iter().any(|x| x.value == "virtual:" && x.disabled));
     // Not read: no such line
-    let lists = AudioLists { devices: Some(&real), listed: false, apps: None, apps_ok: true };
+    let lists =
+        AudioLists { devices: Some(&real), listed: false, apps: None, apps_ok: true, received: false, pc_link: false };
     assert!(!device_sources(&sample_profile(), lists, false, "").iter().any(|x| x.value == "virtual:"));
 }
 

@@ -93,6 +93,7 @@ fn run(event_loop: &mut tao::event_loop::EventLoop<ShellEvent>) {
     // Balloons from the tray icon; on this thread (not Send)
     let mut notifier: Option<TrayNotifier> = None;
     let mut shown: Option<u64> = None;
+    let mut image = crate::tray_image::TrayImage::new();
     event_loop.run_return(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {
@@ -127,19 +128,21 @@ fn run(event_loop: &mut tao::event_loop::EventLoop<ShellEvent>) {
                 if let Some(t) = &tray {
                     t.set_menu(Some(Box::new(build_menu(&model))));
                     let _ = t.set_tooltip(Some(&model.tooltip));
+                    image.show(t, model.battery);
                 } else {
-                    // At the tray's own size: its image from the .ico
-                    let size = win_sys::app_icon::tray_icon_size();
+                    let size = image.size();
                     let mut b = TrayIconBuilder::new()
                         .with_menu(Box::new(build_menu(&model)))
                         .with_menu_on_left_click(false)
                         .with_tooltip(&model.tooltip);
-                    if let Ok(i) = tray_icon::Icon::from_resource(101, Some((size, size))) {
+                    if let Some(i) = crate::tray_image::app_icon(size) {
                         b = b.with_icon(i);
                     }
                     match b.build() {
                         Ok(t) => {
                             notifier = Some(TrayNotifier::new(t.window_handle() as isize));
+                            image.reset();
+                            image.show(&t, model.battery);
                             tray = Some(t);
                             tracing::info!("shell: tray icon shown ({size} px)");
                         }

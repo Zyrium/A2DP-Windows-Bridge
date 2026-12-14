@@ -90,7 +90,8 @@ pub fn fix_target(code: Option<&str>, key: &str, fix: &FixAction) -> FixTarget {
         | FixAction::FirmwarePage(_)
         | FixAction::RestartAdapter
         | FixAction::Retry(_)
-        | FixAction::Repair { .. } => FixTarget::Here,
+        | FixAction::Repair { .. }
+        | FixAction::RepairAdapter { .. } => FixTarget::Here,
     }
 }
 
@@ -209,10 +210,14 @@ mod tests {
             flyout_error(None, &snap),
             Some(FlyoutError { code: None, message: Msg::new("error.connect_no_answer") })
         );
-        let request = ErrorInfo { code: "adapter.driver_missing".into(), message: Msg::new("error.no_winusb") };
+        let request =
+            ErrorInfo { code: "adapter.driver_missing".into(), message: Msg::new("error.adapter_not_winusb") };
         assert_eq!(
             flyout_error(Some(&request), &snap),
-            Some(FlyoutError { code: Some("adapter.driver_missing".into()), message: Msg::new("error.no_winusb") })
+            Some(FlyoutError {
+                code: Some("adapter.driver_missing".into()),
+                message: Msg::new("error.adapter_not_winusb")
+            })
         );
     }
 
@@ -235,5 +240,7 @@ mod tests {
         // Requests run right here
         assert_eq!(fix_target(None, "error.connect_no_answer", &FixAction::Retry("p".into())), FixTarget::Here);
         assert_eq!(fix_target(None, "error.btstack_no_answer", &FixAction::RestartAdapter), FixTarget::Here);
+        let repair = FixAction::RepairAdapter { instance_id: "X".into(), action: ipc::RepairAction::Restart };
+        assert_eq!(fix_target(None, "error.adapter_restart_pending", &repair), FixTarget::Here);
     }
 }

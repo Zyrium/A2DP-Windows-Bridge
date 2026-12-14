@@ -143,6 +143,8 @@ pub struct LeRxHandle {
     pub frame_us: u32,
     /// The source preset's name, e.g. "32_2_1"
     pub preset: String,
+    /// The source preset's vendor codec (Game Mode's microphone), None: LC3
+    pub vendor: Option<le_audio::presets::VendorCodec>,
     pub stats: Arc<LeRxStats>,
 }
 
@@ -153,6 +155,7 @@ impl std::fmt::Debug for LeRxHandle {
             .field("sample_rate", &self.sample_rate)
             .field("frame_us", &self.frame_us)
             .field("preset", &self.preset)
+            .field("vendor", &self.vendor)
             .finish()
     }
 }

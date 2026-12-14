@@ -1,0 +1,116 @@
+{
+  "adapter": {
+    "status": "ready",
+    "adapters": [
+      {
+        "instance_id": "USB\\VID_0000&PID_0000\\DEMO",
+        "vid": 0,
+        "pid": 0,
+        "display_name": "Demo adapter",
+        "device_name": "Demo adapter",
+        "vendor": "Realtek",
+        "driver": "winusb",
+        "driver_service": "WINUSB",
+        "realtek_chip": null,
+        "firmware_present": true,
+        "firmware_files": []
+      }
+    ],
+    "active": {
+      "display_name": "Demo adapter",
+      "vid": 0,
+      "pid": 0,
+      "vendor": "Realtek",
+      "bt_version": "5.3"
+    }
+  },
+  "devices": [
+    {
+      "address": "00:11:22:33:44:55",
+      "name": "Demo Headphones",
+      "saved": true,
+      "audio": true,
+      "codecs": [
+        "sbc",
+        "aac",
+        "ldac"
+      ]
+    },
+    {
+      "address": "00:11:22:33:44:66",
+      "name": "Demo Earbuds",
+      "saved": true,
+      "audio": true,
+      "codecs": [
+        "sbc",
+        "aac"
+      ]
+    }
+  ],
+  "scanning": false,
+  "stream": {
+    "state": "streaming",
+    "message": {
+      "key": "status.streaming",
+      "args": []
+    },
+    "profile": "Demo Headphones",
+    "info": {
+      "codec": "ldac",
+      "bitrate_kbps": 990,
+      "sample_rate": 96000,
+      "channels": 2,
+      "bits": 24,
+      "source_sample_rate": 48000,
+      "source_channels": 2,
+      "source_bits": 24,
+      "requested_codec": null,
+      "requested_in_use": true
+    },
+    "volume": 80
+  },
+  "profiles": [
+    {
+      "name": "Demo Headphones",
+      "device_address": "00:11:22:33:44:55",
+      "device_name": "Demo Headphones",
+      "codec": "auto",
+      "quality": "hq",
+      "abr": false,
+      "codec_fallback": true,
+      "sample_rate": 0,
+      "bit_depth": 0,
+      "capture_mode": "loopback",
+      "audio_device_id": "",
+      "audio_device_name": "",
+      "auto_switch_device": true,
+      "app_exe": "",
+      "app_name": "",
+      "volume_sync": "auto",
+      "volume_device_id": "",
+      "volume_device_name": "",
+      "max_media_payload": 0
+    }
+  ],
+  "active_profile": "Demo Headphones",
+  "settings": {
+    "language": "en",
+    "theme": "dark",
+    "start_with_windows": false,
+    "start_minimized": false,
+    "minimize_to_tray": true,
+    "check_updates_on_startup": false,
+    "include_prereleases": false,
+    "media_keys": false,
+    "developer_mode": false,
+    "bt_chip_pid": 0,
+    "bt_chip_fw_stem": "",
+    "afh": "auto",
+    "remote_sink": "auto"
+  },
+  "update": {
+    "checking": false,
+    "current_version": "3.1.3"
+  },
+  "config_dir": ""
+}

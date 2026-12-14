@@ -18,7 +18,7 @@ nav_order: 3
 
 ## 必要なもの {#requirements}
 
-- **Rust**（stable、1.90 以降）。[rustup](https://rustup.rs/) で入れます
+- **Rust**。[rustup](https://rustup.rs/) で入れます。このプロジェクトで使うバージョン（`rust-toolchain.toml` で指定）は、初回ビルド時に自動でインストールされます
 - **Visual Studio 2022 以降**（Build Tools でも可）と「C++ によるデスクトップ開発」ワークロード。C のライブラリ（BTstack、コーデック）を MSVC でコンパイルするために必要です
 - **Git**（サブモジュールの取得）
 - `build.ps1` / `build.bat` 用に **PowerShell 7**（`pwsh`。`winget install Microsoft.PowerShell`）
@@ -26,7 +26,6 @@ nav_order: 3
 - **ARM64 版をビルドするとき**:
   - Visual Studio のコンポーネント「MSVC v143 - VS 2022 C++ ARM64 ビルド ツール」
   - x64 の PC では、さらに「Windows 用 C++ Clang コンパイラ」。rustls の `ring` が ARM64 のコードを clang でアセンブルするためです。`installer/build-release.ps1` は Visual Studio の clang を自動で見つけます。
-  - `rustup target add aarch64-pc-windows-msvc`
 
 ## クイックビルド {#quick-build}
 

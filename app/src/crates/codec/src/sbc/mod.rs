@@ -35,6 +35,34 @@ const BLOCKS: u8 = 16;
 const SUBBANDS: u8 = 8;
 /// The local SEP's largest bitpool
 const SBC_MAX_BITPOOL: u8 = 53;
+/// A2DP's largest SBC bitpool: what a profile may ask for with its settings
+/// not held to the sink's list (issue #839)
+pub const SBC_UNLISTED_MAX_BITPOOL: u8 = 250;
+
+/// The largest bitpool a `kind` stream (SBC or SBC XQ) is encoded with: 53
+/// for SBC, SBC XQ's largest of the rate; A2DP's 250 for both with the
+/// settings not held to the sink's list (issues #86, #839)
+pub fn max_bitpool(kind: CodecKind, sample_rate: u32, unlisted: bool) -> u8 {
+    if unlisted {
+        SBC_UNLISTED_MAX_BITPOOL
+    } else if kind == CodecKind::SbcXq {
+        xq_max_bitpool(sample_rate)
+    } else {
+        SBC_MAX_BITPOOL
+    }
+}
+
+/// The largest bitpool of a `kind` stream's SET_CONFIGURATION: as
+/// [`max_bitpool`], except that settings not held to the sink's list go
+/// above 53 only when the profile asks for that bitpool (`asked`, 0 =
+/// Auto), so a sink that lists 53 is not configured up to 250 (issue #839)
+pub fn config_max_bitpool(kind: CodecKind, sample_rate: u32, unlisted: bool, asked: u8) -> u8 {
+    if unlisted {
+        asked.clamp(SBC_MAX_BITPOOL, SBC_UNLISTED_MAX_BITPOOL)
+    } else {
+        max_bitpool(kind, sample_rate, false)
+    }
+}
 
 /// The SBC frame setup a profile asks for: 0 / None is the default (16
 /// blocks, 8 subbands, loudness; joint stereo for SBC, while SBC XQ is
@@ -56,6 +84,10 @@ pub struct SbcParams {
     /// maximum, [`SbcParams::config_min_bitpool`]), the floor of ABR, and
     /// the stream's bitpool is never below it
     pub min_bitpool: u8,
+    /// The highest bitpool the profile asks for (0 = Auto): with settings
+    /// not held to the sink's list, the SET_CONFIGURATION's maximum when
+    /// above 53 ([`config_max_bitpool`], issue #839)
+    pub max_bitpool: u8,
 }
 
 impl SbcParams {
@@ -175,6 +207,21 @@ fn sink_bitpool(wanted: u8, config: &EncoderConfig) -> u8 {
         config.peer.sbc_bitpool
     );
     bitpool
+}
+
+/// `setup`'s bitpool, lowered until one frame fits a media payload of `mtu`
+/// bytes (the media header's byte taken off; 0 = no limit): only a bitpool
+/// above 53 (issue #839) makes frames that large
+fn fit_bitpool(setup: SbcConfig, mtu: u16) -> u8 {
+    let room = usize::from(mtu).saturating_sub(1);
+    let mut s = SbcConfig { bitpool: setup.effective_bitpool(), ..setup };
+    while mtu > 0 && s.bitpool > 2 && s.frame_len() > room {
+        s.bitpool -= 1;
+    }
+    if s.bitpool != setup.effective_bitpool() {
+        tracing::info!("SBC: bitpool {} -> {}, so that a frame fits the MTU ({mtu})", setup.bitpool, s.bitpool);
+    }
+    s.bitpool
 }
 
 /// The bitpool a profile's Auto takes for a channel mode: the quality's
@@ -326,12 +373,13 @@ impl SbcEncoder {
     /// another setup, the bitpool by quality within the sink's range
     pub fn new(config: &EncoderConfig) -> Result<SbcEncoder, EncoderError> {
         let mode = config.peer.sbc.channel_mode(CodecKind::Sbc, config.channels);
+        let cap = max_bitpool(CodecKind::Sbc, config.sample_rate, config.peer.sbc_unlisted);
         let wanted = match config.peer.sbc_bitpool {
             0 => auto_bitpool(config.quality, mode),
-            n => n.min(SBC_MAX_BITPOOL),
+            n => n.min(cap),
         };
         // Never below the profile's minimum
-        let wanted = wanted.max(config.peer.sbc.min_bitpool.min(SBC_MAX_BITPOOL));
+        let wanted = wanted.max(config.peer.sbc.min_bitpool.min(cap));
         let bitpool = sink_bitpool(wanted, config);
         Self::with_mode(CodecKind::Sbc, config, bitpool)
     }
@@ -340,7 +388,7 @@ impl SbcEncoder {
     /// the sink's range
     pub fn new_xq(config: &EncoderConfig) -> Result<SbcEncoder, EncoderError> {
         // Never above the configuration's maximum for the rate
-        let cap = if config.peer.sbc_unlisted { SBC_MAX_BITPOOL } else { xq_max_bitpool(config.sample_rate) };
+        let cap = max_bitpool(CodecKind::SbcXq, config.sample_rate, config.peer.sbc_unlisted);
         let wanted = match config.peer.sbc_bitpool {
             0 => xq_bitpool(config.quality, config.sample_rate),
             n => n.min(cap),
@@ -361,14 +409,16 @@ impl SbcEncoder {
         }
         let params = config.peer.sbc;
         let channel_mode = params.channel_mode(kind, config.channels);
-        let frame = SbcFrameEncoder::new(SbcConfig {
+        let mut setup = SbcConfig {
             sample_rate: config.sample_rate,
             channel_mode,
             blocks: params.blocks(),
             subbands: params.subbands(),
             allocation: params.allocation(),
             bitpool,
-        })?;
+        };
+        setup.bitpool = fit_bitpool(setup, config.mtu);
+        let frame = SbcFrameEncoder::new(setup)?;
         // Bitpool is never 0 here, so every frame has exactly this length
         let frame_len = frame.max_frame_len();
         let downmix = (config.channels == 2 && channel_mode == ChannelMode::Mono).then(|| vec![0; frame.pcm_samples()]);
@@ -837,7 +887,7 @@ mod tests {
             assert_eq!(c.frame_len(), len, "{rate} {blocks}x{subbands} {mode:?} {bitpool}");
             assert_eq!(bitrate_kbps(len, rate, c.pcm_frames_per_frame()), kbps, "{rate} {blocks}x{subbands} {mode:?}");
             // The encoder agrees
-            let p = SbcParams { blocks, subbands, allocation: None, channel_mode: Some(mode), min_bitpool: 0 };
+            let p = SbcParams { blocks, subbands, channel_mode: Some(mode), ..Default::default() };
             let e = SbcEncoder::new(&with_params(rate, 2, Quality::High, p, bitpool)).unwrap();
             assert_eq!((e.frame_len(), e.bitrate_kbps()), (len, kbps), "{rate} {blocks}x{subbands} {mode:?}");
         }
@@ -861,6 +911,7 @@ mod tests {
                             allocation: Some(allocation),
                             channel_mode: Some(mode),
                             min_bitpool: 0,
+                            max_bitpool: 0,
                         };
                         let mut e = SbcEncoder::new(&with_params(48000, ch, Quality::Standard, p, 0)).unwrap();
                         let what = format!("{blocks}x{subbands} {allocation:?} {ch} ch {mode:?}");

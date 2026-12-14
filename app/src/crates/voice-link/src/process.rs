@@ -1,5 +1,5 @@
 //! The microphone's processing (gain, noise suppression, noise gate,
-//! limiter; `dsp::mic`) on the PCM as it leaves the render queue.
+//! compressor, limiter; `dsp::mic`) on the PCM as it leaves the render queue.
 //!
 //! [`MicDsp`] holds the settings: the core changes them at any time and the
 //! next samples use them (live, no reconnect). [`Processor`] runs the chain
@@ -20,6 +20,8 @@ struct Shared {
     /// The strength in thousandths (0: off)
     suppression: AtomicU32,
     gate_db: AtomicU32,
+    /// The compressor's amount in thousandths (0: off)
+    compressor: AtomicU32,
 }
 
 /// The processing settings in force; clones share them
@@ -32,6 +34,7 @@ impl Default for MicDsp {
             gain_db: AtomicU32::new(0),
             suppression: AtomicU32::new(0),
             gate_db: AtomicU32::new(0),
+            compressor: AtomicU32::new(0),
         }));
         p.set(MicSettings::default());
         p
@@ -50,6 +53,7 @@ impl MicDsp {
         self.0.gain_db.store(s.gain_db.to_bits(), r);
         self.0.suppression.store((s.suppression * 1000.0).round() as u32, r);
         self.0.gate_db.store(s.gate_db.to_bits(), r);
+        self.0.compressor.store((s.compressor * 1000.0).round() as u32, r);
     }
 
     pub fn get(&self) -> MicSettings {
@@ -58,6 +62,7 @@ impl MicDsp {
             gain_db: f32::from_bits(self.0.gain_db.load(r)),
             suppression: self.0.suppression.load(r) as f32 / 1000.0,
             gate_db: f32::from_bits(self.0.gate_db.load(r)),
+            compressor: self.0.compressor.load(r) as f32 / 1000.0,
         }
     }
 }
@@ -109,7 +114,7 @@ mod tests {
     fn settings_round_trip() {
         let p = MicDsp::new();
         assert_eq!(p.get(), MicSettings::default());
-        let s = MicSettings { gain_db: 6.0, suppression: 0.7, gate_db: -45.0 };
+        let s = MicSettings { gain_db: 6.0, suppression: 0.7, gate_db: -45.0, compressor: 0.4 };
         p.clone().set(s);
         assert_eq!(p.get(), s);
         p.set(MicSettings { suppression: 0.0, ..s });

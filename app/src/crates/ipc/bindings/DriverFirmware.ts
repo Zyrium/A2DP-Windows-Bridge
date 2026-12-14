@@ -11,4 +11,9 @@ files: Array<string>,
 /**
  * The driver package's version ("26.40.3.69"), if its INF tells it
  */
-version: string | null, };
+version: string | null, 
+/**
+ * The driver package's INF ("mtkbtfilterx.inf"), when it is in the
+ * driver store
+ */
+package: string | null, };

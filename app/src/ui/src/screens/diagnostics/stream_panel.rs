@@ -1,10 +1,12 @@
-//! Stream tab: what goes out and how long it waits. Bitrate, packets, the
-//! send queue (depth and the oldest packet's wait), packets dropped before
-//! the radio; the codec and its details, an LE Audio stream's ISO counters
-//! and its estimated latency,
-//! the losses, and the backlog the Bluetooth adapter holds after the send
-//! queue, and the playout delay the device reports. In developer mode the
-//! encoder's load: its time per time of audio, and per frame. While a
+//! Stream tab: what goes out and how long it waits. Bitrate, the oldest
+//! packet's wait in the send queue, packets dropped before the radio; the
+//! codec, an LE Audio stream's setup, drops and estimated latency, the
+//! losses, and the playout delay the device reports. In developer mode the
+//! figures that only help to find a cause: packets, the send queue's depth,
+//! the backlog the Bluetooth adapter holds after the send queue, the codec's
+//! details, an LE Audio stream's other ISO counters, the microphone's packet
+//! counts, and the encoder's load (its time per time of audio, and per
+//! frame). While a
 //! classic device plays over its call link (the headset microphone open,
 //! A2DP suspended) the figures are the call link's, measured the same way
 //! (what only an A2DP stream has stays empty), the codec is the voice codec,
@@ -103,78 +105,101 @@ impl Render for StreamPanel {
             _ => Vec::new(),
         };
         let samples = Rc::new(link.samples.clone());
-        let mut charts = vec![
-            TimeChart::new(
-                "bitrate",
-                t("quality.bitrate"),
-                times.clone(),
-                vec![ChartSeries::new(link.series(|s| Some(kbps(s.bytes_per_second))))],
-                |v| format!("{} kbps", round(v)),
-            )
-            .min(0.0)
-            .refs(target),
-            TimeChart::new(
-                "packets",
-                t("quality.packets"),
-                times.clone(),
-                vec![ChartSeries::new(link.series(|s| Some(s.packets_per_second)))],
-                |v| format!("{} /s", round(v)),
-            )
-            .min(0.0),
-            TimeChart::new(
-                "queue",
-                t("quality.queue"),
-                times.clone(),
-                vec![ChartSeries::new(link.series(|s| Some(s.queue_depth as f64)))],
-                count_text,
-            )
-            .min(0.0)
-            .status(|v| {
-                if v < 8.0 {
-                    Status::Good
-                } else if v < 16.0 {
-                    Status::Warn
-                } else {
-                    Status::Bad
-                }
-            }),
-            TimeChart::new(
-                "queue-wait",
-                t("ui.diag.queue_wait"),
-                times.clone(),
-                vec![ChartSeries::new(link.series(|s| s.queue_ms.map(f64::from)))],
-                ms_text,
-            )
-            .min(0.0)
-            .refs(vec![ChartRef { value: backlog_ms, kind: RefKind::Limit }])
-            .status(move |v| {
-                if v < backlog_ms / 2.0 {
-                    Status::Good
-                } else if v < backlog_ms {
-                    Status::Warn
-                } else {
-                    Status::Bad
-                }
-            }),
-            TimeChart::new(
-                "backlog",
-                t("ui.diag.backlog"),
-                times.clone(),
-                vec![ChartSeries::new(link.series(|s| s.controller_backlog_ms))],
-                ms_text,
-            )
-            .min(0.0)
-            .format_value(move |_, i| backlog_text(samples.get(i))),
-            TimeChart::new(
-                "dropped",
-                t("quality.dropped"),
-                times.clone(),
-                vec![ChartSeries::new(drops_per_sample(&link.samples).into_iter().map(|d| Some(d as f64)).collect())],
-                count_text,
-            )
-            .min(0.0)
-            .status(drop_status),
+        // Each with whether everyone sees it (the rest: developer mode)
+        let charts = vec![
+            (
+                true,
+                TimeChart::new(
+                    "bitrate",
+                    t("quality.bitrate"),
+                    times.clone(),
+                    vec![ChartSeries::new(link.series(|s| Some(kbps(s.bytes_per_second))))],
+                    |v| format!("{} kbps", round(v)),
+                )
+                .min(0.0)
+                .refs(target),
+            ),
+            (
+                false,
+                TimeChart::new(
+                    "packets",
+                    t("quality.packets"),
+                    times.clone(),
+                    vec![ChartSeries::new(link.series(|s| Some(s.packets_per_second)))],
+                    |v| format!("{} /s", round(v)),
+                )
+                .min(0.0),
+            ),
+            (
+                false,
+                TimeChart::new(
+                    "queue",
+                    t("quality.queue"),
+                    times.clone(),
+                    vec![ChartSeries::new(link.series(|s| Some(s.queue_depth as f64)))],
+                    count_text,
+                )
+                .min(0.0)
+                .status(|v| {
+                    if v < 8.0 {
+                        Status::Good
+                    } else if v < 16.0 {
+                        Status::Warn
+                    } else {
+                        Status::Bad
+                    }
+                }),
+            ),
+            (
+                true,
+                TimeChart::new(
+                    "queue-wait",
+                    t("ui.diag.queue_wait"),
+                    times.clone(),
+                    vec![ChartSeries::new(link.series(|s| s.queue_ms.map(f64::from)))],
+                    ms_text,
+                )
+                .min(0.0)
+                .refs(vec![ChartRef { value: backlog_ms, kind: RefKind::Limit }])
+                .status(move |v| {
+                    if v < backlog_ms / 2.0 {
+                        Status::Good
+                    } else if v < backlog_ms {
+                        Status::Warn
+                    } else {
+                        Status::Bad
+                    }
+                }),
+            ),
+            (
+                false,
+                TimeChart::new(
+                    "backlog",
+                    t("ui.diag.backlog"),
+                    times.clone(),
+                    vec![ChartSeries::new(link.series(|s| s.controller_backlog_ms))],
+                    ms_text,
+                )
+                .min(0.0)
+                .format_value(move |_, i| backlog_text(samples.get(i))),
+            ),
+            (
+                true,
+                TimeChart::new(
+                    "dropped",
+                    t("quality.dropped"),
+                    times.clone(),
+                    vec![ChartSeries::new(
+                        drops_per_sample(&link.samples).into_iter().map(|d| Some(d as f64)).collect(),
+                    )],
+                    count_text,
+                )
+                .min(0.0)
+                .status(drop_status),
+            ),
         ];
+        let mut charts: Vec<TimeChart> =
+            charts.into_iter().filter(|(everyone, _)| *everyone || developer).map(|(_, c)| c).collect();
         if voice.is_some() {
             charts.push(
                 TimeChart::new(
@@ -207,26 +232,28 @@ impl Render for StreamPanel {
             .child(heading(t("quality.section_send")))
             .child(rows(
                 [
-                    row(
+                    Some(row(
                         t("quality.bitrate"),
                         sending.as_ref().map_or(DASH.into(), |s| t!("quality.bitrate_value", kbps(s.bytes_per_second))),
                         None,
                         None,
                         cx,
-                    ),
-                    row(t("quality.packets"), packets_text(sending.as_ref()), None, None, cx),
-                    row(t("quality.queue"), queue_text(live.as_ref()), queue_st, None, cx),
-                    row(t("ui.diag.queue_wait"), wait_text(live.as_ref()), queue_st, None, cx),
-                    row(t("ui.diag.backlog"), backlog_text(live.as_ref()), None, None, cx),
-                    row(t("quality.sink_delay"), sink_delay_text(live.as_ref()), None, None, cx),
+                    )),
+                    developer.then(|| row(t("quality.packets"), packets_text(sending.as_ref()), None, None, cx)),
+                    developer.then(|| row(t("quality.queue"), queue_text(live.as_ref()), queue_st, None, cx)),
+                    Some(row(t("ui.diag.queue_wait"), wait_text(live.as_ref()), queue_st, None, cx)),
+                    developer.then(|| row(t("ui.diag.backlog"), backlog_text(live.as_ref()), None, None, cx)),
+                    Some(row(t("quality.sink_delay"), sink_delay_text(live.as_ref()), None, None, cx)),
+                    developer.then(|| row(t("ui.diag.encode_load"), encode_text(live.as_ref()), None, None, cx)),
                 ]
                 .into_iter()
-                .chain(developer.then(|| row(t("ui.diag.encode_load"), encode_text(live.as_ref()), None, None, cx))),
+                .flatten(),
             ));
 
         let mut cards = vec![send];
         // What the A2DP codec runs with and what the device offered
-        if link.streaming()
+        if developer
+            && link.streaming()
             && link.le().is_none()
             && voice.is_none()
             && let Some(i) = &link.stream.info
@@ -238,17 +265,21 @@ impl Render for StreamPanel {
             cards.push(
                 group(cx)
                     .child(heading(t("ui.diag.mic_title")))
-                    .child(rows([
-                        row(t("ui.diag.mic_received"), m.packets.to_string(), None, None, cx),
-                        row(
-                            t("ui.diag.mic_damaged"),
-                            format!("{} ({}%)", m.bad, fixed(percent(m.bad as f64, m.packets as f64), 1)),
-                            (m.bad > 0).then_some(Status::Warn),
-                            None,
-                            cx,
-                        ),
-                        row(t("ui.diag.mic_concealed"), m.concealed.to_string(), None, None, cx),
-                    ]))
+                    .child(rows(
+                        [
+                            developer.then(|| row(t("ui.diag.mic_received"), m.packets.to_string(), None, None, cx)),
+                            Some(row(
+                                t("ui.diag.mic_damaged"),
+                                format!("{} ({}%)", m.bad, fixed(percent(m.bad as f64, m.packets as f64), 1)),
+                                (m.bad > 0).then_some(Status::Warn),
+                                None,
+                                cx,
+                            )),
+                            developer.then(|| row(t("ui.diag.mic_concealed"), m.concealed.to_string(), None, None, cx)),
+                        ]
+                        .into_iter()
+                        .flatten(),
+                    ))
                     .child(crate::ui::hint(t("ui.diag.mic_help"), cx)),
             );
         }
@@ -260,6 +291,13 @@ impl Render for StreamPanel {
                 crate::ui::hint(
                     t!(
                         "ui.diag.iso_latency_parts",
+                        // LC3 unless the stream is a vendor codec's (Game
+                        // Mode); a broadcast has no summary and is LC3
+                        if link.le().is_some_and(|i| !i.summary.is_empty() && !i.summary.starts_with("LC3")) {
+                            t("codec.le_game")
+                        } else {
+                            "LC3".to_owned()
+                        },
                         ms_fine(l.codec),
                         ms_fine(l.buffer),
                         l.radio.map_or(DASH.into(), ms_fine),
@@ -272,52 +310,67 @@ impl Render for StreamPanel {
             cards.push(
                 group(cx)
                     .child(heading(t("ui.diag.iso_title")))
-                    .child(rows([
-                        row(
-                            t("ui.diag.iso_config"),
-                            link.le().map_or(DASH.into(), |l| l.summary.clone()),
-                            None,
-                            None,
-                            cx,
-                        ),
-                        row(t("ui.diag.iso_cis"), iso_count(iso.map(|i| i.cis as u64)), None, None, cx),
-                        row(t("ui.diag.iso_sdu_sets"), iso_count(iso.map(|i| i.sdu_sets)), None, None, cx),
-                        row(
-                            t("ui.diag.iso_silence"),
-                            iso_count(iso.map(|i| i.silence)),
-                            warn(iso.map(|i| i.silence), Status::Warn),
-                            None,
-                            cx,
-                        ),
-                        row(
-                            t("ui.diag.iso_underruns"),
-                            iso_count(iso.map(|i| i.underruns)),
-                            warn(iso.map(|i| i.underruns), Status::Warn),
-                            None,
-                            cx,
-                        ),
-                        row(
-                            t("ui.diag.iso_dropped"),
-                            iso_count(iso.map(|i| i.dropped)),
-                            warn(iso.map(|i| i.dropped), Status::Bad),
-                            None,
-                            cx,
-                        ),
-                        row(
-                            t("ui.diag.iso_prefill"),
-                            iso.map_or(DASH.into(), |i| t!("ui.diag.iso_prefill_value", i.prefill)),
-                            None,
-                            None,
-                            cx,
-                        ),
-                        row(
-                            t("ui.diag.iso_latency"),
-                            latency.map_or(DASH.into(), |l| t!("ui.diag.iso_latency_value", l.total.round() as i64)),
-                            None,
-                            latency_parts,
-                            cx,
-                        ),
-                    ]))
+                    .child(rows(
+                        [
+                            Some(row(
+                                t("ui.diag.iso_config"),
+                                link.le().map_or(DASH.into(), |l| l.summary.clone()),
+                                None,
+                                None,
+                                cx,
+                            )),
+                            developer.then(|| {
+                                row(t("ui.diag.iso_cis"), iso_count(iso.map(|i| i.cis as u64)), None, None, cx)
+                            }),
+                            developer.then(|| {
+                                row(t("ui.diag.iso_sdu_sets"), iso_count(iso.map(|i| i.sdu_sets)), None, None, cx)
+                            }),
+                            developer.then(|| {
+                                row(
+                                    t("ui.diag.iso_silence"),
+                                    iso_count(iso.map(|i| i.silence)),
+                                    warn(iso.map(|i| i.silence), Status::Warn),
+                                    None,
+                                    cx,
+                                )
+                            }),
+                            developer.then(|| {
+                                row(
+                                    t("ui.diag.iso_underruns"),
+                                    iso_count(iso.map(|i| i.underruns)),
+                                    warn(iso.map(|i| i.underruns), Status::Warn),
+                                    None,
+                                    cx,
+                                )
+                            }),
+                            Some(row(
+                                t("ui.diag.iso_dropped"),
+                                iso_count(iso.map(|i| i.dropped)),
+                                warn(iso.map(|i| i.dropped), Status::Bad),
+                                None,
+                                cx,
+                            )),
+                            developer.then(|| {
+                                row(
+                                    t("ui.diag.iso_prefill"),
+                                    iso.map_or(DASH.into(), |i| t!("ui.diag.iso_prefill_value", i.prefill)),
+                                    None,
+                                    None,
+                                    cx,
+                                )
+                            }),
+                            Some(row(
+                                t("ui.diag.iso_latency"),
+                                latency
+                                    .map_or(DASH.into(), |l| t!("ui.diag.iso_latency_value", l.total.round() as i64)),
+                                None,
+                                latency_parts,
+                                cx,
+                            )),
+                        ]
+                        .into_iter()
+                        .flatten(),
+                    ))
                     .child(crate::ui::hint(t("ui.diag.iso_help"), cx))
                     .when(latency.is_some(), |d| d.child(crate::ui::hint(t("ui.diag.iso_latency_hint"), cx))),
             );

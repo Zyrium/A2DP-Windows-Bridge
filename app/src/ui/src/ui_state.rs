@@ -1,7 +1,7 @@
 //! What the window remembers across starts that is no setting of the core:
 //! the release whose update dialog was answered ("Later"), "Show only
-//! supported codecs" on Codecs, Home's bar about another Bluetooth
-//! adapter, once dismissed, and Developer > Debug's "Show unsupported
+//! supported codecs" on Codecs, Home's bars about another Bluetooth
+//! adapter and a 2.4 GHz receiver, once dismissed, and Developer > Debug's "Show unsupported
 //! features". They are `ui-state.json` in the signed-in
 //! user's own BlueCaster folder (`%APPDATA%\BlueCaster`, or
 //! BLUECASTER_CONFIG_DIR for a test instance). That folder stays the user's also while the core runs as a
@@ -28,8 +28,11 @@ const UPDATE_LATER: &str = "update_later";
 const HIDE_UNSUPPORTED: &str = "codecs_hide_unsupported";
 /// Home's bar about another active Bluetooth adapter, dismissed for good
 const OTHER_RADIO_DISMISSED: &str = "other_radio_dismissed";
-/// Developer > Debug's "Show unsupported features"
+/// Developer > Debug > UI's "Show unsupported features"
 const ASSUME_SUPPORTED: &str = "assume_supported";
+/// Home's hint about a 2.4 GHz receiver next to the adapter, dismissed for
+/// good
+const RECEIVER_HINT_DISMISSED: &str = "receiver_hint_dismissed";
 
 /// The values, and where they are kept (None: in memory only)
 struct Store {
@@ -114,6 +117,19 @@ fn set(key: &str, value: Value) {
     });
 }
 
+/// Settings > Reset all: every value back to its default, the file removed
+pub fn reset() {
+    with_store(|store| {
+        store.values.clear();
+        if let Some(file) = &store.file
+            && let Err(e) = std::fs::remove_file(file)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!("the window's state was not removed: {:?}", e.kind());
+        }
+    });
+}
+
 fn get(key: &str) -> Option<Value> {
     with_store(|store| store.values.get(key).cloned())
 }
@@ -145,7 +161,16 @@ pub fn set_other_radio_dismissed() {
     set(OTHER_RADIO_DISMISSED, Value::from(true));
 }
 
-/// Developer > Debug's "Show unsupported features" (off unless turned on)
+/// Home's hint about a 2.4 GHz receiver was dismissed (for good)
+pub fn receiver_hint_dismissed() -> bool {
+    get(RECEIVER_HINT_DISMISSED).and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+pub fn set_receiver_hint_dismissed() {
+    set(RECEIVER_HINT_DISMISSED, Value::from(true));
+}
+
+/// Developer > Debug > UI's "Show unsupported features" (off unless turned on)
 pub fn assume_supported() -> bool {
     get(ASSUME_SUPPORTED).and_then(|v| v.as_bool()).unwrap_or(false)
 }

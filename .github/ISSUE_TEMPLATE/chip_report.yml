@@ -52,10 +52,16 @@ body:
       placeholder: e.g. Windows build 26200 (24H2)
 
   - type: textarea
+    id: driver
+    attributes:
+      label: Drivers
+      description: The adapter's driver and any vendor driver packages installed. **Report on GitHub** fills this in automatically.
+
+  - type: textarea
     id: probe
     attributes:
       label: Probe report
-      description: "If this field is empty or shows only a file name, drag the newest probe-….json file here from `%APPDATA%\\BlueCaster\\logs\\probe` (paste the path into Explorer's address bar). The report contains the adapter's Bluetooth address and name, nothing about your headphones."
+      description: "If this field is empty, paste here: BlueCaster copies the report to the clipboard when it is too long for the link. Or drag the newest probe-….json file here from `%APPDATA%\\BlueCaster\\logs\\probe` (paste the path into Explorer's address bar). The report contains the adapter's Bluetooth address and name, nothing about your headphones."
     validations:
       required: true
 
@@ -63,4 +69,4 @@ body:
     id: notes
     attributes:
       label: What happens
-      description: "If it fails: the error message or what goes wrong. If it works: the headphones and codec you used. Also helpful: the vendor's driver version (Device Manager) and whether Windows' own Bluetooth works with it."
+      description: "If something fails: the error message or what went wrong. If everything works: the headphones and codec you used. Also helpful: whether the adapter works with Windows' built-in Bluetooth."

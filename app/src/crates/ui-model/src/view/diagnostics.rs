@@ -267,14 +267,15 @@ pub fn supervision_text(d: &LinkDetails) -> String {
     d.supervision_timeout_ms.map_or_else(|| DASH.into(), seconds_text)
 }
 
-/// Channel hopping: in use, usable, and the Wi-Fi channels avoided
-pub fn afh_text(s: Option<&LinkSample>) -> String {
+/// Channel hopping: in use, the Wi-Fi channels avoided, and in developer
+/// mode (`detailed`) the channels the host's classification leaves usable
+pub fn afh_text(s: Option<&LinkSample>, detailed: bool) -> String {
     let Some(s) = s else { return DASH.into() };
     let mut parts = Vec::new();
     if let Some(n) = s.afh_in_use {
         parts.push(t!("radio.afh", n));
     }
-    if let Some(n) = s.afh_usable {
+    if let Some(n) = s.afh_usable.filter(|_| detailed) {
         parts.push(t!("ui.diag.afh_usable", n));
     }
     if parts.is_empty() {
@@ -429,6 +430,7 @@ mod tests {
 
     fn features(edr_2m: bool, edr_3m: bool, largest: &str) -> RemoteChip {
         RemoteChip {
+            device_id: None,
             company_id: None,
             company: None,
             version: None,
@@ -551,8 +553,13 @@ mod tests {
         assert_eq!(rssi_db(0.0), "0 dB");
         assert_eq!(rssi_value(-10.0), "-10 dB (≤ -66 dBm)");
         let s = LinkSample { afh_in_use: Some(52), afh_usable: Some(79), ..Default::default() };
-        assert_eq!(afh_text(Some(&s)), "AFH 52/79 ch, 79 usable by host classification");
-        assert_eq!(afh_text(Some(&LinkSample::default())), DASH);
+        assert_eq!(afh_text(Some(&s), true), "AFH 52/79 ch, 79 usable by host classification");
+        // Without developer mode: the channels in use, and the Wi-Fi channels avoided
+        assert_eq!(afh_text(Some(&s), false), "AFH 52/79 ch");
+        let avoiding = LinkSample { afh_avoided: "6".into(), ..s.clone() };
+        assert_eq!(afh_text(Some(&avoiding), false), "AFH 52/79 ch (avoiding Wi-Fi 6)");
+        assert_eq!(afh_text(Some(&LinkSample::default()), true), DASH);
+        assert_eq!(afh_text(Some(&LinkSample::default()), false), DASH);
         assert_eq!(air_text(Some(&LinkSample { airtime: 0.123, ..Default::default() })), "12.3 %");
     }
 

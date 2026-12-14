@@ -81,6 +81,37 @@ pub fn save_text_file(owner: isize, name: String, text: String) -> oneshot::Rece
     rx
 }
 
+/// Asks in Windows' Save As dialog where a file the core writes goes (a
+/// settings backup): `name` suggested, `extension` added to a name typed
+/// without one -> the path, None when cancelled. Runs as
+/// [`save_text_file`]'s dialog does.
+pub fn pick_save_path(
+    owner: isize,
+    name: String,
+    extension: &'static str,
+) -> oneshot::Receiver<Result<Option<PathBuf>, String>> {
+    pick(move || win_sys::file_dialog::save_file(owner, &name, extension).map_err(|e| e.to_string()))
+}
+
+/// Asks in Windows' Open dialog for a file of `extension` (a settings
+/// backup) -> its path, None when cancelled
+pub fn pick_open_path(owner: isize, extension: &'static str) -> oneshot::Receiver<Result<Option<PathBuf>, String>> {
+    pick(move || win_sys::file_dialog::open_file(owner, extension).map_err(|e| e.to_string()))
+}
+
+fn pick(
+    dialog: impl FnOnce() -> Result<Option<PathBuf>, String> + Send + 'static,
+) -> oneshot::Receiver<Result<Option<PathBuf>, String>> {
+    let (tx, rx) = oneshot::channel();
+    let spawned = std::thread::Builder::new().name("file-dialog".into()).spawn(move || {
+        let _ = tx.send(dialog());
+    });
+    if let Err(e) = spawned {
+        tracing::warn!("cannot start the file dialog's thread: {e}");
+    }
+    rx
+}
+
 /// The licence texts next to the programs (installer and portable zip,
 /// installer/build-release.ps1); None in a development build
 pub fn licenses_dir() -> Option<PathBuf> {

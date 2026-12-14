@@ -9,8 +9,14 @@
 //! (A2DP_BuildMediaPayloadHeaderOpus; PipeWire's decoder rejects any other
 //! count), with an RTP header in front.
 //!
-//! Encoder setup as AOSP a2dp_vendor_opus_encoder.cc: OPUS_APPLICATION_AUDIO
-//! and libopus' default constrained VBR (Android never changes it). Android
+//! Encoder setup as AOSP a2dp_vendor_opus_encoder.cc, with libopus' default
+//! constrained VBR (Android never changes it), except for the application:
+//! Android asks for OPUS_APPLICATION_AUDIO, BlueCaster for
+//! OPUS_APPLICATION_RESTRICTED_LOWDELAY. At these bit rates both encode
+//! music with CELT alone, so the stream is the same kind and any decoder
+//! plays it; the low-delay application only leaves out the 4 ms the encoder
+//! holds audio back to line up with its speech coder (lookahead 2.5 ms
+//! instead of 6.5 ms). Android
 //! asks for 256 kbps stereo / 128 kbps mono (A2DP_VendorGetBitRateOpus);
 //! PipeWire (a2dp-codec-opus-g.c) uses the same 128 kbps per channel. Here
 //! that is Quality::High, with Standard 192 / Mobile 128 kbps (stereo; half
@@ -134,8 +140,8 @@ impl OpusEncoder {
 
         let init_err =
             |what: &str, e: opus_sys::Error| EncoderError::Init { codec: kind, what: format!("{what}: {e}") };
-        let mut enc =
-            OpusEnc::new(SAMPLE_RATE, channels, ffi::OPUS_APPLICATION_AUDIO).map_err(|e| init_err("create", e))?;
+        let mut enc = OpusEnc::new(SAMPLE_RATE, channels, ffi::OPUS_APPLICATION_RESTRICTED_LOWDELAY)
+            .map_err(|e| init_err("create", e))?;
         enc.set_bitrate(bitrate as i32).map_err(|e| init_err("OPUS_SET_BITRATE", e))?;
         enc.set(ffi::OPUS_SET_VBR_REQUEST, 1).map_err(|e| init_err("OPUS_SET_VBR", e))?;
         enc.set(ffi::OPUS_SET_VBR_CONSTRAINT_REQUEST, 1).map_err(|e| init_err("OPUS_SET_VBR_CONSTRAINT", e))?;

@@ -18,7 +18,7 @@ nav_order: 3
 
 ## Gereksinimler {#requirements}
 
-- [rustup](https://rustup.rs/) ile kurulan **Rust** (stable, 1.90 veya üzeri)
+- [rustup](https://rustup.rs/) ile kurulan **Rust**. Projenin kullandığı sürüm (`rust-toolchain.toml` dosyasında belirtilen) ilk derlemede otomatik olarak kurulur.
 - "C++ ile masaüstü geliştirme" iş yükünü içeren **Visual Studio 2022 veya üzeri** (ya da Build Tools). C kitaplıklarını (BTstack, codec'ler) MSVC derler
 - **Git** (alt modüller için)
 - `build.ps1` / `build.bat` için **PowerShell 7** (`pwsh`) (`winget install Microsoft.PowerShell`)
@@ -26,7 +26,6 @@ nav_order: 3
 - **ARM64 derlemeleri için**:
   - "MSVC v143 - VS 2022 C++ ARM64 build tools" Visual Studio bileşeni
   - x64 bilgisayarda ayrıca "C++ Clang Compiler for Windows". rustls'in kullandığı `ring`, ARM64 kodunu clang ile derler. `installer/build-release.ps1`, Visual Studio'nun clang'ını otomatik olarak bulur.
-  - `rustup target add aarch64-pc-windows-msvc`
 
 ## Hızlı derleme {#quick-build}
 

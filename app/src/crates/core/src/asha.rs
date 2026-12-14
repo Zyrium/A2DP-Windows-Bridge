@@ -584,7 +584,12 @@ pub struct AshaAudioPath {
 impl AshaAudioPath {
     pub fn start(source: &SourceRequest, stream: &AshaStream, stats: Arc<LinkStats>) -> Result<AshaAudioPath, String> {
         let test_tone = matches!(source, SourceRequest::TestTone);
-        let options = CaptureOptions { preferred_rate: Some(ASHA_RATE), fill_silence: !test_tone, raw: false };
+        let options = CaptureOptions {
+            preferred_rate: Some(ASHA_RATE),
+            fill_silence: !test_tone,
+            raw: false,
+            silence_behind: codec::dev::overrides().silence_behind,
+        };
         let capture = Capture::open(&crate::le_stream::LeAudioPath::capture_source(source)?, &options)
             .map_err(|e| e.to_string())?;
         let format = capture.format();

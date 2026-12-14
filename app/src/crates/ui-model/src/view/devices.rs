@@ -88,12 +88,7 @@ pub fn picker_devices(snap: &Snapshot, classic_only: bool, saved_only: bool, pai
     let le = le_audio_on(&snap.settings) && !classic_only;
     let aids = hearing_aids_on(&snap.settings) && !classic_only;
     let le_audio = le_listed(snap, classic_only);
-    let listed = crate::profile::first_sides(
-        listed_devices(&snap.devices, le, aids),
-        &snap.devices,
-        &snap.settings,
-        crate::profile::side_in_use(snap),
-    );
+    let listed = crate::profile::first_sides(listed_devices(&snap.devices, le, aids), snap);
     let all: Vec<Device> = sort_devices(&listed, devices_by_name(&snap.settings))
         .into_iter()
         .filter(|d| !d.le_audio || le_audio || d.hearing_aid)
@@ -292,6 +287,8 @@ pub fn capture_value(p: &Profile) -> String {
         "virtual" => format!("virtual:{}", p.audio_device_id),
         "output" => format!("output:{}", p.audio_device_id),
         "app" => format!("app:{}", p.app_exe.to_lowercase()),
+        "bluetooth" => "bluetooth".into(),
+        "pc_link" => "pc_link".into(),
         _ => "loopback".into(),
     }
 }
@@ -371,6 +368,10 @@ pub fn with_capture(p: &Profile, value: &str, devices: &[AudioDevice], apps: &[A
         device(id, "virtual", &mut out);
     } else if let Some(id) = value.strip_prefix("output:") {
         device(id, "output", &mut out);
+    } else if value == "bluetooth" {
+        out.capture_mode = "bluetooth".into();
+    } else if value == "pc_link" {
+        out.capture_mode = "pc_link".into();
     } else if let Some(exe) = value.strip_prefix("app:") {
         out.capture_mode = "app".into();
         if p.app_exe.to_lowercase() != exe {
@@ -436,6 +437,12 @@ pub struct AudioLists<'a> {
     pub apps: Option<&'a [AudioApp]>,
     /// This Windows may capture one app (not known to be too old)
     pub apps_ok: bool,
+    /// What the A2DP sink tool receives is offered (developer mode with
+    /// its feature on, view::developer::a2dp_sink)
+    pub received: bool,
+    /// What other PCs send over the PC audio link is offered (developer
+    /// mode, view::pc_link::as_source)
+    pub pc_link: bool,
 }
 
 /// The sound devices (the Windows default first), the virtual devices and
@@ -478,6 +485,16 @@ pub fn device_sources(p: &Profile, lists: AudioLists<'_>, all: bool, mic_id: &st
     out.extend(outputs);
     out.extend(virtual_devices);
     out.extend(apps);
+    // Developer mode with Features > A2DP sink: what the tool receives
+    // (kept in the list while chosen)
+    if lists.received || p.capture_mode == "bluetooth" {
+        out.push(ListOption::new("bluetooth", t("capture.bluetooth")));
+    }
+    // Developer mode: what other PCs send over the PC audio link (kept in
+    // the list while chosen)
+    if lists.pc_link || p.capture_mode == "pc_link" {
+        out.push(ListOption::new("pc_link", t("capture.pc_link")));
+    }
     out
 }
 
@@ -487,6 +504,8 @@ pub fn capture_hint(mode: &str) -> String {
         "virtual" => t("capture.hint_virtual"),
         "output" => t("capture.hint_output"),
         "app" => format!("{}\n{}", t("capture.hint_app"), t("capture.app_hint")),
+        "bluetooth" => t("capture.hint_bluetooth"),
+        "pc_link" => t("capture.hint_pc_link"),
         _ => t("capture.hint_loopback"),
     }
 }
@@ -645,6 +664,23 @@ pub fn used_by_source(devices: &[AudioDevice], looped: &str, id: &str) -> bool {
 /// list names each device by the side apps pick ("CABLE Output").
 pub fn mic_options(devices: &[AudioDevice], shown: &Profile, looped: &str, all: bool) -> Vec<ListOption> {
     let chosen = shown.mic_device_id.as_str();
+    let mut out = mic_cable_options(devices, chosen, &shown.mic_device_name, looped, all);
+    if chosen.is_empty() {
+        out.insert(0, ListOption::new("", t("ui.codec.none")).disabled());
+    }
+    out
+}
+
+/// The outputs a microphone can play into so that apps record it (as
+/// [`mic_options`] lists them), the one `chosen` before first when it is not
+/// there now (by `chosen_name`, else its id); nothing for none chosen
+pub fn mic_cable_options(
+    devices: &[AudioDevice],
+    chosen: &str,
+    chosen_name: &str,
+    looped: &str,
+    all: bool,
+) -> Vec<ListOption> {
     let rank = |d: &AudioDevice| {
         (if d.capture_name.is_some() || d.is_virtual { 0 } else { 2 })
             + u8::from(multichannel_cable(d) || is_hifi_cable(d))
@@ -696,11 +732,8 @@ pub fn mic_options(devices: &[AudioDevice], shown: &Profile, looped: &str, all: 
         .collect();
     // One chosen before and not there now: by its name
     if !chosen.is_empty() && !list.iter().any(|d| d.id == chosen) {
-        let name = if shown.mic_device_name.is_empty() { chosen } else { &shown.mic_device_name };
+        let name = if chosen_name.is_empty() { chosen } else { chosen_name };
         out.insert(0, ListOption::new(chosen, t!("capture.volume_sync_missing", name)));
-    }
-    if chosen.is_empty() {
-        out.insert(0, ListOption::new("", t("ui.codec.none")).disabled());
     }
     out
 }

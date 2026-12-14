@@ -1,7 +1,7 @@
 //! The headset microphone's processing, in a dialog opened under its Input
 //! Source: a switch over all of it (off keeps the values, greyed out), then
-//! gain, noise suppression's strength and the noise gate's threshold (each
-//! at its lowest: off). Kept in the device's profile; the running
+//! gain, noise suppression's strength, the noise gate's threshold and the
+//! compressor's amount (each at its lowest: off). Kept in the device's profile; the running
 //! microphone takes a change in place, nothing reconnects. A slider saves
 //! when let go and shows what it holds until the profile has it. Nothing
 //! hides (issue #86): while the microphone is Off the line and the controls
@@ -23,8 +23,9 @@ use gpui_kit::{
 use ipc::MicProcessing;
 use ui_model::i18n::t;
 use ui_model::view::mic_processing::{
-    MIC_GAIN_RANGE, MIC_GATE_RANGE, MIC_SUPPRESSION_RANGE, MicSetting, gain_text, gate_shown, gate_text,
-    mic_processing_on, slider_shown, sliders_disabled, suppression_text, with_setting,
+    MIC_COMPRESSOR_RANGE, MIC_GAIN_RANGE, MIC_GATE_RANGE, MIC_SUPPRESSION_RANGE, MicSetting, compressor_text,
+    gain_text, gate_shown, gate_text, mic_processing_on, slider_shown, sliders_disabled, suppression_text,
+    with_setting,
 };
 
 use crate::app;
@@ -192,16 +193,18 @@ enum Which {
     Gain,
     Suppression,
     Gate,
+    Compressor,
 }
 
 impl Which {
-    const ALL: [Which; 3] = [Which::Gain, Which::Suppression, Which::Gate];
+    const ALL: [Which; 4] = [Which::Gain, Which::Suppression, Which::Gate, Which::Compressor];
 
     fn range(self) -> (i32, i32) {
         match self {
             Which::Gain => MIC_GAIN_RANGE,
             Which::Suppression => MIC_SUPPRESSION_RANGE,
             Which::Gate => MIC_GATE_RANGE,
+            Which::Compressor => MIC_COMPRESSOR_RANGE,
         }
     }
 
@@ -210,6 +213,7 @@ impl Which {
             Which::Gain => i32::from(p.gain_db),
             Which::Suppression => i32::from(p.suppression),
             Which::Gate => gate_shown(p),
+            Which::Compressor => i32::from(p.compressor),
         }
     }
 
@@ -218,6 +222,7 @@ impl Which {
             Which::Gain => MicSetting::Gain(v),
             Which::Suppression => MicSetting::Suppression(v),
             Which::Gate => MicSetting::Gate(v),
+            Which::Compressor => MicSetting::Compressor(v),
         }
     }
 
@@ -226,6 +231,7 @@ impl Which {
             Which::Gain => gain_text(v),
             Which::Suppression => suppression_text(v),
             Which::Gate => gate_text(v),
+            Which::Compressor => compressor_text(v),
         }
     }
 
@@ -234,16 +240,21 @@ impl Which {
             Which::Gain => "ui.mic_gain",
             Which::Suppression => "ui.mic_noise_suppression",
             Which::Gate => "ui.mic_gate",
+            Which::Compressor => "ui.mic_compressor",
         })
     }
 
     /// A line under the label: what the setting does
     fn hint(self) -> Option<String> {
-        (self == Which::Gate).then(|| t("ui.mic_gate_hint"))
+        match self {
+            Which::Gate => Some(t("ui.mic_gate_hint")),
+            Which::Compressor => Some(t("ui.mic_compressor_hint")),
+            Which::Gain | Which::Suppression => None,
+        }
     }
 }
 
-/// The switch and the three sliders (`MicProcessingControls`)
+/// The switch and the four sliders (`MicProcessingControls`)
 pub struct MicProcessingControls {
     source: MicProcessingSource,
     on_change: MicProcessingSave,

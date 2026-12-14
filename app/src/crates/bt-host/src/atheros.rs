@@ -592,6 +592,43 @@ impl ChipLoader for Loader {
 
 // ---- Qualcomm Atheros' Windows driver ----
 
+/// An AR30xx firmware file as this loader reads it, by its name: a patch
+/// (AthrBT_*) or a system configuration (ramps_*) whose header holds what
+/// it says ([`check_file`])
+pub fn check_named(name: &str, data: &[u8]) -> Result<(), &'static str> {
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with("athrbt_") {
+        check_file(data, KIND_PATCH)
+    } else if lower.starts_with("ramps_") {
+        check_file(data, KIND_SYSCFG)
+    } else {
+        Err("not an Atheros firmware file name")
+    }
+}
+
+/// Where the AR30xx loader finds its files (crate::firmware_pick): the .dfu
+/// files of its driver (btfilter.inf, qca_btusb.inf, or the adapter's own
+/// package)
+pub const SOURCE: crate::firmware_pick::Source = crate::firmware_pick::Source {
+    vendor: "Qualcomm Atheros",
+    sub: "qca",
+    check: check_named,
+    holds: |f| f.ends_with(".dfu"),
+    entries: crate::firmware_pick::plain_entries,
+    packages: |n| n.starts_with("btfilter.inf") || n.starts_with("qca_btusb.inf"),
+    extra: crate::firmware_pick::no_extra,
+};
+
+/// The firmware of an AR30xx adapter before it starts: a patch (which one,
+/// the chip's ROM version decides at start)
+pub fn family() -> crate::firmware_pick::Family {
+    crate::firmware_pick::Family {
+        src: SOURCE,
+        wants: Box::new(|f| f.starts_with("athrbt_") && f.ends_with(".dfu")),
+        optional: false,
+    }
+}
+
 /// A firmware file from Qualcomm Atheros' Windows driver, if it is
 /// installed. Newest first (crate::driver_files): its packages in the
 /// driver store (btfilter.inf, qca_btusb.inf), and the copies its INF puts

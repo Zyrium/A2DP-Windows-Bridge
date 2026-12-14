@@ -5,7 +5,8 @@
  */
 export type VoiceStatus = { 
 /**
- * "cvsd" | "msbc" | "lc3_swb" | "lc3"
+ * "cvsd" | "msbc" | "lc3_swb" | "lc3" | "le" (a vendor codec over LE
+ * Audio: Game Mode's microphone)
  */
 codec: string, 
 /**

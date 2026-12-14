@@ -488,7 +488,8 @@ mod tests {
     fn the_test_tone_crosses_the_link() {
         let ch = channel();
         let link = Link::create(&ch, CAPTURE_RING_BYTES).unwrap();
-        let opts = CaptureOptions { preferred_rate: Some(44_100), fill_silence: false, raw: false };
+        let opts =
+            CaptureOptions { preferred_rate: Some(44_100), fill_silence: false, raw: false, silence_behind: false };
         let (mut worker, format, mask) = CaptureWorker::open(&ch, &Source::TestTone, &opts).unwrap();
         assert_eq!(mask, 0x3, "the test tone is front left and right");
         assert_eq!(format, Format { sample_rate: 44_100, channels: 2, sample_format: SampleFormat::F32 });

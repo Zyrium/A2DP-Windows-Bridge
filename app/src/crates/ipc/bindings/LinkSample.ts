@@ -5,6 +5,7 @@ import type { IsoCounters } from "./IsoCounters";
 import type { LinkCounters } from "./LinkCounters";
 import type { LinkDetails } from "./LinkDetails";
 import type { RemoteChip } from "./RemoteChip";
+import type { SinkSample } from "./SinkSample";
 import type { VoiceRxCounters } from "./VoiceRxCounters";
 
 /**
@@ -133,4 +134,9 @@ voice?: boolean,
 /**
  * The call link's way back (the microphone), while on it
  */
-voice_rx?: VoiceRxCounters | null, };
+voice_rx?: VoiceRxCounters | null, 
+/**
+ * The A2DP sink tool's reception, while the tool is on (developer
+ * mode); also without a stream to headphones
+ */
+sink?: SinkSample | null, };

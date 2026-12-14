@@ -48,11 +48,15 @@ pub enum RenderTarget {
     /// Read and counted, played nowhere
     Discard,
     /// A Windows render endpoint (`device_id` empty: the default output),
-    /// mono 16-bit PCM: silence until `prefill_ms` is queued and on an
-    /// underrun, a drift control against the device's clock
+    /// mono or stereo 16-bit PCM: silence until `prefill_ms` is queued and
+    /// on an underrun, a drift control against the device's clock
     Endpoint { device_id: String, prefill_ms: u32 },
-    /// A mono 16-bit WAV file, created (truncated) at open
+    /// A mono or stereo 16-bit WAV file, created (truncated) at open
     Wav { path: PathBuf },
+    /// A stereo 16-bit WAV file written as an endpoint would play it: paced
+    /// by the system clock, with the prefill and the clock correction (the
+    /// A2DP sink tool's tests)
+    PacedWav { path: PathBuf, prefill_ms: u32 },
     /// A test signal (its text form) generated beside the Windows render
     /// endpoint `device_id` (empty: the default output) at its mix rate:
     /// the channel's PCM is not played (the measurements' second output)
@@ -70,6 +74,9 @@ pub struct OutputStats {
     pub dropped: u64,
     pub duplicated: u64,
     pub queued: u64,
+    /// The stereo render's clock correction in effect (ppm); 0 for mono
+    #[serde(default)]
+    pub ratio_ppm: i32,
 }
 
 impl From<voice_link::RenderStats> for OutputStats {
@@ -82,6 +89,7 @@ impl From<voice_link::RenderStats> for OutputStats {
             dropped: s.dropped,
             duplicated: s.duplicated,
             queued: s.queued,
+            ratio_ppm: s.ratio_ppm,
         }
     }
 }
@@ -96,6 +104,7 @@ impl From<OutputStats> for voice_link::RenderStats {
             dropped: s.dropped,
             duplicated: s.duplicated,
             queued: s.queued,
+            ratio_ppm: s.ratio_ppm,
         }
     }
 }
@@ -178,7 +187,9 @@ impl RenderHost for LocalHost {
             RenderTarget::Wav { path } => voice_link::WavSink::create(path, rate)
                 .map(|w| VoiceOutput(Voice::Wav(w)))
                 .map_err(|e| format!("{}: {e}", path.display())),
-            RenderTarget::Discard | RenderTarget::Signal { .. } => Err("not a microphone output".into()),
+            RenderTarget::Discard | RenderTarget::Signal { .. } | RenderTarget::PacedWav { .. } => {
+                Err("not a microphone output".into())
+            }
         }
     }
 }
@@ -524,6 +535,7 @@ fn add(a: voice_link::RenderStats, b: voice_link::RenderStats) -> voice_link::Re
         dropped: a.dropped + b.dropped,
         duplicated: a.duplicated + b.duplicated,
         queued: b.queued,
+        ratio_ppm: b.ratio_ppm,
     }
 }
 

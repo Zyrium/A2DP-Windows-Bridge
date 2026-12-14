@@ -21,6 +21,11 @@ quality: string, abr: boolean,
  */
 lhdcv5_low_latency: boolean, 
 /**
+ * Huawei earbuds: their low latency mode turned on at each connection;
+ * stream.set_earbuds_low_latency sets it with the earbuds'
+ */
+earbuds_low_latency: boolean, 
+/**
  * aptX Adaptive: source-timed asked for (the Bose QC Ultra drops a
  * host-timed stream)
  */
@@ -85,6 +90,18 @@ hearing_aid_volume: number,
  * by default: LC3); other headsets get the media configuration either way
  */
 le_low_latency: boolean, 
+/**
+ * LE Audio: Game Mode (the vendor game codec, experimental) instead of
+ * LC3 (its card, offered while Developer > Game Mode is on); wins over
+ * le_low_latency and le_preset
+ */
+le_game: boolean, 
+/**
+ * The headset microphone's own level before its processing (dB,
+ * -12..30; LE Audio): Windows, the monitor and the recordings of
+ * Measurements get it
+ */
+mic_gain_db: number, 
 /**
  * LE Audio: these headphones' preset (the LC3 cards' Developer tab),
  * tried first; "": Auto
@@ -156,6 +173,11 @@ voice_codec: string,
  * (Hz). No longer used. The core saves 0.
  */
 mic_rate: number, 
+/**
+ * LE Audio earbuds: the one whose microphone is used: "left" | "right";
+ * "" = auto
+ */
+le_mic_side: string, 
 /**
  * The headset microphone's processing (all off by default); a change
  * applies to the running microphone in place

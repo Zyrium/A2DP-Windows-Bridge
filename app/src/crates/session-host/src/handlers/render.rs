@@ -124,6 +124,35 @@ impl Output for EndpointOut {
     }
 }
 
+/// Stereo 16-bit PCM into a [`voice_link::StereoRenderer`] (the A2DP sink
+/// tool's music)
+struct StereoEndpointOut {
+    // The producer first: the renderer stops after it is gone
+    producer: voice_link::StereoProducer,
+    renderer: voice_link::StereoRenderer,
+    pcm: Vec<i16>,
+}
+
+impl Output for StereoEndpointOut {
+    fn audio(&mut self, data: &[u8], _frames: u32) {
+        self.pcm.clear();
+        self.pcm.extend(data.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)));
+        self.producer.push(&self.pcm);
+    }
+    fn silence(&mut self, frames: u32) {
+        self.pcm.clear();
+        self.pcm.resize(frames as usize * 2, 0);
+        self.producer.push(&self.pcm);
+    }
+    fn discontinuity(&mut self, _lost: Option<u64>) {}
+    fn stats(&self) -> Option<OutputStats> {
+        Some(self.renderer.stats().into())
+    }
+    fn ended(&self) -> Option<String> {
+        self.renderer.ended().then(|| self.renderer.end_error().unwrap_or("ended").to_string())
+    }
+}
+
 struct WavOut {
     queue: VoiceQueue,
     _sink: voice_link::WavSink,
@@ -162,15 +191,35 @@ fn endpoint_error(e: &RenderError) -> String {
 }
 
 fn output_for(target: &RenderTarget, format: Format) -> Result<Box<dyn Output>, OpenError> {
+    // Mono (the headset microphone) or stereo (the A2DP sink tool)
     let voice = |what: &str| {
-        if format.channels == 1 && format.sample_format == SampleFormat::I16 && format.sample_rate > 0 {
+        if matches!(format.channels, 1 | 2) && format.sample_format == SampleFormat::I16 && format.sample_rate > 0 {
             Ok(format.sample_rate)
         } else {
-            Err(OpenError::both(format!("{what} takes mono 16-bit PCM")))
+            Err(OpenError::both(format!("{what} takes mono or stereo 16-bit PCM")))
         }
     };
     match target {
         RenderTarget::Discard => Ok(Box::new(Discard)),
+        RenderTarget::Endpoint { device_id, prefill_ms } if format.channels == 2 => {
+            let rate = voice("an endpoint")?;
+            let renderer = voice_link::StereoRenderer::open(device_id, rate, *prefill_ms)
+                .map_err(|e| OpenError { message: endpoint_error(&e), full: e.to_string() })?;
+            let producer = renderer.producer().ok_or_else(|| OpenError::both("the output has no queue".into()))?;
+            Ok(Box::new(StereoEndpointOut { producer, renderer, pcm: Vec::new() }))
+        }
+        RenderTarget::PacedWav { path, prefill_ms } => {
+            if format.channels != 2 || format.sample_format != SampleFormat::I16 || format.sample_rate == 0 {
+                return Err(OpenError::both("a paced WAV file takes stereo 16-bit PCM".into()));
+            }
+            let renderer = voice_link::StereoRenderer::open_paced_wav(path, format.sample_rate, *prefill_ms)
+                .map_err(|e| OpenError {
+                    message: format!("the WAV file was not created ({:?})", e.kind()),
+                    full: format!("{}: {e}", path.display()),
+                })?;
+            let producer = renderer.producer().ok_or_else(|| OpenError::both("the output has no queue".into()))?;
+            Ok(Box::new(StereoEndpointOut { producer, renderer, pcm: Vec::new() }))
+        }
         RenderTarget::Endpoint { device_id, prefill_ms } => {
             let rate = voice("an endpoint")?;
             let renderer = voice_link::Renderer::open(device_id, rate, *prefill_ms)
@@ -186,7 +235,7 @@ fn output_for(target: &RenderTarget, format: Format) -> Result<Box<dyn Output>, 
         }
         RenderTarget::Wav { path } => {
             let rate = voice("a WAV file")?;
-            let mut sink = voice_link::WavSink::create(path, rate).map_err(|e| OpenError {
+            let mut sink = voice_link::WavSink::create_channels(path, rate, format.channels).map_err(|e| OpenError {
                 message: format!("the WAV file was not created ({:?})", e.kind()),
                 full: format!("{}: {e}", path.display()),
             })?;
@@ -467,18 +516,36 @@ mod tests {
     }
 
     #[test]
-    fn voice_targets_take_mono_16_bit_only() {
+    fn pcm_targets_take_mono_or_stereo_16_bit_only() {
         let mut h = new(AgentContext::detached());
         let (_, name) = crate::hub::new_channel();
         let _link = Link::create(&name, 64 << 10).unwrap();
-        let stereo = Format { channels: 2, ..FORMAT };
-        let path = std::env::temp_dir().join(format!("session-host-render-stereo-{}.wav", std::process::id()));
-        let err = open(&mut h, 1, &name, stereo, RenderTarget::Wav { path: path.clone() }).unwrap_err();
-        assert_eq!(err.message, "a WAV file takes mono 16-bit PCM");
+        let three = Format { channels: 3, ..FORMAT };
+        let path = std::env::temp_dir().join(format!("session-host-render-three-{}.wav", std::process::id()));
+        let err = open(&mut h, 1, &name, three, RenderTarget::Wav { path: path.clone() }).unwrap_err();
+        assert_eq!(err.message, "a WAV file takes mono or stereo 16-bit PCM");
         assert!(!path.exists());
         let target = RenderTarget::Endpoint { device_id: String::new(), prefill_ms: 40 };
-        let err = open(&mut h, 1, &name, stereo, target).unwrap_err();
-        assert_eq!(err.message, "an endpoint takes mono 16-bit PCM");
+        let float = Format { channels: 2, sample_format: SampleFormat::F32, ..FORMAT };
+        let err = open(&mut h, 1, &name, float, target).unwrap_err();
+        assert_eq!(err.message, "an endpoint takes mono or stereo 16-bit PCM");
+    }
+
+    #[test]
+    fn a_stereo_wav_target_gets_both_channels() {
+        let path = std::env::temp_dir().join(format!("session-host-render-stereo-{}.wav", std::process::id()));
+        let mut h = new(AgentContext::detached());
+        let (_, name) = crate::hub::new_channel();
+        let link = Link::create(&name, 64 << 10).unwrap();
+        let stereo = Format { sample_rate: 48_000, channels: 2, sample_format: SampleFormat::I16 };
+        open(&mut h, 1, &name, stereo, RenderTarget::Wav { path: path.clone() }).unwrap();
+        let mut w = pcm_link::Writer::new(link);
+        assert!(w.push(Kind::Audio, 2, 0, &[1, 0, 2, 0, 3, 0, 4, 0]));
+        h.request(serde_json::to_value(Request::Close { channel: 1 }).unwrap()).unwrap();
+        let data = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(u16::from_le_bytes(data[22..24].try_into().unwrap()), 2);
+        assert_eq!(&data[44..], &[1, 0, 2, 0, 3, 0, 4, 0]);
     }
 
     #[test]

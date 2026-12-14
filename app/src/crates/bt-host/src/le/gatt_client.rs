@@ -509,6 +509,36 @@ impl GattClient {
         self.conns.get(&con).map_or(0, |c| c.queue.len())
     }
 
+    /// For the log: the request `con` waits for (the first one queued), and
+    /// how many are queued. None: nothing queued.
+    pub(crate) fn waiting_for(&self, con: u16) -> Option<String> {
+        let c = self.conns.get(&con)?;
+        let what = match c.queue.front()? {
+            Op::Read { handle, .. } => format!("read of 0x{handle:04X}"),
+            Op::Write { handle, .. } => format!("write to 0x{handle:04X}"),
+            Op::WriteNoResponse { handle, .. } => format!("write without response to 0x{handle:04X}"),
+            Op::ReadByType { uuid16, .. } => format!("read of type 0x{uuid16:04X}"),
+            Op::Subscribe { chr, .. } => format!("subscription to 0x{:04X}", chr.value_handle),
+            Op::Discover { step, .. } => format!(
+                "discovery of the {}",
+                match step {
+                    Step::Primary => "primary services",
+                    Step::Included => "included services",
+                    Step::Chars => "characteristics",
+                }
+            ),
+            Op::Barrier { .. } => "barrier".into(),
+        };
+        let state = if c.running {
+            "sent, no answer"
+        } else if c.retry {
+            "not sent, the GATT client is busy"
+        } else {
+            "not sent yet"
+        };
+        Some(format!("{what} ({state}), {} queued", c.queue.len()))
+    }
+
     // ---- core only ----
 
     pub(crate) fn new() -> GattClient {
@@ -886,6 +916,29 @@ mod tests {
         g.listen(0x40, 0x21, Box::new(|_, _| {}));
         g.restore_listeners(0x40, 0x21, taken);
         assert_eq!(g.take_listeners(0x40, 0x21).map(|l| l.len()), Some(2));
+    }
+
+    #[test]
+    fn waiting_for_names_the_first_request() {
+        let b = Fake::default();
+        let mut g = GattClient::new();
+        g.attach(0x40);
+        assert_eq!(g.waiting_for(0x40), None);
+        assert_eq!(g.waiting_for(0x41), None);
+        read(&mut g, 0x40, 0x10);
+        g.write(0x40, 0x11, vec![1], None);
+        assert_eq!(g.waiting_for(0x40).as_deref(), Some("read of 0x0010 (not sent yet), 2 queued"));
+        b.status.borrow_mut().extend([GATT_CLIENT_BUSY]);
+        g.pump_all(&b);
+        assert_eq!(
+            g.waiting_for(0x40).as_deref(),
+            Some("read of 0x0010 (not sent, the GATT client is busy), 2 queued")
+        );
+        g.pump_all(&b);
+        assert_eq!(g.waiting_for(0x40).as_deref(), Some("read of 0x0010 (sent, no answer), 2 queued"));
+        g.on_event(&b, &complete(0x40, 0));
+        g.pump_all(&b);
+        assert_eq!(g.waiting_for(0x40).as_deref(), Some("write to 0x0011 (sent, no answer), 1 queued"));
     }
 
     #[test]

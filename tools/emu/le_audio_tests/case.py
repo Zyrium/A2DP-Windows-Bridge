@@ -40,3 +40,7 @@ class Case:
     # stream but the last may lack the stereo tone for up to this long at
     # its end
     play_on_s: float = 0
+    # A first BlueCaster run (same config folder, its own log first.log)
+    # names every sink and bonds them before the checked run: the checked
+    # run starts with stored bonds, as after an app restart
+    bond_first: bool = False

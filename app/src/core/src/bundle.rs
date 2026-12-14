@@ -4,9 +4,10 @@
 //!
 //! - `README.txt`: what is in it
 //! - `diagnostics.txt`: "copy diagnostic info"
-//! - `system.txt`: Windows, every Bluetooth-looking USB device with its
-//!   driver, Windows' paired devices, the audio endpoints, the firmware and
-//!   settings folders' files
+//! - `system.txt`: Windows, the PC around the adapter
+//!   (bluecaster_core::environment), every Bluetooth-looking USB device with
+//!   its driver, Windows' paired devices, the audio endpoints, the firmware
+//!   and settings folders' files
 //!
 //! The rest mirrors the settings folder (bluecaster_core::paths):
 //! - `settings.json`, `profiles.json`, `devices/`, `adapters/` (with the
@@ -65,7 +66,7 @@ pub fn create(state: &CoreState, mask: bool, hci: bool) -> Result<DiagBundle, St
     let mut zip = ZipWriter::new((t.year() as u16, u8::from(t.month()), t.day(), t.hour(), t.minute(), t.second()));
     // One masker for all the files: a device name is the same <device-N>
     // in each of them
-    let mut masker = Masker::new();
+    let mut masker = Masker::for_this_pc();
     for p in bluecaster_core::profiles::load(&config) {
         for n in [&p.device_name, &p.audio_device_name, &p.volume_device_name, &p.name] {
             masker.know(n);
@@ -80,7 +81,7 @@ pub fn create(state: &CoreState, mask: bool, hci: bool) -> Result<DiagBundle, St
     let mut text = |s: String| if mask { masker.mask(&s) } else { s };
     let mut skipped: Vec<String> = Vec::new();
 
-    zip.add("diagnostics.txt", text(crate::diag_text(state, false)).as_bytes());
+    zip.add("diagnostics.txt", text(crate::diag_text(state, false, &crate::environment(state))).as_bytes());
     zip.add("system.txt", text(system_text(&config)).as_bytes());
 
     if hci {
@@ -280,7 +281,8 @@ fn readme(stamp: &str, mask: bool, hci: bool, skipped: &[String]) -> String {
     let mut s = format!(
         "BlueCaster {} diagnostic bundle, {stamp}\n\n\
          diagnostics.txt  the diagnostic info (as copied from Diagnostics)\n\
-         system.txt       Windows, USB Bluetooth adapters and drivers, paired devices, audio endpoints\n\
+         system.txt       Windows, USB Bluetooth adapters and drivers, paired devices, audio endpoints, and the\n\
+                          PC around the adapter (other radios, 2.4 GHz receivers, Wi-Fi, security, power)\n\
          settings.json, profiles.json, devices/, adapters/\n\
                           the settings folder's files as they are there: settings, profiles, known devices,\n\
                           adapters and driver records (no link keys or bonds; addresses and names masked\n\
@@ -304,8 +306,8 @@ fn readme(stamp: &str, mask: bool, hci: bool, skipped: &[String]) -> String {
         "Identifiers: {}",
         if mask {
             "masked in the text files: Bluetooth addresses (<addr-N>, the adapter's own <adapter>), USB serial \
-             numbers, device names (<device-N>), paths above the app's own folder (<path>) and account SIDs \
-             (<sid>); the same N for the same address or name in every file"
+             numbers, device names (<device-N>), paths above the app's own folder (<path>), account SIDs \
+             (<sid>) and the computer's name (<computer>); the same N for the same address or name in every file"
         } else {
             "not masked"
         }
@@ -341,25 +343,37 @@ fn system_text(config: &Path) -> String {
         None => s.push_str("verbose logging: off\n"),
     }
 
-    s.push_str("\n== USB devices that look like Bluetooth adapters ==\n");
+    // Each adapter's facts (driver, packages, filters, state, firmware) and
+    // the [Environment] section are in diagnostics.txt: here only what
+    // identifies the devices, and every package that names their USB ID
+    s.push_str("\n== USB devices that look like Bluetooth adapters (their facts: diagnostics.txt) ==\n");
+    let packages = bt_host::driver_package::this_pc_within(std::time::Duration::from_secs(10));
     match win_sys::usb_adapters::enumerate(false) {
         Ok(devices) => {
             for d in devices.iter().filter(|d| d.looks_like_bluetooth()) {
                 let _ = writeln!(
                     s,
-                    "{} [{:04X}:{:04X}] {}\n  manufacturer {:?}, product string {:?}\n  driver {:?} {:?}, problem code {:?}\n  hardware IDs {:?}\n  compatible IDs {:?}",
+                    "{} [{:04X}:{:04X}] {}\n  manufacturer {:?}, product string {:?}\n  hardware IDs {:?}\n  compatible IDs {:?}",
                     d.display_name(),
                     d.vid,
                     d.pid,
                     d.instance_id,
                     d.manufacturer,
                     d.bus_reported_name,
-                    d.driver_kind,
-                    d.driver,
-                    d.problem_code,
                     d.hardware_ids,
                     d.compatible_ids
                 );
+                let Some(index) = &packages else {
+                    s.push_str("  driver packages: not read\n");
+                    continue;
+                };
+                let found = index.packages(d.vid, d.pid);
+                if found.is_empty() {
+                    s.push_str("  driver packages: none names this USB ID\n");
+                }
+                for p in &found {
+                    let _ = writeln!(s, "  driver package {}", p.summary(usize::MAX));
+                }
             }
         }
         Err(e) => {

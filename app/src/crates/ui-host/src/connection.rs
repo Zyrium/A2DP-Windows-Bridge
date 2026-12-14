@@ -169,6 +169,10 @@ fn timeout_for(method: &str, params: &Value) -> Duration {
             Duration::from_secs(seconds + 25)
         }
         "adapter.assign_winusb" | "adapter.restore_driver" => Duration::from_secs(120),
+        // The administrator prompt, then each repair step with its wait (a
+        // port reset waits up to 30 s for the adapter); moving the driver
+        // is a restore and an assignment in one
+        "adapter.repair" => Duration::from_secs(240),
         // VB-Audio's pack fetched (60 s limit), the administrator prompt,
         // VB-Audio's setup, then up to 10 s for the output to come or go
         // (issue #86: with 5 s the UI showed a failure while it installed)

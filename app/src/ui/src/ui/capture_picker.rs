@@ -23,6 +23,8 @@ pub fn capture_text(p: &Profile) -> (IconName, String) {
             let name = if p.app_name.is_empty() { &p.app_exe } else { &p.app_name };
             (IconName::WindowApps, or(name, "capture.app"))
         }
+        "bluetooth" => (IconName::Bluetooth, t("capture.bluetooth")),
+        "pc_link" => (IconName::DesktopSpeaker, t("capture.pc_link")),
         _ => (IconName::Speaker2, t("capture.loopback")),
     }
 }

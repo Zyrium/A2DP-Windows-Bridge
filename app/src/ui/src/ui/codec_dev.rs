@@ -73,9 +73,16 @@ pub fn tabs(
 }
 
 /// An LC3 preset as a list shows it: "48 kHz · 10 ms · 96 kbps · music
-/// (48_4_1)"
+/// (48_4_1)"; Game Mode's note last, after the name ("48 kHz · Game Mode
+/// (game_48) · vendor codec, experimental"): a long line is cut at its end
 pub fn preset_label(name: &str) -> String {
     match le_presets::find(name) {
+        Some(p) if p.note_key().is_some() => format!(
+            "{} \u{b7} {} ({name}) \u{b7} {}",
+            p.label(),
+            t(p.kind_key()),
+            p.note_key().map(t).unwrap_or_default()
+        ),
         Some(p) => format!("{} \u{b7} {} ({name})", p.label(), t(p.kind_key())),
         None => name.to_owned(),
     }
@@ -215,7 +222,38 @@ pub fn panel(
                         app::save_settings(move |s| s.dev_debug.le_game_context = v, cx);
                     },
                     cx,
-                ));
+                ))
+                // Without LC3 LL: the Game context next to the microphone
+                // for one stereo headset of any chip, not only Qualcomm's
+                // (issue #799)
+                .child(super::toggle(
+                    "dev-le-mic-game-any-chip",
+                    t("ui.dev.le_mic_game_any_chip"),
+                    Some(t("ui.dev.le_mic_game_any_chip_hint").into()),
+                    d.le_mic_game_any_chip,
+                    false,
+                    |v: &bool, _, cx| {
+                        let v = *v;
+                        app::save_settings(move |s| s.dev_debug.le_mic_game_any_chip = v, cx);
+                    },
+                    cx,
+                ))
+                // Game Mode (vendor codec, experimental): a build with the
+                // le-game-codec feature only
+                .when(cfg!(feature = "le-game-codec"), |el| {
+                    el.child(super::toggle(
+                        "dev-le-game-mode",
+                        t("ui.dev.le_game_mode"),
+                        Some(t("ui.dev.le_game_mode_hint").into()),
+                        d.le_game_mode,
+                        false,
+                        |v: &bool, _, cx| {
+                            let v = *v;
+                            app::save_settings(move |s| s.dev_debug.le_game_mode = v, cx);
+                        },
+                        cx,
+                    ))
+                });
             let body = body.child(super::hint(t("ui.codecs.dev_le_hint"), cx));
             match entry.filter(|e| e.le_audio) {
                 // Theirs, then everyone's: each group under its own title
@@ -235,6 +273,54 @@ pub fn panel(
         }
         None => body,
     }
+}
+
+/// Game Mode's own settings, in its card's settings (no Developer tab
+/// there: the card itself is offered in developer mode only): how many ISO
+/// intervals a frame may be sent in, and how long the headphones hold it
+/// before playing. A stream that plays takes them at once.
+pub fn game_settings(s: &Settings, cx: &App) -> Vec<Div> {
+    let d = &s.dev_debug;
+    vec![game_flush_timeout(d.le_game_flush_timeout, cx), game_presentation(d.le_game_presentation_ms, cx)]
+}
+
+/// Game Mode's flush timeout: Auto (the default) or 1..=4 ISO intervals
+/// (the latency one adds depends on the form: 5 ms, or 6.25 ms for earbuds
+/// of one channel each, so the choices name the count only)
+fn game_flush_timeout(value: u8, cx: &App) -> Div {
+    let auto = ipc::LE_GAME_FLUSH_TIMEOUT_DEFAULT.to_string();
+    let choices: Vec<Choice<u8>> = std::iter::once(Choice::new(0u8, t!("ui.dev.le_game_ft_auto", auto)))
+        .chain((1..=4u8).map(|ft| Choice::new(ft, ft.to_string())))
+        .collect();
+    super::field(
+        t("ui.dev.le_game_ft"),
+        Some(t("ui.dev.le_game_ft_hint").into()),
+        None,
+        super::select_labelled("dev-le-game-ft", t("ui.dev.le_game_ft"), &value, choices, false, |v: &u8, _, cx| {
+            let v = *v;
+            app::save_settings(move |s| s.dev_debug.le_game_flush_timeout = v, cx);
+        }),
+        cx,
+    )
+}
+
+/// Game Mode's presentation delay: Auto (the preset's: 10 ms, 13 for true
+/// wireless) or another. One the headphones do not take becomes their
+/// nearest (5: their shortest, most name 5.4 ms or more)
+fn game_presentation(value: u8, cx: &App) -> Div {
+    let choices: Vec<Choice<u8>> = std::iter::once(Choice::new(0u8, t!("ui.dev.le_game_ft_auto", "10/13")))
+        .chain([5, 6, 8, 10, 13, 16, 20, 25, 30, 40].map(|ms: u8| Choice::new(ms, ms.to_string())))
+        .collect();
+    super::field(
+        t("ui.dev.le_game_pd"),
+        Some(t("ui.dev.le_game_pd_hint").into()),
+        None,
+        super::select_labelled("dev-le-game-pd", t("ui.dev.le_game_pd"), &value, choices, false, |v: &u8, _, cx| {
+            let v = *v;
+            app::save_settings(move |s| s.dev_debug.le_game_presentation_ms = v, cx);
+        }),
+        cx,
+    )
 }
 
 /// The presets of the headphones of `entry` in LC3's Developer tab, kept in

@@ -7,11 +7,11 @@
 use ipc::{CodecValues, Profile, Snapshot, StreamInfo, StreamState};
 
 use crate::codecs::{
-    APTXAD_LL, BITPOOL_MAX, BITPOOL_MIN, Bars, CARD_ORDER, CODECS, CodecCaps, CodecChoice, CodecSupport,
-    auto_bit_depth, auto_sample_rate, caps_of, card_of, card_order, carry_to_codec, codec_key, codec_label_key,
-    codec_spec, codec_support, developer_only, effective_codec, fixed_bit_depth, fixed_kbps_text, is_default_order,
-    low_latency_offered, matched_bit_depth, matched_sample_rate, offered_bit_depths, offered_codecs, offered_qualities,
-    offered_sample_rates, only_choice, quality_ignored, unlisted_caps,
+    APTXAD_LL, BITPOOL_MAX, BITPOOL_MAX_UNLISTED, BITPOOL_MIN, Bars, CARD_ORDER, CODECS, CodecCaps, CodecChoice,
+    CodecSupport, auto_bit_depth, auto_sample_rate, caps_of, card_of, card_order, carry_to_codec, codec_key,
+    codec_label_key, codec_spec, codec_support, developer_only, effective_codec, fixed_bit_depth, fixed_kbps_text,
+    is_default_order, low_latency_offered, matched_bit_depth, matched_sample_rate, offered_bit_depths, offered_codecs,
+    offered_qualities, offered_sample_rates, only_choice, quality_ignored, unlisted_caps,
 };
 use crate::i18n::t;
 use crate::profile::{AudioEntry, codecs_on_request, known_codecs, with_codec};
@@ -252,8 +252,8 @@ pub fn device_cards(
     let order: Vec<&'static str> = drag_order.map(<[_]>::to_vec).unwrap_or_else(|| card_order(&shown.codec_order));
     let picked = picked_codec(snap, entry, auto_all, &order);
     let off = crate::profile::device_modes(&snap.settings, &entry.address).codecs_off;
-    // Opus 05's and SSC's cards only in developer mode (issue #86); hidden,
-    // they keep their place in the order. The codecs the user hid stay,
+    // Opus 05's card only in developer mode with its feature on (issue
+    // #86); hidden, it keeps its place in the order. The codecs the user hid stay,
     // tagged: Home leaves them out, this page is the way back.
     let ids: Vec<&'static str> = offered_codecs(&order, crate::view::developer::developer_codecs(&snap.settings))
         .into_iter()
@@ -410,11 +410,16 @@ pub const VOICE_CARDS: [FixedCard; 3] = [
     fixed("cvsd", "codec.cvsd", (1, 4, 5), Some(8000), Some(64)),
 ];
 
-/// LE Audio's: LC3 as the device offers it best (the default), or its low
-/// latency configuration (the profile's le_low_latency). A preset chosen
-/// by hand is a developer override in their settings.
-pub const LE_CARDS: [FixedCard; 2] =
-    [fixed("lc3", "codec.lc3", (4, 3, 4), None, None), fixed("lc3_ll", "codec.lc3_ll", (3, 5, 3), None, None)];
+/// LE Audio's: LC3 as the device offers it best (the default), its low
+/// latency configuration (the profile's le_low_latency), or Game Mode (the
+/// vendor game codec, experimental: le_game; offered as
+/// le_presets::card_offered says). A preset chosen by hand is a developer
+/// override in their settings.
+pub const LE_CARDS: [FixedCard; 3] = [
+    fixed("lc3", "codec.lc3", (4, 3, 4), None, None),
+    fixed("lc3_ll", "codec.lc3_ll", (3, 5, 3), None, None),
+    fixed("game", "codec.le_game", (4, 5, 3), Some(48000), None),
+];
 
 /// A hearing aid's (ASHA, a proof of concept): G.722 at 16 kHz, 64 kbit/s
 /// for each one, nothing to choose
@@ -426,20 +431,25 @@ pub fn hidden_by_user(off: &[String], id: &str) -> bool {
     off.iter().any(|c| c == id)
 }
 
-/// LE Audio's cards, each with whether the user hid it (tagged here, left
-/// out on Home)
-pub fn le_cards(off: &[String]) -> Vec<(FixedCard, bool)> {
-    LE_CARDS.iter().map(|c| (*c, hidden_by_user(off, c.id))).collect()
+/// LE Audio's cards offered (le_presets::card_offered: Game Mode's only
+/// with its Developer switch on, or chosen), each with whether the user
+/// hid it (tagged here, left out on Home)
+pub fn le_cards(settings: &ipc::Settings, off: &[String], chosen: &str) -> Vec<(FixedCard, bool)> {
+    LE_CARDS
+        .iter()
+        .filter(|c| crate::le_presets::card_offered(settings, c.id, chosen))
+        .map(|c| (*c, hidden_by_user(off, c.id)))
+        .collect()
 }
 
 /// A device saved on both sides, its cards in one list: the LE Audio side
 /// is the one shown chosen (streaming now, else the one it connects in
 /// first, as Home's list has it)
 pub fn le_side_chosen(snap: &Snapshot, address: &str) -> bool {
-    use crate::profile::{device_modes, dual_mode_on, first_le, le_mode, side_in_use};
+    use crate::profile::{dual_mode_on, le_mode, side_in_use, starts_le};
     match side_in_use(snap) {
         Some((a, le)) if a.eq_ignore_ascii_case(address) => le,
-        _ if dual_mode_on(&snap.settings) => first_le(&device_modes(&snap.settings, address)),
+        _ if dual_mode_on(&snap.settings) => starts_le(snap, address),
         _ => le_mode(&snap.settings) == "le",
     }
 }
@@ -491,10 +501,16 @@ pub struct BitpoolRange {
 /// The SBC / SBC XQ bitpool range the dialog offers at a rate: the
 /// codec's (SBC XQ's lower at 48 kHz), within the device's when known
 /// (issue #86: a device of max bitpool 39 is not offered 53; the core keeps
-/// the encoder within it the same way)
+/// the encoder within it the same way). Not held to the device's list: up
+/// to 250 (issue #839)
 pub fn bitpool_range(codec: &str, caps: Option<&SbcCaps>, rate: u32, unlisted: bool) -> BitpoolRange {
-    // SBC XQ not held to the device's list: up to SBC's 53 (issue #86)
-    let local = if codec == "sbcxq" && !unlisted { xq_max_bitpool(rate) } else { BITPOOL_MAX };
+    let local = if unlisted {
+        BITPOOL_MAX_UNLISTED
+    } else if codec == "sbcxq" {
+        xq_max_bitpool(rate)
+    } else {
+        BITPOOL_MAX
+    };
     let Some(caps) = caps.filter(|c| c.max_bitpool >= BITPOOL_MIN) else {
         return BitpoolRange { min: BITPOOL_MIN, max: local };
     };
@@ -798,7 +814,7 @@ pub struct SettingsView {
     pub vbr: Option<bool>,
     pub low_latency: Option<bool>,
     /// aptX Adaptive's source timing, on both its cards (LL's is aptX
-    /// Adaptive too). Developer mode: only then is it used
+    /// Adaptive too), with or without developer mode (issue #671)
     pub source_timed: Option<bool>,
     pub bitpool: Option<BitpoolView>,
     /// Developer mode: blocks, subbands, allocation (and SBC's channel mode)
@@ -1057,7 +1073,7 @@ pub fn settings_view(v: &CodecChoice, props: &SettingsProps) -> SettingsView {
         abr: spec.abr.then_some(v.abr),
         vbr: spec.vbr.then_some(v.abr),
         low_latency: low_latency_offered(&v.codec, listed_caps).then_some(v.lhdcv5_low_latency),
-        source_timed: (props.developer && codec_key(&v.codec) == "aptxad").then_some(v.aptxad_source_timed),
+        source_timed: (codec_key(&v.codec) == "aptxad").then_some(v.aptxad_source_timed),
         bitpool,
         frame,
         channel_mode,

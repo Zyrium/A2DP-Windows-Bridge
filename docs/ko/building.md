@@ -18,7 +18,7 @@ nav_order: 3
 
 ## 요구 사항 {#requirements}
 
-- [rustup](https://rustup.rs/)으로 설치한 **Rust** (stable, 1.90 이상)
+- [rustup](https://rustup.rs/)으로 설치한 **Rust**. 이 프로젝트에서 사용하는 버전(`rust-toolchain.toml`에서 지정)은 처음 빌드할 때 자동으로 설치됩니다
 - "C++를 사용한 데스크톱 개발" 워크로드가 설치된 **Visual Studio 2022 이상**(또는 Build Tools). C 라이브러리(BTstack, 코덱)를 MSVC로 컴파일하기 때문입니다
 - **Git** (서브모듈용)
 - `build.ps1` / `build.bat`용 **PowerShell 7** (`pwsh`, `winget install Microsoft.PowerShell`)
@@ -26,7 +26,6 @@ nav_order: 3
 - **ARM64 빌드**:
   - Visual Studio 구성 요소 "MSVC v143 - VS 2022 C++ ARM64 build tools"
   - x64 PC에서는 "C++ Clang Compiler for Windows"도 필요합니다. rustls의 `ring`이 ARM64 코드를 clang으로 어셈블합니다. `installer/build-release.ps1`이 Visual Studio의 clang을 자동으로 찾습니다.
-  - `rustup target add aarch64-pc-windows-msvc`
 
 ## 빠른 빌드 {#quick-build}
 

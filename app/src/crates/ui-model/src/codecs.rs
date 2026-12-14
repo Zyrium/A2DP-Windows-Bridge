@@ -69,6 +69,9 @@ pub const BITPOOL_MAX: u32 = 53;
 /// SBC XQ is dual channel: its largest bitpool per channel (44.1 kHz; 43 at 48 kHz)
 pub const BITPOOL_MAX_XQ: u32 = 47;
 pub const BITPOOL_MIN: u32 = 2;
+/// The largest bitpool of both with "Show only supported options" off
+/// (A2DP's largest, issue #839)
+pub const BITPOOL_MAX_UNLISTED: u32 = 250;
 
 const HQ: &str = "quality.high";
 const MEDIUM_HIGH: &str = "quality.medium_high";
@@ -925,7 +928,7 @@ pub fn fit_to_codec<T: CodecFields>(p: &T) -> T {
 // Max media packet size (crates/bt-host/src/media.rs, MEDIA_PAYLOAD_LIMIT_MIN / MAX / DEFAULT)
 pub const PACKET_MIN: u16 = 679;
 pub const PACKET_MAX: u16 = 1679;
-pub const PACKET_DEFAULT: u16 = 1023;
+pub const PACKET_DEFAULT: u16 = 1005;
 
 #[cfg(test)]
 mod tests {

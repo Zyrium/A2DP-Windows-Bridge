@@ -1,15 +1,18 @@
-//! Settings: the general ones only: language, theme, startup, notifications,
-//! updates, developer mode, the settings folder. (A device's buttons and
+//! Settings: the general ones only, one topic per tab: General (language,
+//! theme, startup, notifications), Keyboard shortcuts, Updates, Advanced
+//! (developer mode, the settings folder, backup). (A device's buttons and
 //! remembered volume are on Audio Devices; LE Audio and its GMAP low latency
 //! are chosen per profile.)
 
-use gpui_kit::component::Disableable as _;
+use std::rc::Rc;
+
+use gpui_kit::component::{Disableable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AsyncApp, Context, Entity, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
-    Window, div,
+    AnyElement, App, AppContext as _, AsyncApp, Context, Entity, FocusHandle, FontWeight, InteractiveElement as _,
+    IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString, Styled as _, Task, Window, div, px,
 };
-use ipc::{Method, Msg, Settings as CoreSettings, Snapshot, UpdateState};
+use ipc::{BackupInfo, HotkeyAction, Method, Msg, Settings as CoreSettings, Snapshot, UpdateState};
 use ui_model::i18n::{LANGUAGES, t, tm};
 use ui_model::links::LINKS;
 use ui_model::t;
@@ -17,8 +20,10 @@ use ui_model::t;
 use crate::app::{self, NoticeKind};
 use crate::core::Core;
 use crate::host::{self, HostState, UpdatePhase, UpdateUnavailable};
+use crate::screens::shortcut_keys;
 use crate::theme;
-use crate::ui::dialog::{self, Question};
+use crate::theme::ActivePalette as _;
+use crate::ui::dialog::{self, Extra, Question};
 use crate::ui::{self, BannerKind, ButtonKind, Choice, IconName, icon};
 
 /// The theme, here and on the setup's last step
@@ -82,50 +87,37 @@ pub fn battery_low_choice(settings: &CoreSettings, cx: &App) -> impl IntoElement
     )
 }
 
-/// The keys offered for the stream restart (Settings > Shortcut keys); one
-/// saved by hand that is not among them is offered too
-const RESYNC_KEYS: &[&str] = &["ctrl+alt+r", "ctrl+alt+s", "ctrl+shift+f9", "ctrl+alt+f12"];
-
-/// "ctrl+alt+r" as shown: "Ctrl+Alt+R"
-fn key_label(spec: &str) -> String {
-    spec.split('+')
-        .map(|p| match p.trim().to_ascii_lowercase().as_str() {
-            "ctrl" | "control" => "Ctrl".to_owned(),
-            "alt" => "Alt".to_owned(),
-            "shift" => "Shift".to_owned(),
-            "win" => "Win".to_owned(),
-            key => key.to_ascii_uppercase(),
-        })
-        .collect::<Vec<_>>()
-        .join("+")
+/// A tab of Settings
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    /// Appearance, startup, notifications
+    General,
+    Shortcuts,
+    Updates,
+    /// Developer mode, the settings folder, backup, reset, the setup
+    Advanced,
 }
 
-/// The stream restart key (stream.resync): none or one of [`RESYNC_KEYS`]
-fn resync_key_choice(settings: &CoreSettings, cx: &App) -> impl IntoElement + use<> {
-    let mut keys: Vec<&str> = RESYNC_KEYS.to_vec();
-    let saved = settings.resync_hotkey.as_str();
-    if !saved.is_empty() && !keys.contains(&saved) {
-        keys.push(saved);
+impl Tab {
+    const ALL: [Tab; 4] = [Tab::General, Tab::Shortcuts, Tab::Updates, Tab::Advanced];
+
+    fn name(self) -> String {
+        match self {
+            Tab::General => t("ui.settings.general"),
+            Tab::Shortcuts => t("ui.settings.shortcuts"),
+            Tab::Updates => t("ui.settings.updates"),
+            Tab::Advanced => t("ui.settings.advanced"),
+        }
     }
-    let mut choices = vec![Choice::new(String::new(), t("ui.settings.resync_key_none"))];
-    choices.extend(keys.into_iter().map(|k| Choice::new(k.to_owned(), key_label(k))));
-    ui::field(
-        t("ui.settings.resync_key"),
-        Some(t("ui.settings.resync_key_hint").into()),
-        None,
-        ui::select_labelled(
-            "resync-key",
-            t("ui.settings.resync_key"),
-            &settings.resync_hotkey,
-            choices,
-            false,
-            |v: &String, _, cx| {
-                let v = v.clone();
-                app::save_settings(move |s| s.resync_hotkey = v, cx);
-            },
-        ),
-        cx,
-    )
+
+    fn icon(self) -> IconName {
+        match self {
+            Tab::General => IconName::Settings,
+            Tab::Shortcuts => IconName::Keyboard,
+            Tab::Updates => IconName::ArrowSync,
+            Tab::Advanced => IconName::Wrench,
+        }
+    }
 }
 
 /// Where the flyout opens from
@@ -139,15 +131,147 @@ enum FlyoutFrom {
 pub struct Settings {
     core: Entity<Core>,
     host: Entity<HostState>,
+    tab: Tab,
+    /// Shortcut keys: the row that waits for a key press
+    recording: Option<HotkeyAction>,
+    /// Takes the key press while a row records
+    key_focus: FocusHandle,
 }
 
 impl Settings {
-    pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Settings {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Settings {
         let core = app::core(cx);
         let host = host::state(cx);
         cx.observe(&core, |_, _, cx| cx.notify()).detach();
         cx.observe(&host, |_, _, cx| cx.notify()).detach();
-        Settings { core, host }
+        // The update notice opens the Updates tab, also while Settings shows
+        cx.observe(&app::state(cx), |this: &mut Settings, _, cx| this.open_asked_updates(cx)).detach();
+        let key_focus = cx.focus_handle();
+        // A click elsewhere ends the recording
+        cx.on_blur(&key_focus, window, |this: &mut Settings, _, cx| {
+            if this.recording.take().is_some() {
+                cx.notify();
+            }
+        })
+        .detach();
+        let mut this = Settings { core, host, tab: Tab::General, recording: None, key_focus };
+        // Asked for before this screen was made
+        let me = cx.weak_entity();
+        window.defer(cx, move |_, cx| {
+            let _ = me.update(cx, |this, cx| this.open_asked_updates(cx));
+        });
+        // For looking at one screen: open another tab first
+        if let Some(name) = crate::demo::settings_tab() {
+            this.tab = match name.as_str() {
+                "shortcuts" => Tab::Shortcuts,
+                "updates" => Tab::Updates,
+                "advanced" => Tab::Advanced,
+                _ => Tab::General,
+            };
+        }
+        this
+    }
+
+    fn open_asked_updates(&mut self, cx: &mut Context<Self>) {
+        if app::state(cx).update(cx, |s, _| s.take_settings_updates()) {
+            self.select_tab(Tab::Updates, cx);
+        }
+    }
+
+    fn select_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        self.tab = tab;
+        // A row that waits for a key stops waiting on another tab
+        self.recording = None;
+        cx.notify();
+    }
+
+    /// A key pressed while a shortcut row records: Esc ends the recording, a
+    /// shortcut is saved, any other key is ignored
+    fn on_record_key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(action) = self.recording else { return };
+        cx.stop_propagation();
+        let k = &e.keystroke;
+        let m = &k.modifiers;
+        if k.key == "escape" && !(m.control || m.alt || m.shift || m.platform) {
+            self.recording = None;
+            cx.notify();
+            return;
+        }
+        let Some(spec) = shortcut_keys::spec_of(k) else { return };
+        self.recording = None;
+        cx.notify();
+        app::save_settings(
+            move |s| {
+                s.hotkeys.insert(action.as_str().to_owned(), spec);
+            },
+            cx,
+        );
+    }
+
+    /// One shortcut row: the key (a click records another), the button
+    /// that removes it, what keeps it from working
+    fn shortcut_row(
+        &self,
+        action: HotkeyAction,
+        s: &CoreSettings,
+        failed: &[String],
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let name = action.as_str();
+        let saved = s.hotkeys.get(name).filter(|k| !k.is_empty());
+        let recording = self.recording == Some(action);
+        let (label, kind) = match saved {
+            _ if recording => (t("ui.settings.key_recording"), ButtonKind::Strong),
+            Some(k) => (shortcut_keys::key_label(k), ButtonKind::Default),
+            None => (t("ui.settings.key_set"), ButtonKind::Default),
+        };
+        let record = ui::button(SharedString::from(format!("key-{name}")), label, kind).on_click(cx.listener(
+            move |this, _, window, cx| {
+                this.recording = if this.recording == Some(action) { None } else { Some(action) };
+                this.key_focus.focus(window, cx);
+                cx.notify();
+            },
+        ));
+        let clear = saved.filter(|_| !recording).map(|_| {
+            ui::icon_button(
+                SharedString::from(format!("key-clear-{name}")),
+                IconName::Dismiss,
+                t("ui.settings.key_clear"),
+            )
+            .on_click(move |_, _, cx| {
+                app::save_settings(
+                    move |s| {
+                        s.hotkeys.remove(name);
+                    },
+                    cx,
+                );
+            })
+        });
+        let hint = if recording {
+            Some(t("ui.settings.key_recording_hint"))
+        } else if action == HotkeyAction::Resync {
+            Some(t("ui.settings.resync_key_hint"))
+        } else {
+            None
+        };
+        let error = if recording || saved.is_none() {
+            None
+        } else if let Some(first) = shortcut_keys::earlier_with_same_key(&s.hotkeys, action) {
+            Some(t!("ui.settings.key_in_use_here", shortcut_keys::action_label(first)))
+        } else {
+            failed.iter().any(|f| f == name).then(|| t("ui.settings.key_in_use"))
+        };
+        ui::field(
+            shortcut_keys::action_label(action),
+            hint.map(SharedString::from),
+            error.map(SharedString::from),
+            // A row without the remove button keeps its room: the keys line up
+            ui::inline().flex_nowrap().child(record).map(|d| match clear {
+                Some(c) => d.child(c),
+                None => d.child(div().flex_none().w(px(30.))),
+            }),
+            cx,
+        )
     }
 
     fn check_now(&mut self, cx: &mut Context<Self>) {
@@ -316,8 +440,30 @@ impl Settings {
             .child(battery_low_choice(s, cx))
     }
 
-    fn shortcuts(&self, s: &CoreSettings, cx: &App) -> impl IntoElement + use<> {
-        ui::section(t("ui.settings.shortcuts"), None, cx).child(resync_key_choice(s, cx))
+    /// Shortcut keys: a row per action, those of the earbuds' noise control
+    /// under a heading of their own
+    fn shortcuts(&self, snap: &Snapshot, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (s, failed) = (&snap.settings, &snap.hotkeys_failed);
+        let (noise, general): (Vec<HotkeyAction>, Vec<HotkeyAction>) =
+            HotkeyAction::ALL.into_iter().partition(|a| a.noise_mode().is_some());
+        let mut section = ui::section(t("ui.settings.shortcuts"), None, cx)
+            .id("shortcut-keys")
+            .track_focus(&self.key_focus)
+            .on_key_down(cx.listener(Self::on_record_key));
+        for a in general {
+            section = section.child(self.shortcut_row(a, s, failed, cx));
+        }
+        section =
+            section.child(div().pt(theme::S2).font_weight(FontWeight::SEMIBOLD).child(t("ui.home.noise_control")));
+        // Another app holds the earbuds' control channel: the keys reach
+        // nothing until it lets go
+        if ui_model::view::stream::read_only_buds(&snap.stream) {
+            section = section.child(ui::hint(t("ui.settings.noise_keys_other_app"), cx));
+        }
+        for a in noise {
+            section = section.child(self.shortcut_row(a, s, failed, cx));
+        }
+        section
     }
 
     fn updates(&self, snap: &Snapshot, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -444,6 +590,38 @@ impl Settings {
                                 .on_click(move |_, _, cx| host::open_folder(&config_dir, cx)),
                         ),
                 )
+                .child(
+                    ui::setting_row(cx)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .child(t("ui.settings.backup"))
+                                .child(ui::hint(t("ui.settings.backup_hint"), cx)),
+                        )
+                        .child(
+                            ui::inline()
+                                .child(
+                                    ui::button("backup", t("ui.settings.backup_button"), ButtonKind::Default)
+                                        .icon(icon(IconName::ArrowDownload))
+                                        .on_click(|_, window, cx| ask_backup(window, cx)),
+                                )
+                                .child(
+                                    ui::button("restore", t("ui.settings.restore_button"), ButtonKind::Default)
+                                        .icon(icon(IconName::ArrowReset))
+                                        .on_click(|_, _, cx| pick_restore(cx)),
+                                ),
+                        ),
+                )
+                .child(
+                    ui::setting_row(cx).child(div().child(t("ui.settings.reset_all"))).child(
+                        ui::button("reset-all", t("ui.settings.reset_button"), ButtonKind::Danger)
+                            .icon(icon(IconName::Delete))
+                            .on_click(|_, window, cx| ask_reset(window, cx)),
+                    ),
+                )
             })
             .child(
                 ui::setting_row(cx).child(div().child(t("ui.setup.title"))).child(
@@ -458,13 +636,26 @@ impl Settings {
 impl Render for Settings {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(snap) = self.core.read(cx).snap().cloned() else { return div().into_any_element() };
+        let tabs = Tab::ALL.into_iter().map(|tab| Choice::new(tab, tab.name()).icon(tab.icon())).collect();
+        let panel = div().flex().flex_col().gap(theme::S4);
+        let panel = match self.tab {
+            Tab::General => panel
+                .child(self.appearance(&snap.settings, cx))
+                .child(self.startup(&snap, cx))
+                .child(self.notifications(&snap.settings, cx)),
+            Tab::Shortcuts => panel.child(self.shortcuts(&snap, cx)),
+            Tab::Updates => panel.child(self.updates(&snap, cx)),
+            Tab::Advanced => panel.child(self.advanced(&snap, cx)),
+        };
         ui::page("settings", t("settings.header"))
-            .child(self.appearance(&snap.settings, cx))
-            .child(self.startup(&snap, cx))
-            .child(self.notifications(&snap.settings, cx))
-            .child(self.shortcuts(&snap.settings, cx))
-            .child(self.updates(&snap, cx))
-            .child(self.advanced(&snap, cx))
+            .child(ui::tab_bar(
+                "settings-tabs",
+                &self.tab,
+                tabs,
+                cx.listener(|this, tab: &Tab, _, cx| this.select_tab(*tab, cx)),
+            ))
+            .child(panel)
+            // Quit shows under every tab
             .child(
                 div().flex().child(
                     ui::button("quit", t("ui.settings.quit"), ButtonKind::Danger)
@@ -474,6 +665,186 @@ impl Render for Settings {
             )
             .into_any_element()
     }
+}
+
+/// The file name the Save As dialog suggests for a backup
+const BACKUP_FILE_NAME: &str = "BlueCaster-backup.zip";
+
+/// A small hint under an option in a dialog, aligned with its label
+fn option_hint(key: &str, cx: &App) -> gpui_kit::Div {
+    div().ml(px(28.)).mb(theme::S2).text_size(theme::FS_SMALL).text_color(cx.palette().text_2).child(t(key))
+}
+
+/// Settings > Back up: whether the pairings go in, then where the file goes
+fn ask_backup(window: &mut Window, cx: &mut App) {
+    let pairings = cx.new(|_| false);
+    let busy = dialog::busy_state(cx);
+    let shown = pairings.clone();
+    dialog::ask_run(
+        |_, _| Question::new(t("ui.settings.backup_title")).confirm(t("ui.settings.backup_save")),
+        busy,
+        move |_, cx| {
+            let on = *shown.read(cx);
+            let set = shown.clone();
+            div()
+                .flex()
+                .flex_col()
+                .gap(theme::S3)
+                .child(div().child(t("ui.settings.backup_text")))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(theme::S1)
+                        .child(ui::check(
+                            "backup-pairings",
+                            t("ui.settings.backup_pairings"),
+                            on,
+                            false,
+                            move |v, window, cx| {
+                                let v = *v;
+                                set.update(cx, |b, cx| {
+                                    *b = v;
+                                    cx.notify();
+                                });
+                                window.refresh();
+                            },
+                        ))
+                        .child(option_hint("ui.settings.backup_pairings_hint", cx)),
+                )
+                .into_any_element()
+        },
+        move |_, cx| save_backup(*pairings.read(cx), cx),
+        window,
+        cx,
+    );
+}
+
+/// Asks where the backup goes, then has the core write it -> whether it
+/// was saved (the dialog stays after a cancel or a failure)
+fn save_backup(pairings: bool, cx: &mut App) -> Task<bool> {
+    let pick = host::pick_backup_save_path(BACKUP_FILE_NAME, cx);
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let path = match pick.await {
+            Ok(Some(p)) => p,
+            Ok(None) => return false,
+            Err(e) => {
+                cx.update(|cx| app::notify(t!("error.backup_failed", e), NoticeKind::Error, cx));
+                return false;
+            }
+        };
+        let call = Method::SettingsBackup { path: path.display().to_string(), pairings };
+        let task = cx.update(|cx| app::request::<BackupInfo>(call, cx));
+        match task.await {
+            Ok(_) => {
+                cx.update(|cx| app::notify(t("ui.settings.backup_saved"), NoticeKind::Info, cx));
+                true
+            }
+            Err(e) => {
+                cx.update(|cx| app::notify(app::error_text(&e), NoticeKind::Error, cx));
+                false
+            }
+        }
+    })
+}
+
+/// Settings > Restore: the file first, then what is in it and what happens
+fn pick_restore(cx: &mut App) {
+    let pick = host::pick_backup_open_path(cx);
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let path = match pick.await {
+            Ok(Some(p)) => p.display().to_string(),
+            Ok(None) => return,
+            Err(e) => {
+                cx.update(|cx| app::notify(t!("ui.settings.restore_failed", e), NoticeKind::Error, cx));
+                return;
+            }
+        };
+        let task = cx.update(|cx| app::request::<BackupInfo>(Method::SettingsInspectBackup { path: path.clone() }, cx));
+        match task.await {
+            Ok(info) => cx.update(|cx| {
+                let Some(window) = cx.active_window().or_else(|| cx.windows().into_iter().next()) else { return };
+                let _ = window.update(cx, |_, window, cx| ask_restore(path, info, window, cx));
+            }),
+            Err(e) => cx.update(|cx| app::notify(app::error_text(&e), NoticeKind::Error, cx)),
+        }
+    })
+    .detach();
+}
+
+/// What restoring the backup `info` at `path` replaces, and Restore
+fn ask_restore(path: String, info: BackupInfo, window: &mut Window, cx: &mut App) {
+    dialog::ask(
+        Question::new(t("ui.settings.restore_title")).confirm(t("ui.settings.restore_confirm")).warn(),
+        move |_, _| {
+            let pairings = if info.pairings {
+                t("ui.settings.restore_pairings_in")
+            } else {
+                t("ui.settings.restore_pairings_out")
+            };
+            div()
+                .flex()
+                .flex_col()
+                .gap(theme::S3)
+                .child(div().child(t!("ui.settings.restore_made", &info.created, &info.app_version)))
+                .child(div().child(pairings))
+                .child(div().child(t("ui.settings.restart_note")))
+                .into_any_element()
+        },
+        move |_, cx| {
+            let task = app::request::<serde_json::Value>(Method::SettingsRestore { path: path.clone() }, cx);
+            restarting(task, false, cx);
+        },
+        window,
+        cx,
+    );
+}
+
+/// Settings > Reset all: what goes, with a backup offered first
+fn ask_reset(window: &mut Window, cx: &mut App) {
+    let mut question =
+        Question::new(t("ui.settings.reset_title")).confirm(t("ui.settings.reset_button")).danger().warn();
+    question.extra = Some(Extra {
+        label: t("ui.settings.reset_backup_first").into(),
+        icon: Some(IconName::ArrowDownload),
+        on_click: Rc::new(|window, cx| {
+            window.close_dialog(cx);
+            window.defer(cx, ask_backup);
+        }),
+    });
+    dialog::ask(
+        question,
+        |_, _| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(theme::S3)
+                .child(div().child(t("ui.settings.reset_text")))
+                .child(div().child(t("ui.settings.restart_note")))
+                .into_any_element()
+        },
+        |_, cx| {
+            let task = app::request::<serde_json::Value>(Method::SettingsReset, cx);
+            restarting(task, true, cx);
+        },
+        window,
+        cx,
+    );
+}
+
+/// The core restarts after a restore or reset: a notice, or the error.
+/// `reset`: the window's own remembered choices go too.
+fn restarting(task: Task<Result<serde_json::Value, ipc::ErrorInfo>>, reset: bool, cx: &mut App) {
+    cx.spawn(async move |cx: &mut AsyncApp| match task.await {
+        Ok(_) => cx.update(|cx| {
+            if reset {
+                crate::ui_state::reset();
+            }
+            app::notify(t("ui.settings.restarting"), NoticeKind::Info, cx);
+        }),
+        Err(e) => cx.update(|cx| app::notify(app::error_text(&e), NoticeKind::Error, cx)),
+    })
+    .detach();
 }
 
 /// A failed update check (update.error) and the way out: the releases page
@@ -486,3 +857,6 @@ pub fn update_check_failed(message: &Msg, cx: &App) -> impl IntoElement + use<> 
         .on_click(|_, _, cx| host::open_url(LINKS.releases, cx));
     ui::banner(BannerKind::Error, Some(t("update.check").into()), Some(body), Some(open.into_any_element()), None, cx)
 }
+
+#[cfg(test)]
+mod interaction_tests;

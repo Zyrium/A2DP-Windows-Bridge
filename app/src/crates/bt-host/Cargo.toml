@@ -17,6 +17,8 @@ win-sys.workspace = true
 hid-input.workspace = true
 tracing.workspace = true
 rtrb.workspace = true
+# driver_package.rs: the kept list of the driver store's USB INFs
+serde_json.workspace = true
 
 [lints]
 workspace = true

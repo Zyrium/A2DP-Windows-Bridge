@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use bt_host::{BtHost, L2capCloseReason, L2capError, L2capEvent};
 use ipc::{BudBattery, BudsStatus, EarState, NoiseMode};
 
+use super::control::{Earbuds, toggled_noise_mode};
 use crate::service::ServiceEvent;
 
 /// The control protocol's PSM
@@ -444,9 +445,10 @@ impl Session {
             }
         }
     }
+}
 
-    /// Asks for a listening mode; false: not one the earbuds offer now
-    pub fn set_noise(&self, mode: NoiseMode) -> bool {
+impl Earbuds for Session {
+    fn set_noise(&self, mode: NoiseMode) -> bool {
         let offered = self
             .status
             .lock()
@@ -454,6 +456,16 @@ impl Session {
             .as_ref()
             .is_some_and(|s| s.noise_modes.contains(&mode));
         offered && self.tx.send(Msg::Noise(mode)).is_ok()
+    }
+
+    fn toggle_noise(&self, mode: NoiseMode) -> Option<NoiseMode> {
+        let next = {
+            let status = self.status.lock().unwrap_or_else(|e| e.into_inner());
+            let s = status.as_ref()?;
+            toggled_noise_mode(&s.noise_modes, s.noise, mode)?
+        };
+        self.tx.send(Msg::Noise(next)).ok()?;
+        Some(next)
     }
 }
 
@@ -621,6 +633,16 @@ fn register(host: &BtHost, id: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_adaptive_key_turns_adaptive_on_and_off() {
+        use NoiseMode::{Adaptive, NoiseCancellation as Anc, Off, Transparency};
+        let modes = [Off, Anc, Transparency, Adaptive];
+        assert_eq!(toggled_noise_mode(&modes, Some(Anc), Adaptive), Some(Adaptive));
+        assert_eq!(toggled_noise_mode(&modes, Some(Adaptive), Adaptive), Some(Off));
+        // Off refused by these earbuds: the key keeps its mode
+        assert_eq!(toggled_noise_mode(&[Anc, Transparency, Adaptive], Some(Adaptive), Adaptive), Some(Adaptive));
+    }
 
     fn hex(s: &str) -> Vec<u8> {
         s.split_whitespace().map(|b| u8::from_str_radix(b, 16).unwrap()).collect()

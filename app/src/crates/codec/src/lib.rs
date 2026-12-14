@@ -382,7 +382,8 @@ pub struct PeerParams {
     /// encoder keeps its bitpool within it
     pub sbc_min_bitpool: u8,
     pub sbc_max_bitpool: u8,
-    /// SBC / SBC XQ: the bitpool the profile asks for (0 = by quality),
+    /// SBC / SBC XQ: the bitpool the profile (or a further headphone's
+    /// budget, more headphones) asks for (0 = by quality),
     /// still within the sink's range
     pub sbc_bitpool: u8,
     /// SBC / SBC XQ: blocks, subbands, allocation and channel mode, those
@@ -398,7 +399,8 @@ pub struct PeerParams {
     pub opus_channels: u8,
     /// Opus 05: the largest bit rate configured, in bps (0 = no limit)
     pub opus_max_bitrate: u32,
-    /// AAC: the largest bit rate configured, in bps (0 = no limit)
+    /// AAC: the largest bit rate configured, or a further headphone's
+    /// budget (more headphones), in bps (0 = no limit)
     pub aac_max_bitrate: u32,
     /// aptX Adaptive: the sink is R2 (its codec information has the
     /// capability extension), which changes the bitstream and the tables

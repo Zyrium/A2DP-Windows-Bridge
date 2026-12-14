@@ -155,3 +155,51 @@ void bluecaster_cvsd_plc_stats(void *plc, uint32_t *good, uint32_t *bad) {
 void bluecaster_cvsd_plc_free(void *plc) {
     free(plc);
 }
+
+/* ---- A2DP SBC decoder (the A2DP sink tool) ---- */
+
+#include "oi_codec_sbc.h"
+#include "oi_status.h"
+
+/* The Bluedroid decoder for plain SBC frames (A2DP, SBC XQ, FastStream),
+ * up to stereo, each frame decoded on its own */
+typedef struct {
+    OI_CODEC_SBC_DECODER_CONTEXT context;
+    OI_UINT32 data[CODEC_DATA_WORDS(SBC_MAX_CHANNELS, SBC_CODEC_FAST_FILTER_BUFFERS)];
+} bluecaster_sbc_decoder_t;
+
+/* `channels`: the configured channels (1: mono, its PCM unstrided) */
+void *bluecaster_sbc_decoder_new(int channels) {
+    bluecaster_sbc_decoder_t *d = (bluecaster_sbc_decoder_t *)calloc(1, sizeof(bluecaster_sbc_decoder_t));
+    if (d == NULL) return NULL;
+    OI_UINT8 stride = channels == 1 ? 1 : 2;
+    if (OI_CODEC_SBC_DecoderReset(&d->context, d->data, sizeof(d->data), SBC_MAX_CHANNELS, stride, FALSE) != OI_OK) {
+        free(d);
+        return NULL;
+    }
+    return d;
+}
+
+/* Decodes the frame at the start of `data` (`len` bytes there). Returns the
+ * bytes the frame took (0: an error, `*status` the decoder's), the PCM in
+ * `pcm` (interleaved, room for `pcm_cap` samples) as `*samples` samples per
+ * channel, `*channels` and `*rate`. */
+int bluecaster_sbc_decode_frame(void *decoder, const uint8_t *data, uint32_t len, int16_t *pcm, uint32_t pcm_cap,
+                                uint32_t *samples, uint32_t *channels, uint32_t *rate, int *status) {
+    bluecaster_sbc_decoder_t *d = (bluecaster_sbc_decoder_t *)decoder;
+    const OI_BYTE *p = (const OI_BYTE *)data;
+    OI_UINT32 left = len;
+    OI_UINT32 bytes = pcm_cap * sizeof(int16_t);
+    OI_STATUS st = OI_CODEC_SBC_DecodeFrame(&d->context, &p, &left, (OI_INT16 *)pcm, &bytes);
+    *status = (int)st;
+    if (st != OI_OK) return 0;
+    const OI_CODEC_SBC_FRAME_INFO *fi = &d->context.common.frameInfo;
+    *channels = fi->nrof_channels;
+    *rate = fi->frequency;
+    *samples = fi->nrof_channels ? (uint32_t)(bytes / sizeof(int16_t) / fi->nrof_channels) : 0;
+    return (int)(len - left);
+}
+
+void bluecaster_sbc_decoder_free(void *decoder) {
+    free(decoder);
+}

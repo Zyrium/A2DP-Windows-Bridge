@@ -1,0 +1,12 @@
+[package]
+name = "speaker-layout"
+description = "The speakers of interleaved channels (WAVEFORMATEXTENSIBLE channel mask) and the stereo downmix by them"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

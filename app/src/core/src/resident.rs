@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 
 use bluecaster_core::{Service, ServiceOptions};
 use bt_host::HciCapture;
-use ipc::{AclPacket, EncodeLoad, Event, IsoCounters, LinkCounters, LinkSample, LinkTotals, VoiceRxCounters};
+use ipc::{
+    AclPacket, EncodeLoad, Event, IsoCounters, LinkCounters, LinkSample, LinkTotals, SinkSample, VoiceRxCounters,
+};
 
 use crate::state::{link_details, remote_chip};
 use tao::event::{Event as TaoEvent, StartCause};
@@ -277,17 +279,71 @@ fn link_sample(
             bad: stats.voice_rx_bad.load(Ordering::Relaxed),
             concealed: stats.voice_rx_concealed.load(Ordering::Relaxed),
         }),
+        sink: None,
     };
     (sample, SampleCounters { at: now, totals: total, acl_packets, encode: encode_totals, le_sent })
 }
 
-/// Link samples while a UI subscribes; every second the stream's rates (the
+/// The A2DP sink tool's counters a sample works with (those of the last one)
+#[derive(Debug, Clone, Copy)]
+struct SinkCounters {
+    at: Instant,
+    packets: u64,
+    bytes: u64,
+}
+
+/// The sink tool's part of a link sample from its reception now and the
+/// counters of the last sample. The air time is estimated as the sending
+/// side's (crate link::airtime_on): the average packet received on the
+/// smallest packet type that carries it among those the source's features
+/// allow (EDR 3 Mbps while they are not known), with our reply slot.
+/// Packets the source sent again, and those that never arrived, are not
+/// seen here, so the real share can be higher.
+fn sink_sample(
+    r: &bluecaster_core::sink::Reception,
+    last: Option<SinkCounters>,
+    now: Instant,
+) -> (SinkSample, SinkCounters) {
+    let (bps, pps) = match last {
+        Some(prev) => {
+            let dt = now.duration_since(prev.at).as_secs_f64().max(0.001);
+            (r.bytes.saturating_sub(prev.bytes) as f64 / dt, r.packets.saturating_sub(prev.packets) as f64 / dt)
+        }
+        None => (0.0, 0.0),
+    };
+    let air = bluecaster_core::link::airtime_on(pps, bps, r.radio.features.as_ref());
+    let s = SinkSample {
+        bytes_per_second: bps,
+        packets_per_second: pps,
+        packets: r.report.packets,
+        lost: r.report.lost,
+        late: r.report.late,
+        errors: r.report.errors,
+        buffer_ms: r.report.buffer_ms,
+        drift_ppm: r.report.drift_ppm,
+        rssi: r.radio.rssi,
+        afh_in_use: r.radio.afh_in_use,
+        afh_map: r.radio.afh_map.map(|m| m.to_vec()),
+        airtime: air.map(|a| a.airtime),
+        acl_packet: air.map(|a| AclPacket {
+            name: a.packet.into(),
+            slots: a.slots,
+            from_features: Some(a.from_features),
+        }),
+        same_adapter: r.same_adapter,
+    };
+    (s, SinkCounters { at: now, packets: r.packets, bytes: r.bytes })
+}
+
+/// Link samples while a UI subscribes (with the A2DP sink tool's reception
+/// while it is on); every second the stream's rates (the
 /// flow's Audio step) and the receiver test's state; every two seconds the
 /// HCI capture's size
 pub(crate) async fn sampler(state: Arc<CoreState>) {
     let stats = state.service.stats();
     let mut tick = tokio::time::interval(SAMPLE);
     let mut last_link: Option<SampleCounters> = None;
+    let mut last_sink: Option<SinkCounters> = None;
     let mut last_rates: Option<(Instant, LinkTotals)> = None;
     let mut n: u64 = 0;
     loop {
@@ -323,7 +379,17 @@ pub(crate) async fn sampler(state: Arc<CoreState>) {
         state.apply_slow_link(stats.live_codec().filter(|_| slow).map(|l| l.bitrate_kbps));
         if !state.link_subscribed() {
             last_link = None;
+            last_sink = None;
             continue;
+        }
+        // The A2DP sink tool (developer mode), with or without a stream
+        let sink = state.service.sink_reception().map(|r| {
+            let (s, counters) = sink_sample(&r, last_sink, now);
+            last_sink = Some(counters);
+            Box::new(s)
+        });
+        if sink.is_none() {
+            last_sink = None;
         }
         let (source_rate, le_cis, voice) = state.with_snapshot(|s| match (&s.stream.state, &s.stream.info) {
             (ipc::StreamState::Streaming, Some(i)) => {
@@ -344,8 +410,9 @@ pub(crate) async fn sampler(state: Arc<CoreState>) {
             continue;
         }
         let time_ms = state.started.elapsed().as_millis() as u64;
-        let (sample, counters) = link_sample(time_ms, &stats, last_link, now, source_rate, le, voice);
+        let (mut sample, counters) = link_sample(time_ms, &stats, last_link, now, source_rate, le, voice);
         last_link = Some(counters);
+        sample.sink = sink;
         state.publish(Event::Link(sample));
     }
 }
@@ -497,6 +564,25 @@ pub(crate) fn run_at_full_speed() {
     }
 }
 
+/// How long a core started again after a restore or reset waits for the
+/// one before it to exit (it releases the adapter first)
+const RESTART_WAIT: Duration = Duration::from_secs(30);
+
+/// This user's core mutex. `restarted` (crate::settings_backup::start_again):
+/// the core before this one is still exiting, so the mutex is tried again
+/// until it has.
+fn acquire_instance(restarted: bool) -> Result<Option<win_sys::single_instance::SingleInstance>, String> {
+    let started = Instant::now();
+    loop {
+        let got =
+            win_sys::single_instance::SingleInstance::acquire(&ipc::core_mutex_name()).map_err(|e| e.to_string())?;
+        if got.is_some() || !restarted || started.elapsed() >= RESTART_WAIT {
+            return Ok(got);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 pub fn run(args: &[String]) -> i32 {
     let background = args.iter().any(|a| a == "--background" || a == "--minimized");
     // The service and a per-user core never share the adapter. The Run
@@ -508,7 +594,8 @@ pub fn run(args: &[String]) -> i32 {
         return EXIT_SERVICE_HOSTS;
     }
     run_at_full_speed();
-    let _instance = match win_sys::single_instance::SingleInstance::acquire(&ipc::core_mutex_name()) {
+    let restarted = args.iter().any(|a| a == crate::settings_backup::RESTARTED_ARG);
+    let _instance = match acquire_instance(restarted) {
         Ok(Some(g)) => g,
         Ok(None) => {
             // Already running: a start from the shortcut opens the UI
@@ -577,7 +664,7 @@ pub fn run(args: &[String]) -> i32 {
     // A missing Run value, v1's, or one naming a copy of the core that is gone
     state.refresh_autostart(replaces_v1);
     // Settings > Shortcut keys
-    state.apply_resync_hotkey();
+    state.apply_hotkeys();
     {
         let state = state.clone();
         std::thread::Builder::new()
@@ -596,6 +683,9 @@ pub fn run(args: &[String]) -> i32 {
             })
             .expect("spawning the service event thread");
     }
+    state.watch_idle_listen();
+    // The session that ran when the PC shut down (issue #829)
+    state.resume_last_session();
     {
         let state = state.clone();
         let quit = proxy.clone();
@@ -653,6 +743,7 @@ pub fn run(args: &[String]) -> i32 {
     // Balloons from the tray icon; on this thread (not Send)
     let mut notifier: Option<TrayNotifier> = None;
     let mut view: Option<TrayView> = None;
+    let mut image = crate::tray_image::TrayImage::new();
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {
@@ -666,11 +757,10 @@ pub fn run(args: &[String]) -> i32 {
                     language: "en".into(),
                     noise_modes: Vec::new(),
                     noise: None,
+                    battery: None,
                 });
-                // At the tray's own size: its image from the .ico, not the
-                // large one shrunk (issue #86)
-                let size = win_sys::app_icon::tray_icon_size();
-                let icon = tray_icon::Icon::from_resource(101, Some((size, size))).ok();
+                let size = image.size();
+                let icon = crate::tray_image::app_icon(size);
                 tracing::info!("tray icon: {size} px");
                 let mut b = TrayIconBuilder::new()
                     .with_menu(Box::new(build_menu(&v)))
@@ -682,6 +772,7 @@ pub fn run(args: &[String]) -> i32 {
                 match b.build() {
                     Ok(t) => {
                         notifier = Some(TrayNotifier::new(t.window_handle() as isize));
+                        image.show(&t, v.battery);
                         tray = Some(t);
                     }
                     Err(e) => tracing::error!("tray icon: {e}"),
@@ -695,6 +786,7 @@ pub fn run(args: &[String]) -> i32 {
                 if let Some(t) = &tray {
                     t.set_menu(Some(Box::new(build_menu(&v))));
                     let _ = t.set_tooltip(Some(&v.tooltip));
+                    image.show(t, v.battery);
                 }
                 view = Some(v);
             }
@@ -736,6 +828,12 @@ pub fn run(args: &[String]) -> i32 {
                 tray = None;
                 // Streaming stops and the adapter is released before exit
                 service.shutdown();
+                // Settings > Restore or Reset all: the files change now that
+                // nothing holds them, then the core starts again
+                if let Some(change) = crate::settings_backup::take() {
+                    crate::settings_backup::apply(&bluecaster_core::paths::config_dir(), &change);
+                    crate::settings_backup::start_again();
+                }
                 *control_flow = ControlFlow::Exit;
             }
             _ => {}
@@ -810,6 +908,47 @@ mod tests {
         assert!(s.iso.is_none());
         assert_eq!((s.capture_discontinuities, s.capture_lost), (Some(3), Some(960)));
         assert_eq!((c.total.capture_discontinuities, c.total.capture_lost), (5, 1440));
+    }
+
+    #[test]
+    fn sink_samples_from_the_reception() {
+        let t0 = Instant::now();
+        let mut r = bluecaster_core::sink::Reception {
+            packets: 1000,
+            bytes: 1000 * 500,
+            radio: bt_host::sink::SinkRadio {
+                rssi: Some(-3),
+                afh_in_use: Some(40),
+                afh_map: Some([0xFF; 10]),
+                features: None,
+            },
+            same_adapter: true,
+            report: ipc::SinkState {
+                packets: 990,
+                lost: 2,
+                late: 1,
+                buffer_ms: Some(140),
+                drift_ppm: Some(-35),
+                ..Default::default()
+            },
+        };
+        let (first, c) = sink_sample(&r, None, t0);
+        assert_eq!((first.packets_per_second, first.airtime), (0.0, None));
+        assert_eq!((first.lost, first.late, first.buffer_ms, first.drift_ppm), (2, 1, Some(140), Some(-35)));
+        assert_eq!((first.rssi, first.afh_in_use, first.same_adapter), (Some(-3), Some(40), true));
+        // A second later: 90 packets of 500 bytes, one 3-DH3 each and
+        // the reply slot (features not known: EDR 3 Mbps)
+        r.packets += 90;
+        r.bytes += 90 * 500;
+        let (s, _) = sink_sample(&r, Some(c), t0 + Duration::from_secs(1));
+        assert!((s.packets_per_second - 90.0).abs() < 1e-6 && (s.bytes_per_second - 45000.0).abs() < 1e-6);
+        assert_eq!(s.acl_packet, Some(AclPacket { name: "3-DH3".into(), slots: 4, from_features: Some(false) }));
+        assert!((s.airtime.unwrap() - 90.0 * 4.0 * 625e-6).abs() < 1e-9);
+        // A source with EDR 2 Mbps only (5-slot packets): 2-DH5, as its
+        // features allow
+        r.radio.features = Some(bt_host::stats::RemoteFeatures([0x03, 0, 0, 0x02, 0, 0x01, 0, 0]));
+        let (s, _) = sink_sample(&r, Some(c), t0 + Duration::from_secs(1));
+        assert_eq!(s.acl_packet, Some(AclPacket { name: "2-DH5".into(), slots: 6, from_features: Some(true) }));
     }
 
     #[test]

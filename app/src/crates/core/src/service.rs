@@ -21,6 +21,9 @@ use crate::messages::Msg;
 use crate::settings::Settings;
 use crate::stream::{self, SourceRequest, StreamInfo, StreamRequest, StreamState};
 
+/// [`Service::outputs_add`]'s refusal of the stream's own headphones
+pub const OUTPUT_IS_STREAM: &str = "the stream's own headphones";
+
 /// Wait for the controller to answer when checking a stack before use
 const CONTROLLER_PROBE: Duration = Duration::from_secs(2);
 /// Time for a USB adapter to come back after resume before it is opened
@@ -509,6 +512,18 @@ impl PowerState {
     }
 }
 
+/// What [`Service::listen_while_idle`] found or did
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdleListen {
+    /// The stack is up: saved headphones that are turned on can connect
+    Listening,
+    /// Not now: a session or a scan runs, the PC is going to sleep, or
+    /// reconnecting is off
+    NotNow,
+    /// No adapter to open, or the stack did not start on it
+    NoAdapter,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ServiceEvent {
     State(StreamState, Msg),
@@ -534,6 +549,9 @@ pub enum ServiceEvent {
     /// saved device connected to the PC (its address): its session may
     /// start instead
     OtherDeviceBack([u8; 6]),
+    /// A remote classic device initiated an ACL connection while idle
+    /// (its address): the core may start its profile
+    DeviceBack([u8; 6]),
     /// A firmware loader's step, percent or end while the adapter starts
     Loader(bt_host::bringup::LoaderProgress),
     /// The shared radio's state changed (Adapter > Share with Windows)
@@ -544,9 +562,14 @@ pub enum ServiceEvent {
     /// LE Audio: a connection learned a coordinated set
     /// (le_audio_sets.txt): saved entries of one set become one
     LeSetLearned,
-    /// The USB adapter (VID, PID) a stack started on, or None: the stack
-    /// stopped (also a stack over TCP, which has no adapter)
-    Adapter(Option<(u16, u16)>),
+    /// LE Audio: a device saved under a private address told its identity
+    /// address, and its entry moved there (issue #827): its profiles and
+    /// volume follow (`keep`: the identity, `drop`: the private address)
+    LeIdentityLearned(crate::le_sets::Merge),
+    /// The USB adapter (VID, PID) a stack started on and its device
+    /// instance ID (two of one model differ in that only), or None: the
+    /// stack stopped (also a stack over TCP, which has no adapter)
+    Adapter(Option<(u16, u16)>, Option<String>),
     /// A headphone button arrived (for the IPC clients; the media key, if
     /// any, went to Windows already)
     Button(ipc::ButtonPress),
@@ -562,6 +585,15 @@ pub enum ServiceEvent {
     /// The self-test of the path to Windows has a new result
     /// ([`Service::hid_health`])
     HidHealth,
+    /// The A2DP sink tool's state changed, or a second passed while it is
+    /// on ([`Service::sink_status`])
+    Sink,
+    /// More headphones (developer mode): one was added or removed, or its
+    /// state changed ([`Service::outputs_status`])
+    Outputs,
+    /// PC audio link (developer mode): turned on or off, its state changed,
+    /// or a second passed while it is on ([`Service::pc_link_status`])
+    PcLink,
 }
 
 /// Headset mode switched for the running classic stream
@@ -787,8 +819,15 @@ pub(crate) struct Inner {
     scanning: AtomicBool,
     /// The LE Audio stream being sent (le_stream)
     le_stream: Mutex<Option<crate::le_stream::LeStreamDetails>>,
-    /// The AirPods control channel of the stream, while it runs
-    apple: Mutex<Option<crate::vendor::apple::Session>>,
+    /// The control channel of earbuds with noise control (AirPods, or a
+    /// vendor's [`crate::vendor::control::Control`]), while their stream runs
+    earbuds: Mutex<Option<Box<dyn crate::vendor::control::Earbuds>>>,
+    /// The vendor control of the stream's earbuds, and the IPC clients that
+    /// control earbuds themselves
+    earbuds_control: Mutex<EarbudsControl>,
+    /// Huawei earbuds that report low latency, while their stream runs:
+    /// the stack and their address, for a change from Home
+    huawei: Mutex<Option<(Arc<BtHost>, [u8; 6])>>,
     /// An A2DP stream ran on the running stack (issue #84)
     streamed: AtomicBool,
     /// The running adapter has LE Audio's isochronous channels: known once
@@ -814,6 +853,10 @@ pub(crate) struct Inner {
     /// The LE request (another quality or latency) the running broadcast
     /// changes to at its next tick ([`Service::change_broadcast`])
     broadcast_change: Mutex<Option<bt_host::LeRequest>>,
+    /// The LC3 choice (LC3 or LC3 LL, the profile's presets) the running LE
+    /// Audio stream to headphones changes to at its next tick
+    /// ([`Service::change_le_codec`])
+    le_codec_change: Mutex<Option<bt_host::LeRequest>>,
     /// The source a broadcast went on with after the one it was changed to
     /// could not be captured: the request is put back to it
     /// ([`Service::change_source`], [`Service::restart_adapter`])
@@ -827,19 +870,89 @@ pub(crate) struct Inner {
     /// options it supports" off / on ([`Service::change_unlisted`]); None
     /// while none is set up
     unlisted_keeps: Mutex<Option<[bool; 2]>>,
+    /// The classic devices (address, name) the last scan found: the
+    /// classic side of an LE Audio device that tells its identity later
+    /// ([`Inner::learn_le_identity`])
+    scan_classic: Mutex<Vec<(String, String)>>,
+    /// The A2DP sink tool (developer mode)
+    pub(crate) sink: crate::sink::SinkTool,
+    /// More headphones (developer mode)
+    pub(crate) multi_out: crate::multi_out::MultiOut,
+    /// PC audio link (developer mode)
+    pub(crate) pc_link: crate::pc_link::PcLink,
+    /// The emulator's second virtual controller for the tool's own process
+    /// (--sink-hci-tcp)
+    sink_tcp: Mutex<Option<String>>,
+}
+
+/// The PC audio link's pairings in the service's settings
+struct LinkOwner(std::sync::Weak<Inner>);
+
+impl crate::pc_link::Owner for LinkOwner {
+    fn link_settings(&self) -> ipc::PcLinkSettings {
+        self.0
+            .upgrade()
+            .map(|i| i.settings.lock().unwrap_or_else(|e| e.into_inner()).pc_link.clone())
+            .unwrap_or_default()
+    }
+
+    fn update(&self, change: &mut dyn FnMut(&mut ipc::PcLinkSettings)) {
+        let Some(inner) = self.0.upgrade() else { return };
+        {
+            let _tx = inner.settings_tx.enter();
+            let mut s = inner.settings.lock().unwrap_or_else(|e| e.into_inner());
+            change(&mut s.pc_link);
+            if let Err(e) = s.save(&inner.opts.config_dir) {
+                tracing::warn!("PC audio link: the settings cannot be saved ({})", e.kind());
+            }
+        }
+        // The link as the settings say now; the clients hear of the list
+        // with the link's event
+        inner.apply_pc_link();
+    }
+}
+
+/// The vendor control of the stream's earbuds, and who controls them
+#[derive(Default)]
+struct EarbudsControl {
+    /// The stream's earbuds and their maker's control, while it streams
+    target: Option<(&'static crate::vendor::control::Control, Arc<BtHost>, [u8; 6])>,
+    /// The devices each connected IPC client opened an RFCOMM channel to
+    claims: std::collections::HashMap<u64, std::collections::HashSet<[u8; 6]>>,
+    /// While a client controls the target's earbuds: their state as its
+    /// traffic shows it
+    watcher: Option<crate::vendor::control::Watcher>,
+    /// What the watch last showed
+    shown: Option<ipc::BudsStatus>,
+}
+
+impl EarbudsControl {
+    fn claimed(&self, device: [u8; 6]) -> bool {
+        self.claims.values().any(|d| d.contains(&device))
+    }
 }
 
 impl Inner {
+    /// PC audio link: runs as the settings say now (started, stopped,
+    /// started again with another role, address, port or pairing, or the
+    /// running one told of the microphone and the paired PCs)
+    pub(crate) fn apply_pc_link(&self) {
+        let settings = self.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let config = self.pc_link.config(&settings);
+        self.pc_link.apply(config, &self.event_sender());
+    }
+
     /// The microphone's processing in force from the next samples on
     pub(crate) fn apply_mic_processing(&self, p: &ipc::MicProcessing) {
         let s = crate::voice::mic_settings(p);
         if s != self.mic_dsp.get() {
             tracing::info!(
-                "microphone processing: {}, gain {} dB, noise suppression {}, gate {}",
+                "microphone processing: {}, gain {} dB, noise suppression {}, gate {}, compressor {}",
                 if p.enabled { "on" } else { "off" },
                 p.gain_db,
                 if s.suppresses() { format!("{} %", p.suppression.min(100)) } else { "off".into() },
-                if p.gate_db > ipc::MicProcessing::GATE_OFF_DB { format!("{} dB", p.gate_db) } else { "off".into() }
+                if p.gate_db > ipc::MicProcessing::GATE_OFF_DB { format!("{} dB", p.gate_db) } else { "off".into() },
+                if s.compresses() { format!("{} %", p.compressor.min(100)) } else { "off".into() }
             );
         }
         self.mic_dsp.set(s);
@@ -869,6 +982,10 @@ impl Inner {
 
     pub fn take_source_change(&self) -> Option<SourceRequest> {
         self.source_change.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    pub fn take_le_codec_change(&self) -> Option<bt_host::LeRequest> {
+        self.le_codec_change.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
     pub fn take_broadcast_change(&self) -> Option<bt_host::LeRequest> {
@@ -959,6 +1076,22 @@ impl Inner {
         let _ = self.events.lock().unwrap_or_else(|e| e.into_inner()).send(ServiceEvent::State(state, msg));
     }
 
+    /// More headphones: a headphone added earlier that the session started
+    /// now plays on is no longer an added one. It does not come back when
+    /// the session ends.
+    fn drop_own_outputs(&self) {
+        let session = self.session_devices.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let own: Vec<[u8; 6]> =
+            self.multi_out.status().iter().map(|o| o.addr).filter(|a| session.contains(a)).collect();
+        if own.is_empty() {
+            return;
+        }
+        for addr in own {
+            self.multi_out.remove(addr);
+        }
+        self.send_event(ServiceEvent::Outputs);
+    }
+
     /// A re-pair's keys after the connection of its device that followed
     /// it: it streams, the pairing anew worked (its keys stay); it failed,
     /// the old keys go back where no new ones came. Another device's
@@ -1038,6 +1171,17 @@ impl Inner {
         let _ = self.events.lock().unwrap_or_else(|e| e.into_inner()).send(ServiceEvent::OtherDeviceBack(addr));
     }
 
+    pub(crate) fn on_device_connected(&self, addr: [u8; 6]) {
+        if should_emit_device_back(
+            self.auto_reconnect(),
+            self.running.load(Ordering::Acquire),
+            self.scanning.load(Ordering::Acquire),
+        ) {
+            tracing::info!("a device connected to the PC while nothing streams");
+            self.send_event(ServiceEvent::DeviceBack(addr));
+        }
+    }
+
     pub fn stream_info(&self, info: StreamInfo) {
         let _ = self.events.lock().unwrap_or_else(|e| e.into_inner()).send(ServiceEvent::StreamInfo(info));
     }
@@ -1079,9 +1223,19 @@ impl Inner {
             || self.settings.lock().unwrap_or_else(|e| e.into_inner()).le_audio()
     }
 
+    /// More headphones may be added to a stream (developer mode, its tool on)
+    pub fn multi_output(&self) -> bool {
+        self.settings.lock().unwrap_or_else(|e| e.into_inner()).multi_output()
+    }
+
     /// Developer mode is on
     pub fn developer(&self) -> bool {
         self.settings.lock().unwrap_or_else(|e| e.into_inner()).debug_mode
+    }
+
+    /// The TWS mixer is in force (developer mode, its feature on)
+    pub fn tws_mixer(&self) -> bool {
+        self.settings.lock().unwrap_or_else(|e| e.into_inner()).tws_mixer()
     }
 
     /// The running stack has LE Audio
@@ -1111,6 +1265,18 @@ impl Inner {
     fn wanted_adapter(&self) -> String {
         let s = self.settings.lock().unwrap_or_else(|e| e.into_inner());
         crate::adapter::adapter_for(&s, self.broadcast.load(Ordering::Acquire)).to_string()
+    }
+
+    /// The adapter a stack started now opens (empty: the first one found):
+    /// the shared radio's ("VID:PID") while sharing applies, as
+    /// [`Inner::host_config`] decides it, else [`Inner::wanted_adapter`]
+    fn adapter_to_open(&self) -> String {
+        let s = self.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let le_in_use = self.le_wanted() || self.asha_wanted() || s.hid_host();
+        match s.shared_radio() {
+            Some((adapter, _)) if !le_in_use => adapter,
+            _ => self.wanted_adapter(),
+        }
     }
 
     /// The adapter a broadcast set up again goes on: the chosen one, else
@@ -1208,8 +1374,16 @@ impl Inner {
         let transport = match (&self.opts.hci_tcp, sharing) {
             (Some(addr), _) => TransportConfig::Tcp(addr.clone()),
             (None, Some((adapter, peers))) => TransportConfig::SharedRadio { adapter, peers },
-            // bt-host adds the adapters it knows to `known`
-            (None, None) => TransportConfig::Usb(self.opts.usb.clone()),
+            // bt-host adds the adapters it knows to `known`; never the A2DP
+            // sink tool's own adapter (developer mode)
+            (None, None) => {
+                let mut usb = self.opts.usb.clone();
+                if let Some(own) = self.sink.own_adapter() {
+                    tracing::info!("adapter: the A2DP sink tool's own adapter is left to it");
+                    usb.excluded.push(own);
+                }
+                TransportConfig::Usb(usb)
+            }
         };
         let mut c = HostConfig::new(transport);
         c.link_key_file = Some(crate::paths::link_keys_file(&self.opts.config_dir));
@@ -1285,6 +1459,8 @@ impl Inner {
                 tracing::warn!("the Bluetooth adapter did not answer, opening it again ({attempt}/{attempts})");
             }
             let t = Instant::now();
+            // Not while a free adapter is open to read its address (#786)
+            let _opening = self.opts.hci_tcp.is_none().then(crate::adapter::opening);
             let started = BtHost::start(self.host_config(le_on, asha_on, true), self.stats.clone());
             tracing::debug!(
                 "host start: attempt {attempt}/{attempts} {} after {} ms",
@@ -1315,24 +1491,44 @@ impl Inner {
                 }
             }
         }
-        // An adapter a firmware loader left needing a power cycle: the same
-        // advice as for one that does not answer (unplug it, or shut down)
-        let needs_replug = matches!(last, InitFailure::NoAnswer | InitFailure::NeedsReplug);
-        // An Intel controller in its bootloader (e.g. after a cold boot)
-        // without its files: name them, not the driver (issue #602)
-        if last == InitFailure::FirmwareMissing
-            && let Some(files) = bt_host::missing_firmware()
-        {
-            return Err(Msg::with("error.firmware_missing", &[&files]));
-        }
-        Err(Msg::new(if needs_replug { "error.btstack_no_answer" } else { "error.btstack_init" }))
+        let usb = self.opts.hci_tcp.is_none();
+        Err(start_error(last, bt_host::firmware_failure(), || usb.then(|| self.start_diagnosis()).flatten()))
+    }
+
+    /// Why the USB adapter did not open (crate::adapter_health)
+    fn start_diagnosis(&self) -> Option<Msg> {
+        let failure = hci_transport::usb::last_open_failure()?;
+        let filter = self.settings.lock().unwrap_or_else(|e| e.into_inner()).adapter_filter_on();
+        let adapters = crate::adapter::adapters(false, filter);
+        let radios = win_sys::bt_radios::radios();
+        let listed: Vec<crate::adapter_health::Listed> = adapters
+            .iter()
+            .map(|a| {
+                let id = a.device.instance_id.as_str();
+                crate::adapter_health::Listed {
+                    instance_id: id,
+                    facts: crate::adapter_health::Facts {
+                        other_radio: radios.iter().any(|r| !r.on_device(id)),
+                        ..crate::adapter_health::Facts::of(&a.device)
+                    },
+                }
+            })
+            .collect();
+        let m = crate::adapter_health::diagnose_start(Some(&failure), &listed);
+        tracing::info!(
+            "adapter: did not open: {} -> {}",
+            crate::adapter_health::failure_summary(&failure),
+            m.as_ref().map_or("no more to tell", |m| m.key.as_str())
+        );
+        m.as_ref().map(crate::adapter_health::core_msg)
     }
 
     /// The state's adapter in use: the one the stack opened (`running`), or
     /// none
     fn adapter_changed(&self, running: bool) {
         let ids = if running && self.opts.hci_tcp.is_none() { hci_transport::usb::last_opened() } else { None };
-        self.send_event(ServiceEvent::Adapter(ids));
+        let instance = ids.and_then(|_| hci_transport::usb::last_opened_instance());
+        self.send_event(ServiceEvent::Adapter(ids, instance));
     }
 
     /// Remembers whether the adapter the stack opened has LE Audio's
@@ -1344,31 +1540,43 @@ impl Inner {
         if self.opts.hci_tcp.is_none()
             && let Some((vid, pid)) = hci_transport::usb::last_opened()
         {
-            crate::adapter::save_le_audio(&self.opts.config_dir, vid, pid, capable);
+            let instance = hci_transport::usb::last_opened_instance();
             // The firmware its loader read, for the Adapters page (#86)
-            crate::adapter::save_loaded_firmware(&self.opts.config_dir, vid, pid, &bt_host::loaded_firmware());
+            let firmware = bt_host::loaded_firmware();
+            // For its model now; for this very adapter once its address is
+            // read (two of one model each keep their own, issue #786)
+            crate::adapter::save_le_audio(&self.opts.config_dir, vid, pid, None, capable);
+            crate::adapter::save_loaded_firmware(&self.opts.config_dir, vid, pid, None, &firmware);
             // The address comes with the controller's answer, a moment after
             // init; a Realtek adapter's version once its download was read
             // back (issue #427: the first read is the ROM code's)
             let dir = self.opts.config_dir.clone();
             let host = host.clone();
             let _ = std::thread::Builder::new().name("adapter-address".into()).spawn(move || {
-                let mut address_saved = false;
+                let mut address: Option<String> = None;
                 for _ in 0..40 {
-                    if !address_saved && let Some(a) = host.local_address() {
-                        crate::adapter::save_address(&dir, vid, pid, &a);
-                        address_saved = true;
+                    if address.is_none()
+                        && let Some(a) = host.local_address()
+                    {
+                        if let Some(instance) = &instance {
+                            crate::adapter::save_address(&dir, vid, pid, instance, &a);
+                        }
+                        crate::adapter::save_le_audio(&dir, vid, pid, Some(&a), capable);
+                        crate::adapter::save_loaded_firmware(&dir, vid, pid, Some(&a), &firmware);
+                        address = Some(a);
                     }
-                    if address_saved && let Some(v) = host.hci_version() {
-                        crate::adapter::save_hci_version(&dir, vid, pid, v);
+                    if address.is_some()
+                        && let Some(v) = host.hci_version()
+                    {
+                        crate::adapter::save_hci_version(&dir, vid, pid, address.as_deref(), v);
                         if let Some(c) = host.controller_company() {
-                            crate::adapter::save_company(&dir, vid, pid, c);
+                            crate::adapter::save_company(&dir, vid, pid, address.as_deref(), c);
                         }
                         return;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(250));
                 }
-                tracing::debug!("adapter: address saved {address_saved}, no HCI version after 10 s, not saved");
+                tracing::debug!("adapter: address saved {}, no HCI version after 10 s, not saved", address.is_some());
             });
         }
     }
@@ -1450,6 +1658,18 @@ impl Inner {
                     }
                     HostEvent::ConnectionLost | HostEvent::TransportFailed => {
                         tracing::debug!("host event: {e:?}");
+                    }
+                    HostEvent::DeviceConnected(addr) => {
+                        if let Some(inner) = weak.upgrade() {
+                            inner.on_device_connected(addr);
+                        }
+                    }
+                    // The A2DP sink tool (developer mode): its decode thread
+                    // reports the state it changed to
+                    HostEvent::Sink => {
+                        if let Some(inner) = weak.upgrade() {
+                            inner.send_event(ServiceEvent::Sink);
+                        }
                     }
                     // The headset microphone: the session acts on it
                     HostEvent::Voice(v) => {
@@ -1555,6 +1775,10 @@ impl Inner {
                 tracing::info!("keeping BTstack: {} connected to the PC by itself on it", bt_host::addr_str(&device));
             } else if streamed && link_is_fresh(h.link_age(device)) {
                 tracing::info!("keeping BTstack: the link to {} just came up", bt_host::addr_str(&device));
+            } else if streamed && self.sink.runs_on(&h) {
+                // The A2DP sink tool (developer mode) receives on it: a new
+                // stack would end it
+                tracing::info!("keeping BTstack: the A2DP sink tool runs on it");
             } else if streamed && self.hid_links_up() {
                 // Untested on hardware: the stutter of issue #84 may come
                 // back on this kept stack (docs/hid-host-dev.md)
@@ -1717,6 +1941,10 @@ impl Inner {
         let mut known = self.codecs.lock().unwrap_or_else(|e| e.into_inner());
         // Kept with what it offers until the record is cleared
         codecs.hi_res_asked |= known.get(&addr.to_uppercase()).is_some_and(|k| k.hi_res_asked);
+        codecs.le_audio_asked |= known.get(&addr.to_uppercase()).is_some_and(|k| k.le_audio_asked);
+        if codecs.switch_asked.is_empty() {
+            codecs.switch_asked = known.get(&addr.to_uppercase()).map(|k| k.switch_asked.clone()).unwrap_or_default();
+        }
         // Learnt from its Device ID, not from the codecs
         if codecs.vendor.is_none() {
             codecs.vendor = known.get(&addr.to_uppercase()).and_then(|k| k.vendor.clone());
@@ -1761,8 +1989,19 @@ impl Inner {
                         "services: {} listed after connecting (kept list changed: {changed})",
                         services.len()
                     );
-                    if let Some(d) = bt_host::device_id(&records) {
-                        inner.record_vendor(&addr, crate::vendor::of(d).map(|v| v.id));
+                    // Which makers' headphones give their own id here, and
+                    // which their chip's, is what the vendor table rests on
+                    match bt_host::device_id(&records) {
+                        Some(d) => {
+                            let vendor = crate::vendor::of(d);
+                            tracing::info!(
+                                "services: Device ID {} ({})",
+                                crate::vendor::device_id_text(d),
+                                vendor.map_or("no vendor of BlueCaster's", |v| v.name)
+                            );
+                            inner.record_vendor(&addr, vendor.map(|v| v.id));
+                        }
+                        None => tracing::info!("services: no Device ID record"),
                     }
                     let _ = tx.send(Some(records));
                 }
@@ -1795,6 +2034,13 @@ impl Inner {
         if let Err(e) = crate::devices::save_codecs(&self.opts.config_dir, known) {
             tracing::warn!("cannot save the devices' codecs: {e}");
         }
+    }
+
+    /// The vendor of the Device ID a device gave last
+    /// ([`stream::KnownCodecs::vendor`])
+    pub fn kept_vendor(&self, addr: &str) -> Option<String> {
+        let known = self.codecs.lock().unwrap_or_else(|e| e.into_inner());
+        known.get(&addr.to_uppercase()).and_then(|k| k.vendor.clone())
     }
 
     /// OPPO earbuds took the Hi-Res request already (issue #237)
@@ -1835,6 +2081,35 @@ impl Inner {
         self.save_codecs(&known);
     }
 
+    /// vivo earbuds were looked at for LE Audio already (issue #814)
+    pub fn le_audio_asked(&self, addr: &str) -> bool {
+        let known = self.codecs.lock().unwrap_or_else(|e| e.into_inner());
+        known.get(&addr.to_uppercase()).is_some_and(|k| k.le_audio_asked)
+    }
+
+    pub fn set_le_audio_asked(&self, addr: &str) {
+        let mut known = self.codecs.lock().unwrap_or_else(|e| e.into_inner());
+        known.entry(addr.to_uppercase()).or_default().le_audio_asked = true;
+        self.save_codecs(&known);
+    }
+
+    /// A maker's setting was asked for this codec already and did not bring
+    /// it ([`stream::KnownCodecs::switch_asked`])
+    pub fn switch_asked(&self, addr: &str, kind: codec::CodecKind) -> bool {
+        let known = self.codecs.lock().unwrap_or_else(|e| e.into_inner());
+        known.get(&addr.to_uppercase()).is_some_and(|k| k.switch_asked.iter().any(|c| c == kind.key()))
+    }
+
+    pub fn set_switch_asked(&self, addr: &str, kind: codec::CodecKind) {
+        let mut known = self.codecs.lock().unwrap_or_else(|e| e.into_inner());
+        let asked = &mut known.entry(addr.to_uppercase()).or_default().switch_asked;
+        if asked.iter().any(|c| c == kind.key()) {
+            return;
+        }
+        asked.push(kind.key().to_string());
+        self.save_codecs(&known);
+    }
+
     pub fn save_device(&self, addr: &str, name: &str) {
         if let Err(e) = crate::devices::remember(&self.opts.config_dir, addr, name, false) {
             tracing::warn!("cannot save the device: {e}");
@@ -1845,12 +2120,157 @@ impl Inner {
     /// running one ends first)
     pub fn start_apple(&self, host: Arc<BtHost>, device: [u8; 6]) {
         let session = crate::vendor::apple::Session::start(host, device, self.event_sender());
-        *self.apple.lock().unwrap_or_else(|e| e.into_inner()) = session;
+        *self.earbuds.lock().unwrap_or_else(|e| e.into_inner()) =
+            session.map(|s| Box::new(s) as Box<dyn crate::vendor::control::Earbuds>);
     }
 
-    /// Ends the AirPods control channel, if one runs
-    pub fn stop_apple(&self) {
-        self.apple.lock().unwrap_or_else(|e| e.into_inner()).take();
+    /// Opens a vendor's control channel of the stream to `device` (a
+    /// running one ends first). While an IPC client controls the earbuds
+    /// ([`Inner::external_channel`]), only watches what it does instead.
+    pub fn start_earbuds_control(
+        &self,
+        control: &'static crate::vendor::control::Control,
+        host: Arc<BtHost>,
+        device: [u8; 6],
+    ) {
+        let claimed = {
+            let mut c = self.lock_earbuds_control();
+            c.target = Some((control, host.clone(), device));
+            c.watcher = None;
+            c.shown = None;
+            c.claimed(device)
+        };
+        if claimed {
+            tracing::info!("earbuds control: another app controls the earbuds, only watching it");
+            self.stop_session();
+            self.start_watch(device);
+            return;
+        }
+        let session = crate::vendor::control::Session::start(control, host, device, self.event_sender());
+        let old = std::mem::replace(
+            &mut *self.earbuds.lock().unwrap_or_else(|e| e.into_inner()),
+            session.map(|s| Box::new(s) as Box<dyn crate::vendor::control::Earbuds>),
+        );
+        drop(old);
+    }
+
+    /// Ends the earbuds' control channel, if one runs, and the watch of
+    /// another app's
+    pub fn stop_earbuds(&self) {
+        self.stop_session();
+        let watched = {
+            let mut c = self.lock_earbuds_control();
+            c.target = None;
+            c.shown = None;
+            c.watcher.take().is_some()
+        };
+        if watched {
+            self.send_event(ServiceEvent::Buds(None));
+        }
+    }
+
+    fn stop_session(&self) {
+        let old = self.earbuds.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(old);
+    }
+
+    fn lock_earbuds_control(&self) -> std::sync::MutexGuard<'_, EarbudsControl> {
+        self.earbuds_control.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Starts watching another app's traffic with the stream's earbuds
+    fn start_watch(&self, device: [u8; 6]) {
+        let Some((control, host, _)) = self.lock_earbuds_control().target.clone().filter(|t| t.2 == device) else {
+            return;
+        };
+        // May ask the device's SDP records: not under the lock
+        let places = (control.places)(&host, device);
+        let watcher = crate::vendor::control::Watcher::new(control, &places);
+        let mut c = self.lock_earbuds_control();
+        if c.target.as_ref().is_some_and(|t| t.2 == device) && c.watcher.is_none() {
+            tracing::info!("{}: watching the other app's channel", watcher.name());
+            c.watcher = Some(watcher);
+        }
+    }
+
+    /// An IPC client opens an RFCOMM channel to `device` (`client`: its
+    /// connection): BlueCaster's own control channel to the earbuds closes
+    /// first (their control service may take one client), and stays closed
+    /// while that client is connected. What the client and the earbuds say
+    /// to each other then shows, read only ([`Inner::external_data`]).
+    pub fn external_channel(&self, client: u64, device: [u8; 6]) {
+        let (first, ours) = {
+            let mut c = self.lock_earbuds_control();
+            let first = c.claims.entry(client).or_default().insert(device);
+            (first, c.target.as_ref().is_some_and(|t| t.2 == device))
+        };
+        let old = {
+            let mut earbuds = self.earbuds.lock().unwrap_or_else(|e| e.into_inner());
+            if earbuds.as_ref().is_some_and(|e| e.rfcomm()) { earbuds.take() } else { None }
+        };
+        if old.is_some() {
+            tracing::info!("earbuds control: another app opens a channel to the earbuds, closing ours");
+        } else if first {
+            tracing::info!("earbuds control: another app opens a channel to the earbuds");
+        }
+        drop(old);
+        if ours {
+            self.start_watch(device);
+        }
+    }
+
+    /// Bytes on an IPC client's RFCOMM channel to `device`: sent by the
+    /// client (`from_earbuds` false) or by the earbuds. Must not block (the
+    /// stack's thread calls it).
+    pub fn external_data(&self, device: [u8; 6], data: &[u8], from_earbuds: bool) {
+        let status = {
+            let mut c = self.lock_earbuds_control();
+            if !c.target.as_ref().is_some_and(|t| t.2 == device) {
+                return;
+            }
+            let Some(w) = c.watcher.as_mut() else { return };
+            let status = w.feed(data, from_earbuds);
+            if c.shown == status {
+                return;
+            }
+            c.shown = status.clone();
+            status
+        };
+        self.send_event(ServiceEvent::Buds(status));
+    }
+
+    /// An IPC client's connection ended: earbuds no other client controls
+    /// get BlueCaster's own control channel again
+    pub fn external_client_gone(&self, client: u64) {
+        let again = {
+            let mut c = self.lock_earbuds_control();
+            if c.claims.remove(&client).is_none() {
+                return;
+            }
+            match c.target.clone() {
+                Some(t) if c.watcher.is_some() && !c.claimed(t.2) => Some(t),
+                _ => None,
+            }
+        };
+        if let Some((control, host, device)) = again {
+            tracing::info!("earbuds control: the other app has gone, BlueCaster controls the earbuds again");
+            self.send_event(ServiceEvent::Buds(None));
+            self.start_earbuds_control(control, host, device);
+        }
+    }
+
+    /// Huawei earbuds of the stream report low latency `on`: Home shows it,
+    /// and a change goes to them
+    pub fn huawei_low_latency(&self, host: Arc<BtHost>, device: [u8; 6], on: bool) {
+        *self.huawei.lock().unwrap_or_else(|e| e.into_inner()) = Some((host, device));
+        self.send_event(ServiceEvent::Buds(Some(ipc::BudsStatus { low_latency: Some(on), ..Default::default() })));
+    }
+
+    /// The stream of the Huawei earbuds ended
+    pub fn stop_huawei(&self) {
+        if self.huawei.lock().unwrap_or_else(|e| e.into_inner()).take().is_some() {
+            self.send_event(ServiceEvent::Buds(None));
+        }
     }
 
     /// The LE Audio stream now (set before its StreamInfo is sent)
@@ -1912,6 +2332,41 @@ impl Inner {
         }
         self.send_event(ServiceEvent::LeSetLearned);
     }
+
+    /// An LE Audio stream started on one device asked for under a private
+    /// address (saved from a scan before its first pairing), and the
+    /// pairing told its identity address: the saved entry moves there,
+    /// with the classic side the last scan found under it (issue #827: the
+    /// two showed as two devices, and the classic side's codecs were not
+    /// offered). A coordinated set's members are [`Inner::learn_le_set`]'s.
+    pub fn learn_le_identity(&self, host: &BtHost, device: &[u8; 6], streamed: &[LeDeviceId]) {
+        let [id] = streamed else { return };
+        let Some(told) = host.le_devices().into_iter().find(|d| d.id == *id).map(|d| d.addr) else { return };
+        if !moves_to_identity(device, &told) {
+            return;
+        }
+        let (from, to) = (bt_host::addr_str(device), bt_host::addr_str(&told.addr));
+        let sets = self.known_le_sets(Some(host));
+        if sets.group_of(&from).is_some() || sets.group_of(&to).is_some() {
+            return;
+        }
+        let seen = self.scan_classic.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        match crate::devices::move_le_to_identity(&self.opts.config_dir, &from, &to, &seen) {
+            Ok(true) => {
+                self.send_event(ServiceEvent::LeIdentityLearned(crate::le_sets::Merge { keep: to, drop: from }))
+            }
+            Ok(false) => {}
+            Err(e) => tracing::warn!("LE Audio: moving the device to its identity address: {e}"),
+        }
+    }
+}
+
+/// `asked` is a resolvable private address and `told` another address that
+/// is an identity (public, or random static: top bits 0b11)
+fn moves_to_identity(asked: &[u8; 6], told: &bt_host::LeAddr) -> bool {
+    let asked_rpa = asked[0] & 0xC0 == 0x40;
+    let identity = told.addr_type == bt_host::LeAddr::PUBLIC || told.addr[0] & 0xC0 == 0xC0;
+    asked_rpa && identity && told.addr != *asked
 }
 
 pub struct Service {
@@ -1930,11 +2385,101 @@ pub struct Service {
     _power: Option<win_sys::power::PowerNotifier>,
 }
 
+/// The error of a stack that did not start, by one path per failure: an
+/// adapter that did not open (InitFailure::Failed) is named by its state
+/// (`diagnose`, crate::adapter_health::diagnose_start), a firmware loader's
+/// failure by [`start_failure_message`]; error.btstack_init stays for what
+/// neither tells. `diagnose` runs only for a failed open, so a stale open
+/// failure never names a firmware problem and a stale firmware failure
+/// never names an open that failed.
+pub fn start_error(
+    last: InitFailure,
+    firmware: Option<bt_host::FirmwareFailure>,
+    diagnose: impl FnOnce() -> Option<Msg>,
+) -> Msg {
+    if last == InitFailure::Failed
+        && let Some(m) = diagnose()
+    {
+        return m;
+    }
+    start_failure_message(last, firmware)
+}
+
+/// A message [`start_error`] may give: the stack did not start, so the
+/// adapter's state is an error (the general advice, the adapter's state,
+/// a firmware loader's remedy), not a stream's
+pub fn is_start_error(key: &str) -> bool {
+    key.starts_with("error.btstack") || key.starts_with("error.firmware_") || crate::adapter_health::KEYS.contains(&key)
+}
+
+/// The error of a stack that did not start. A firmware loader's failure
+/// names its remedy, for every vendor: Intel's files to download (issue
+/// #602), the vendor's driver to install, a broken file in the firmware
+/// folder, or a download that stopped part way (issue #692). An adapter a
+/// loader left needing a power cycle gets the same advice as one that does
+/// not answer (unplug it, or shut down).
+pub fn start_failure_message(last: InitFailure, firmware: Option<bt_host::FirmwareFailure>) -> Msg {
+    use bt_host::FirmwareFailure;
+    match (last, firmware) {
+        (InitFailure::FirmwareMissing | InitFailure::FirmwareFailed, Some(f)) => match f {
+            FirmwareFailure::Missing { files, folder: true, .. } => {
+                Msg::with("error.firmware_missing", &[&files.join(", ")])
+            }
+            FirmwareFailure::Missing { vendor, driver_installed, .. } => {
+                driver_firmware_remedy(&vendor, driver_installed)
+            }
+            FirmwareFailure::Invalid { file, .. } => Msg::with("error.firmware_invalid", &[&file]),
+            FirmwareFailure::Download { .. } => Msg::new("error.firmware_load_failed"),
+        },
+        (InitFailure::FirmwareFailed, None) => Msg::new("error.firmware_load_failed"),
+        (InitFailure::NoAnswer | InitFailure::NeedsReplug, _) => Msg::new("error.btstack_no_answer"),
+        _ => Msg::new("error.btstack_init"),
+    }
+}
+
+/// What to do about a vendor's firmware that its Windows driver did not
+/// have: install that driver, or, when a package of it for the adapter is
+/// installed (bt_host::driver_facts::vendor_driver_installed, the driver
+/// facts the Adapters screen shows), get a version that has it. The one
+/// path of this advice: the start error and the Adapters screen
+/// ([`preflight_remedy`]) both take it.
+pub fn driver_firmware_remedy(vendor: &str, driver_installed: Option<bool>) -> Msg {
+    if driver_installed == Some(true) {
+        Msg::with("error.firmware_not_in_driver", &[&vendor])
+    } else {
+        Msg::with("error.firmware_driver_missing", &[&vendor])
+    }
+}
+
+/// What the Adapters screen says about a vendor's firmware found missing
+/// before the start: the error the start would end with. None while it is
+/// there, for a chip that works without it, and for Intel's files, which
+/// the screen names with their download (`folder_family`).
+pub fn preflight_remedy(
+    vendor: &str,
+    folder_family: bool,
+    source: &ipc::FirmwareSource,
+    driver_installed: Option<bool>,
+) -> Option<Msg> {
+    if source.available || source.optional {
+        return None;
+    }
+    // The loader takes the folder's file first and fails on it
+    if let Some(file) = source.rejected_in_folder.first() {
+        return Some(Msg::with("error.firmware_invalid", &[file]));
+    }
+    (!folder_family).then(|| driver_firmware_remedy(vendor, driver_installed))
+}
+
 /// The saved AFH policy, as a stack runs it: the experimental "blend-*"
 /// only in developer mode (the CLI's --afh is taken as given)
 fn afh_policy(settings: &Settings) -> &str {
     bt_host::afh::effective_policy(&settings.afh, settings.afh_blend())
 }
+
+/// The names of both forms of Game Mode's preset start so (le-audio's
+/// presets.rs)
+const GAME_PRESET: &str = "game_48";
 
 /// The developer overrides (and the health log's interval) count only while
 /// developer mode is on. Classic devices are asked for their LE keys always
@@ -1972,7 +2517,23 @@ fn apply_dev_overrides(settings: &Settings) {
         interleaved: debug.le_interleaved,
     });
     bt_host::set_buffer_margin(debug.le_buffer_margin);
+    bt_host::set_buffer_trim(debug.le_buffer_trim);
+    bt_host::set_send_lead(debug.le_send_lead);
     bt_host::set_realign_off(debug.le_realign_off);
+    // Developer > Debug like the switch above: on outside developer mode
+    bt_host::set_fast_realign(!settings.debug_mode || settings.le_fast_realign);
+    bt_host::set_mic_game_any_chip(debug.le_mic_game_any_chip);
+    // Game Mode (vendor codec, experimental): only with its encoder built in
+    bt_host::set_game_mode(cfg!(feature = "le-game-codec") && debug.le_game_mode);
+    bt_host::set_game_flush_timeout(debug.le_game_flush_timeout);
+    bt_host::set_game_presentation_delay(debug.le_game_presentation_ms);
+    // and its developer A/B file (game_codec.json), watched from then on;
+    // the file's earbud delays count only while Game Mode is turned on here
+    let game_tuning = cfg!(feature = "le-game-codec") && debug.le_game_mode;
+    crate::game_tuning::set_in_force(game_tuning);
+    if game_tuning {
+        crate::game_tuning::start();
+    }
     crate::le_stream::set_debug(crate::le_stream::LeDebug {
         mic_preset: debug.le_mic_preset.clone(),
         media_preset: debug.le_media_preset.clone(),
@@ -2030,7 +2591,13 @@ impl Service {
             broadcast_adapter: Mutex::new(String::new()),
             scanning: AtomicBool::new(false),
             le_stream: Mutex::new(None),
-            apple: Mutex::new(None),
+            earbuds: Mutex::new(None),
+            earbuds_control: Mutex::default(),
+            huawei: Mutex::new(None),
+            sink: Default::default(),
+            multi_out: Default::default(),
+            pc_link: Default::default(),
+            sink_tcp: Mutex::new(None),
             le_support: Mutex::new(None),
             streamed: AtomicBool::new(false),
             waiting: AtomicBool::new(false),
@@ -2039,10 +2606,12 @@ impl Service {
             repair_backup: Arc::new(Mutex::new(repairs)),
             session_devices: Mutex::new(Vec::new()),
             broadcast_change: Mutex::new(None),
+            le_codec_change: Mutex::new(None),
             source_kept: Mutex::new(None),
             bitpool_change: Mutex::new(None),
             resync_request: AtomicBool::new(false),
             unlisted_keeps: Mutex::new(None),
+            scan_classic: Mutex::new(Vec::new()),
         });
         // Without a window, also while only the tray runs
         let weak = Arc::downgrade(&inner);
@@ -2077,21 +2646,27 @@ impl Service {
             }
         };
         pipeline::set_thread_priority_hook(|| pro_audio("encode thread"));
-        hci_transport::set_acl_out_priority_hook(|| pro_audio("USB ACL writer"));
+        hci_transport::set_thread_priority_hook(pro_audio);
         bt_host::set_runloop_priority_hook(|| pro_audio("BTstack thread"));
         // Keyboards and mice (experimental): devices added and not confirmed
         // before the last exit are removed, then their stack runs from the
         // start
         inner.hid_remove_unconfirmed();
         inner.hid_keep();
-        Service {
+        let service = Service {
             inner,
             worker: Mutex::new(None),
             control: Mutex::new(()),
             latest: AtomicU64::new(0),
             last_request: Mutex::new(None),
             _power: power,
-        }
+        };
+        // PC audio link: its pairings (the keys and the settings' list
+        // brought together), then in force from the start (no adapter needed)
+        let dir = service.inner.opts.config_dir.clone();
+        service.inner.pc_link.set_store(&dir, Arc::new(LinkOwner(Arc::downgrade(&service.inner))));
+        service.apply_pc_link();
+        service
     }
 
     pub fn stats(&self) -> Arc<LinkStats> {
@@ -2128,10 +2703,15 @@ impl Service {
         let media_keys = settings.media_keys;
         let afh = self.inner.opts.afh.clone().unwrap_or_else(|| afh_policy(&settings).to_owned());
         let old = std::mem::replace(&mut *self.inner.settings.lock().unwrap_or_else(|e| e.into_inner()), settings);
-        let (new_le, new_asha, sharing_changed) = {
+        let (new_le, new_asha, sharing_changed, sink_off) = {
             let s = self.inner.settings.lock().unwrap_or_else(|e| e.into_inner());
-            (s.le_audio(), s.hearing_aids(), old.shared_radio() != s.shared_radio())
+            (s.le_audio(), s.hearing_aids(), old.shared_radio() != s.shared_radio(), old.a2dp_sink() && !s.a2dp_sink())
         };
+        // The A2DP sink tool ends with developer mode or its feature
+        if sink_off && self.inner.sink.on() {
+            tracing::info!("A2DP sink turned off in the settings: the tool stops");
+            self.sink_stop();
+        }
         // The shared radio is a transport of its own: the stack starts anew
         // for the next connection
         if sharing_changed {
@@ -2173,6 +2753,54 @@ impl Service {
             }
         }
         self.hid_setting_changed(old.hid_host());
+        self.apply_pc_link();
+        self.apply_game_settings(&old);
+    }
+
+    /// Game Mode's own settings (intervals per frame, playback delay) changed
+    /// while it plays: the stream is set up again on its links, so they are
+    /// compared without another codec in between. Any other stream, or one
+    /// being set up, takes them the next time.
+    fn apply_game_settings(&self, old: &Settings) {
+        let of = |s: &Settings| {
+            s.debug_mode.then_some((s.dev_debug.le_game_flush_timeout, s.dev_debug.le_game_presentation_ms))
+        };
+        let game = |s: crate::le_stream::LeStreamDetails| s.preset.starts_with(GAME_PRESET);
+        if of(old).unwrap_or_default() == of(&self.settings()).unwrap_or_default()
+            || !self.le_stream().is_some_and(game)
+        {
+            return;
+        }
+        let le = self.last_request.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|r| r.le.clone());
+        if le.is_some_and(|le| self.change_le_codec(&le)) {
+            tracing::info!("Game Mode settings changed: the stream is set up again on the same links");
+        }
+    }
+
+    /// PC audio link: runs as the settings say now
+    fn apply_pc_link(&self) {
+        self.inner.apply_pc_link();
+    }
+
+    /// PC audio link: what the methods of the IPC and the command line use
+    /// (pairing, scanning, forgetting, the microphone's way out)
+    pub fn pc_link(&self) -> &crate::pc_link::PcLink {
+        &self.inner.pc_link
+    }
+
+    /// PC audio link: `config` in place of the settings' (the command line)
+    pub fn pc_link_force(&self, config: crate::pc_link::Config) {
+        self.inner.pc_link.force(config, &self.inner.event_sender());
+    }
+
+    /// PC audio link's state; None while it is off
+    pub fn pc_link_status(&self) -> Option<ipc::PcLinkState> {
+        self.inner.pc_link.status()
+    }
+
+    /// PC audio link, receive: the UDP port it listens on, once bound
+    pub fn pc_link_port(&self) -> Option<u16> {
+        self.inner.pc_link.local_port()
     }
 
     /// Service mode, after the one-time move put the user's files into the
@@ -2185,6 +2813,9 @@ impl Service {
         let settings = Settings::load(&dir);
         *self.inner.codecs.lock().unwrap_or_else(|e| e.into_inner()) = crate::devices::load_codecs(&dir);
         self.set_settings(settings.clone());
+        // The moved settings' paired PCs have no key here: dropped
+        self.inner.pc_link.set_store(&dir, Arc::new(LinkOwner(Arc::downgrade(&self.inner))));
+        let settings = self.settings();
         let idle = !self.is_running() && !self.is_scanning();
         let released = self.reload_adapter(idle);
         tracing::info!("service: the moved data read again (stack released now: {released})");
@@ -2226,7 +2857,70 @@ impl Service {
     /// Asks the connected earbuds for a listening mode; false: none
     /// connected, or not a mode they offer
     pub fn set_noise_control(&self, mode: ipc::NoiseMode) -> bool {
-        self.inner.apple.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.set_noise(mode))
+        self.inner.earbuds.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.set_noise(mode))
+    }
+
+    /// Asks the connected earbuds for an equalizer preset (an index into
+    /// their presets); false: none connected, or not one they offer
+    pub fn set_eq_preset(&self, preset: usize) -> bool {
+        self.inner.earbuds.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.set_eq_preset(preset))
+    }
+
+    /// Asks the connected earbuds for custom equalizer gains, one per band;
+    /// false: no custom bands, or not one gain per band
+    pub fn set_eq_gains(&self, gains: &[i16]) -> bool {
+        self.inner.earbuds.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.set_eq_gains(gains))
+    }
+
+    /// Turns the connected earbuds' multipoint on or off; false: not offered
+    pub fn set_multipoint(&self, on: bool) -> bool {
+        self.inner.earbuds.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.set_multipoint(on))
+    }
+
+    /// An IPC client (`client`: its connection) opens an RFCOMM channel to
+    /// `device` (rfcomm.open): BlueCaster's own control channel to it closes
+    /// first, and stays closed while the client is connected
+    pub fn external_channel(&self, client: u64, device: [u8; 6]) {
+        self.inner.external_channel(client, device);
+    }
+
+    /// Bytes on an IPC client's RFCOMM channel to `device`; must not block
+    pub fn external_data(&self, device: [u8; 6], data: &[u8], from_earbuds: bool) {
+        self.inner.external_data(device, data, from_earbuds);
+    }
+
+    /// An IPC client's connection ended
+    pub fn external_client_gone(&self, client: u64) {
+        self.inner.external_client_gone(client);
+    }
+
+    /// A mode's shortcut key: asks the connected earbuds for `mode`, or for
+    /// Off while `mode` is in force. None: no earbuds connected that offer it.
+    pub fn toggle_noise_control(&self, mode: ipc::NoiseMode) -> Option<ipc::NoiseMode> {
+        self.inner.earbuds.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|s| s.toggle_noise(mode))
+    }
+
+    /// Sets the connected Huawei earbuds' low latency; Home shows what they
+    /// report after it. False: no such earbuds connected.
+    pub fn set_earbuds_low_latency(&self, on: bool) -> bool {
+        let Some((host, device)) = self.inner.huawei.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+            return false;
+        };
+        let inner = self.inner.clone();
+        std::thread::spawn(move || {
+            if let Some(now) = crate::vendor::huawei::low_latency(&host, device, Some(on)) {
+                // Not for earbuds that went away meanwhile
+                let same =
+                    inner.huawei.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|(_, d)| *d == device);
+                if same {
+                    inner.send_event(ServiceEvent::Buds(Some(ipc::BudsStatus {
+                        low_latency: Some(now),
+                        ..Default::default()
+                    })));
+                }
+            }
+        });
+        true
     }
 
     pub fn le_stream(&self) -> Option<crate::le_stream::LeStreamDetails> {
@@ -2242,6 +2936,144 @@ impl Service {
     /// needed: the command line's LE Audio flow
     pub fn ensure_host(&self) -> Result<Arc<BtHost>, Msg> {
         self.inner.ensure_host()
+    }
+
+    /// Turns the A2DP sink tool on (developer mode with its feature on, which
+    /// the IPC checks; [`crate::sink`]), or
+    /// plays to `output` from now on. It runs beside a stream to
+    /// headphones, on the same stack; a new stack ends it.
+    /// `place`: on a second adapter the tool runs in a process of its own
+    /// ([`crate::sink_child`]), and this core's stack keeps off that
+    /// adapter meanwhile. `codecs`: those offered to a source
+    /// ([`codec::caps::sink_codecs`]); others than the running tool's start
+    /// it again.
+    pub fn sink_start(
+        &self,
+        output: crate::sink::SinkOutput,
+        place: crate::sink::SinkPlace,
+        codecs: Vec<codec::CodecKind>,
+    ) -> Result<(), Msg> {
+        let codecs = codec::caps::sink_codecs(&codecs);
+        let r = match place {
+            crate::sink::SinkPlace::Shared => {
+                let host = self.inner.ensure_host()?;
+                self.inner
+                    .sink
+                    .start(host, output, codecs, self.inner.event_sender())
+                    .map_err(|e| Msg::with("ipc.error.failed", &[&e]))
+            }
+            crate::sink::SinkPlace::Adapter(id) => {
+                let mut spec = self.sink_child_spec(&id)?;
+                spec.codecs = codecs;
+                self.inner.sink.start_child(spec, output, self.inner.event_sender())
+            }
+        };
+        self.inner.send_event(ServiceEvent::Sink);
+        r
+    }
+
+    /// The USB adapters (instance IDs) a stack has open or is about to: the
+    /// core's own, and the A2DP sink tool's
+    pub fn adapters_in_use(&self) -> Vec<String> {
+        let own = self.host().and_then(|_| hci_transport::usb::last_opened_instance());
+        own.into_iter().chain(self.inner.sink.own_adapter()).collect()
+    }
+
+    /// The tool's own process for the adapter `id`: the emulator's second
+    /// virtual controller ([`Service::set_sink_tcp`]), else the USB adapter
+    /// unless this core's stack uses it
+    fn sink_child_spec(&self, id: &str) -> Result<crate::sink_child::ChildSpec, Msg> {
+        use crate::sink_child::{ChildSpec, ChildTransport};
+        let config_dir = self.inner.opts.config_dir.clone();
+        if let Some(addr) = self.inner.sink_tcp.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            return Ok(ChildSpec { transport: ChildTransport::Tcp(addr), config_dir, codecs: Vec::new() });
+        }
+        // A virtual controller of the emulator: no USB adapter beside it
+        if self.inner.opts.hci_tcp.is_some() {
+            return Err(Msg::new("error.sink_adapter_unavailable"));
+        }
+        let headphones = self.settings().adapter_id;
+        // The adapter this core's stack has open (the process's last open)
+        let running = self.host().and_then(|_| hci_transport::usb::last_opened_instance());
+        if headphones.trim().eq_ignore_ascii_case(id) || running.is_some_and(|r| r.eq_ignore_ascii_case(id)) {
+            return Err(Msg::new("error.sink_adapter_in_use"));
+        }
+        Ok(ChildSpec { transport: ChildTransport::Usb(id.to_string()), config_dir, codecs: Vec::new() })
+    }
+
+    /// The emulator's second virtual controller for the tool's own process
+    /// (the command line's --sink-hci-tcp): any adapter asked for is it
+    pub fn set_sink_tcp(&self, addr: Option<String>) {
+        *self.inner.sink_tcp.lock().unwrap_or_else(|e| e.into_inner()) = addr;
+    }
+
+    /// The process id of the tool's own process, while it runs
+    pub fn sink_child_pid(&self) -> Option<u32> {
+        self.inner.sink.child_pid()
+    }
+
+    /// Turns the A2DP sink tool off (nothing when it is off)
+    pub fn sink_stop(&self) {
+        if self.inner.sink.on() {
+            self.inner.sink.stop();
+            self.inner.send_event(ServiceEvent::Sink);
+        }
+    }
+
+    /// The A2DP sink tool's state; None while it is off
+    pub fn sink_status(&self) -> Option<ipc::SinkState> {
+        self.inner.sink.status()
+    }
+
+    /// The A2DP sink tool's reception (link samples); None while it is off
+    pub fn sink_reception(&self) -> Option<crate::sink::Reception> {
+        self.inner.sink.reception()
+    }
+
+    /// More headphones (developer mode, [`crate::multi_out`]): `addr` plays
+    /// beside the stream from now on, connected while a stream runs. Err
+    /// "full" when the most are added already, [`OUTPUT_IS_STREAM`] for the
+    /// headphones of the session running now (they play already).
+    pub fn outputs_add(&self, addr: [u8; 6], name: String) -> Result<(), &'static str> {
+        let running = self.inner.running.load(Ordering::Acquire);
+        if running && self.inner.session_devices.lock().unwrap_or_else(|e| e.into_inner()).contains(&addr) {
+            return Err(OUTPUT_IS_STREAM);
+        }
+        let r = self.inner.multi_out.add(addr, name);
+        self.inner.send_event(ServiceEvent::Outputs);
+        r
+    }
+
+    /// Streams are set up for further headphones from now on, also before
+    /// one is added (the command line)
+    pub fn outputs_allow(&self) {
+        self.inner.multi_out.allow();
+    }
+
+    /// A further headphone no longer plays (its connection closes)
+    pub fn outputs_remove(&self, addr: [u8; 6]) {
+        self.inner.multi_out.remove(addr);
+        self.inner.send_event(ServiceEvent::Outputs);
+    }
+
+    /// A further headphone's developer offset (ms, -500 to 500)
+    pub fn outputs_offset(&self, addr: [u8; 6], ms: i32) -> bool {
+        let r = self.inner.multi_out.set_offset(addr, ms);
+        self.inner.send_event(ServiceEvent::Outputs);
+        r
+    }
+
+    /// The codec of a further headphone (None: Auto); a stream it plays
+    /// starts again with it
+    pub fn outputs_codec(&self, addr: [u8; 6], codec: Option<codec::CodecKind>) -> bool {
+        let r = self.inner.multi_out.set_codec(addr, codec);
+        self.inner.send_event(ServiceEvent::Outputs);
+        r
+    }
+
+    /// The further headphones added, in order
+    pub fn outputs_status(&self) -> Vec<crate::multi_out::OutputStatus> {
+        self.inner.multi_out.status()
     }
 
     /// Stops the stack, releasing the adapter (e.g. before its driver is
@@ -2331,6 +3163,29 @@ impl Service {
             _ => return false,
         };
         *self.inner.broadcast_change.lock().unwrap_or_else(|e| e.into_inner()) = Some(le);
+        self.inner.tick.1.notify_all();
+        true
+    }
+
+    /// The LE Audio stream to headphones running with another LC3 choice
+    /// (`next`'s: LC3 or LC3 LL, the profile's presets): the links stay up,
+    /// the streams are set up again on them (issue #86: every change
+    /// connected again). False when no such stream streams (it connects,
+    /// reconnects, a start or stop is under way): the caller starts it again
+    /// instead.
+    pub fn change_le_codec(&self, next: &bt_host::LeRequest) -> bool {
+        let Ok(_control) = self.control.try_lock() else { return false };
+        if !self.is_running() || self.state() != StreamState::Streaming || self.le_stream().is_none() {
+            return false;
+        }
+        let le = match self.last_request.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            Some(StreamRequest { le: Some(le), .. }) if le.broadcast.is_none() => {
+                crate::le_stream::take_codec_choice(le, next);
+                le.clone()
+            }
+            _ => return false,
+        };
+        *self.inner.le_codec_change.lock().unwrap_or_else(|e| e.into_inner()) = Some(le);
         self.inner.tick.1.notify_all();
         true
     }
@@ -2773,6 +3628,7 @@ impl Service {
         // that ended before it took it
         self.inner.take_source_change();
         self.inner.take_broadcast_change();
+        self.inner.take_le_codec_change();
         self.inner.take_bitpool_change();
         self.inner.take_voice_change();
         self.inner.take_voice_events();
@@ -2786,6 +3642,7 @@ impl Service {
             *devices = vec![req.device];
             devices.extend(req.le.iter().flat_map(|le| le.extra_devices.iter().copied()));
         }
+        self.inner.drop_own_outputs();
         self.inner.turned_off.store(false, Ordering::Release);
         self.inner.stop.store(false, Ordering::Release);
         self.inner.running.store(true, Ordering::Release);
@@ -2899,6 +3756,44 @@ impl Service {
         match self.host() {
             Some(h) if self.is_running() => Ok(h),
             _ => self.inner.ensure_host(),
+        }
+    }
+
+    /// A stack runs, or an adapter is there to start one on (USB adapters
+    /// come some seconds after Windows starts)
+    pub fn adapter_available(&self) -> bool {
+        self.host().is_some()
+            || self.inner.opts.hci_tcp.is_some()
+            || crate::adapter::free_winusb_present(&self.inner.adapter_to_open(), self.inner.adapter_filter())
+    }
+
+    /// Starts the stack while nothing streams or scans, so that saved
+    /// headphones that are turned on find the PC and connect to it
+    /// ([`ServiceEvent::DeviceBack`]). Nothing is sent to any device. Only
+    /// with reconnecting on: without it the adapter stays released.
+    pub fn listen_while_idle(&self) -> IdleListen {
+        if !self.inner.auto_reconnect() || self.inner.power.suspending() || self.is_running() || self.is_scanning() {
+            return IdleListen::NotNow;
+        }
+        if self.host().is_some() {
+            return IdleListen::Listening;
+        }
+        if self.inner.opts.hci_tcp.is_none()
+            && !crate::adapter::free_winusb_present(&self.inner.adapter_to_open(), self.inner.adapter_filter())
+        {
+            return IdleListen::NoAdapter;
+        }
+        // A start or a stop that is under way starts the stack itself
+        if self.control.try_lock().is_err() {
+            return IdleListen::NotNow;
+        }
+        tracing::info!("idle: starting BTstack for saved headphones that connect by themselves");
+        match self.inner.ensure_host() {
+            Ok(_) => IdleListen::Listening,
+            Err(m) => {
+                tracing::info!("idle: BTstack did not start: {}", m.english());
+                IdleListen::NoAdapter
+            }
         }
     }
 
@@ -3018,6 +3913,8 @@ impl Service {
             on_found(&list);
         });
         let mut list: Vec<ScannedDevice> = classic.iter().map(ScannedDevice::classic).collect();
+        *self.inner.scan_classic.lock().unwrap_or_else(|e| e.into_inner()) =
+            list.iter().filter(|d| !d.name.trim().is_empty()).map(|d| (d.address.clone(), d.name.clone())).collect();
         for d in &list {
             tracing::debug!(
                 "scan: {} \"{}\" rssi {} class {:06x} audio {}",
@@ -3157,6 +4054,8 @@ impl Service {
     /// Stops streaming and the stack (the adapter is released)
     pub fn shutdown(&self) {
         self.inner.hid.hold();
+        // The A2DP sink tool's own process ends with the core
+        self.inner.sink.stop();
         self.stop_streaming();
         self.inner.shutdown_host();
     }
@@ -3168,6 +4067,7 @@ impl Service {
 
 impl Drop for Service {
     fn drop(&mut self) {
+        self.inner.pc_link.stop();
         self.shutdown();
     }
 }
@@ -3177,6 +4077,10 @@ impl Drop for Service {
 /// headphones were turned off
 fn reconnect_after_restart(stopping: bool, turned_off: bool, last: Option<StreamRequest>) -> Option<StreamRequest> {
     last.filter(|_| !stopping && !turned_off)
+}
+
+fn should_emit_device_back(auto_reconnect: bool, running: bool, scanning: bool) -> bool {
+    auto_reconnect && !running && !scanning
 }
 
 /// Marks a scan while it runs (also when it returns early)
@@ -3204,6 +4108,128 @@ fn link_is_fresh(age: Option<Duration>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_adapters_screen_says_what_the_start_would() {
+        let source = |available, optional, rejected: &[&str]| ipc::FirmwareSource {
+            available,
+            optional,
+            rejected_in_folder: rejected.iter().map(|s| s.to_string()).collect(),
+            ..ipc::FirmwareSource::default()
+        };
+        let remedy = |folder_family, s: &ipc::FirmwareSource, installed| {
+            preflight_remedy("MediaTek", folder_family, s, installed).map(|m| (m.key, m.args))
+        };
+        let mediatek = || vec!["MediaTek".to_string()];
+        // There, or not needed: nothing to do
+        assert_eq!(remedy(false, &source(true, false, &[]), None), None);
+        assert_eq!(remedy(false, &source(false, true, &[]), None), None);
+        // A broken folder file the loader would fail on
+        assert_eq!(
+            remedy(false, &source(false, false, &["x.bin"]), Some(true)),
+            Some(("error.firmware_invalid", vec!["x.bin".to_string()]))
+        );
+        // The driver: by what the driver facts tell, as the start error
+        assert_eq!(
+            remedy(false, &source(false, false, &[]), Some(false)),
+            Some(("error.firmware_driver_missing", mediatek()))
+        );
+        assert_eq!(
+            remedy(false, &source(false, false, &[]), Some(true)),
+            Some(("error.firmware_not_in_driver", mediatek()))
+        );
+        let start = start_failure_message(
+            InitFailure::FirmwareMissing,
+            Some(bt_host::FirmwareFailure::Missing {
+                vendor: "MediaTek".into(),
+                files: vec![],
+                folder: false,
+                driver_installed: Some(true),
+            }),
+        );
+        assert_eq!(remedy(false, &source(false, false, &[]), Some(true)), Some((start.key, start.args)));
+        // Intel's files: the screen names them itself
+        assert_eq!(remedy(true, &source(false, false, &[]), None), None);
+    }
+
+    #[test]
+    fn each_start_failure_takes_one_path() {
+        use bt_host::FirmwareFailure;
+        let missing = || {
+            Some(FirmwareFailure::Missing {
+                vendor: "MediaTek".into(),
+                files: vec![],
+                folder: false,
+                driver_installed: None,
+            })
+        };
+        let in_use = || Some(Msg::new("error.adapter_in_use"));
+        // An adapter that did not open: its state, else the general advice
+        assert_eq!(start_error(InitFailure::Failed, None, in_use).key, "error.adapter_in_use");
+        assert_eq!(start_error(InitFailure::Failed, None, || None).key, "error.btstack_init");
+        // ... even with a firmware failure left from an earlier start
+        assert_eq!(start_error(InitFailure::Failed, missing(), in_use).key, "error.adapter_in_use");
+        assert_eq!(start_error(InitFailure::Failed, missing(), || None).key, "error.btstack_init");
+        // A loader's failure: its own remedy, the adapter's state is not
+        // asked (an open failure left from an earlier start says nothing)
+        let asked = std::cell::Cell::new(false);
+        let diagnose = || {
+            asked.set(true);
+            in_use()
+        };
+        assert_eq!(start_error(InitFailure::FirmwareMissing, missing(), diagnose).key, "error.firmware_driver_missing");
+        assert!(!asked.get());
+        for last in [InitFailure::FirmwareFailed, InitFailure::NoAnswer, InitFailure::NeedsReplug] {
+            assert_ne!(start_error(last, None, in_use).key, "error.adapter_in_use", "{last:?}");
+        }
+        assert_eq!(start_error(InitFailure::FirmwareFailed, None, in_use).key, "error.firmware_load_failed");
+        // Whichever path: the adapter's state shows it as the stack's
+        for key in ["error.btstack_init", "error.adapter_in_use", "error.firmware_not_in_driver"] {
+            assert!(is_start_error(key), "{key}");
+        }
+        assert!(!is_start_error("error.connect_no_answer"));
+    }
+
+    #[test]
+    fn a_firmware_failure_names_its_remedy() {
+        use bt_host::FirmwareFailure;
+        let msg = |last, f| {
+            let m = start_failure_message(last, f);
+            (m.key, m.args)
+        };
+        let missing = |folder, driver_installed| FirmwareFailure::Missing {
+            vendor: "MediaTek".into(),
+            files: vec!["a.sfi".into(), "a.ddc".into()],
+            folder,
+            driver_installed,
+        };
+        assert_eq!(
+            msg(InitFailure::FirmwareMissing, Some(missing(true, None))),
+            ("error.firmware_missing", vec!["a.sfi, a.ddc".to_string()])
+        );
+        // The vendor's driver: install it, or (installed) get a version
+        // with this adapter's firmware; unknown counts as not installed
+        for installed in [None, Some(false)] {
+            assert_eq!(
+                msg(InitFailure::FirmwareMissing, Some(missing(false, installed))),
+                ("error.firmware_driver_missing", vec!["MediaTek".to_string()])
+            );
+        }
+        assert_eq!(
+            msg(InitFailure::FirmwareMissing, Some(missing(false, Some(true)))),
+            ("error.firmware_not_in_driver", vec!["MediaTek".to_string()])
+        );
+        let invalid = FirmwareFailure::Invalid { vendor: "Qualcomm".into(), file: "x.dfu".into() };
+        assert_eq!(
+            msg(InitFailure::FirmwareMissing, Some(invalid)),
+            ("error.firmware_invalid", vec!["x.dfu".to_string()])
+        );
+        let stopped = FirmwareFailure::Download { vendor: "MediaTek".into(), step: "download".into() };
+        assert_eq!(msg(InitFailure::FirmwareFailed, Some(stopped)).0, "error.firmware_load_failed");
+        assert_eq!(msg(InitFailure::NeedsReplug, None).0, "error.btstack_no_answer");
+        assert_eq!(msg(InitFailure::Failed, None).0, "error.btstack_init");
+        assert_eq!(msg(InitFailure::FirmwareMissing, None).0, "error.btstack_init");
+    }
 
     #[test]
     fn one_thread_at_a_time_changes_the_saved_settings() {
@@ -3308,6 +4334,39 @@ mod tests {
         };
         let (tx, _rx) = std::sync::mpsc::channel();
         Service::new(opts, tx)
+    }
+
+    #[test]
+    fn more_headphones_refuses_the_running_streams_own_headphones() {
+        let s = service();
+        let (own, other) = ([0x11; 6], [0x22; 6]);
+        *s.inner.session_devices.lock().unwrap() = vec![own];
+        s.inner.running.store(true, Ordering::Release);
+        assert_eq!(s.outputs_add(own, String::new()), Err(OUTPUT_IS_STREAM));
+        assert_eq!(s.outputs_add(other, String::new()), Ok(()));
+        // No session running: added, to play beside the next stream to another device
+        s.inner.running.store(false, Ordering::Release);
+        assert_eq!(s.outputs_add(own, String::new()), Ok(()));
+        let added: Vec<[u8; 6]> = s.outputs_status().iter().map(|o| o.addr).collect();
+        assert_eq!(added, [other, own]);
+    }
+
+    #[test]
+    fn a_headphone_added_leaves_the_list_when_a_session_starts_on_it() {
+        let s = service();
+        let (own, member, other) = ([0x11; 6], [0x12; 6], [0x22; 6]);
+        for addr in [own, member, other] {
+            assert_eq!(s.outputs_add(addr, String::new()), Ok(()));
+        }
+        // The session's device and the other member of its LE Audio set
+        *s.inner.session_devices.lock().unwrap() = vec![own, member];
+        s.inner.drop_own_outputs();
+        let added = |s: &Service| s.outputs_status().iter().map(|o| o.addr).collect::<Vec<_>>();
+        assert_eq!(added(&s), [other]);
+        // Another session: the one left stays, the dropped ones do not come back
+        *s.inner.session_devices.lock().unwrap() = vec![[0x33; 6]];
+        s.inner.drop_own_outputs();
+        assert_eq!(added(&s), [other]);
     }
 
     #[test]
@@ -3427,11 +4486,11 @@ mod tests {
     #[test]
     fn mic_processing_applies_now_and_stays_with_the_request() {
         let s = service();
-        let p = ipc::MicProcessing { enabled: true, gain_db: 9, suppression: 50, gate_db: -50 };
+        let p = ipc::MicProcessing { enabled: true, gain_db: 9, suppression: 50, gate_db: -50, compressor: 40 };
         // Nothing runs: the next microphone takes it
         s.set_mic_processing(p);
         let got = s.inner.mic_dsp.get();
-        assert_eq!((got.gain_db, got.suppression, got.gate_db), (9.0, 0.5, -50.0));
+        assert_eq!((got.gain_db, got.suppression, got.gate_db, got.compressor), (9.0, 0.5, -50.0, 0.4));
         *s.last_request.lock().unwrap() = Some(request());
         s.set_mic_processing(ipc::MicProcessing::default());
         assert!(!s.inner.mic_dsp.get().is_active());
@@ -3616,6 +4675,99 @@ mod tests {
         assert_eq!(s.inner.take_broadcast_change(), Some(b("24_2_2")));
         let now = s.last_request.lock().unwrap().as_ref().and_then(|r| r.le.clone()).and_then(|l| l.preset);
         assert_eq!(now.as_deref(), Some("24_2_2"));
+    }
+
+    #[test]
+    fn game_mode_takes_its_settings_while_it_plays() {
+        let s = service();
+        let details = |preset: &str| crate::le_stream::LeStreamDetails {
+            preset: preset.into(),
+            frame_us: 6250,
+            octets: 108,
+            cis: 2,
+            devices: 1,
+            low_latency: false,
+            summary: String::new(),
+            presentation_delay_us: 13_000,
+            codec_delay_us: 0,
+        };
+        let le = bt_host::LeRequest { preferred_preset: Some("game_48".into()), ..Default::default() };
+        *s.last_request.lock().unwrap() = Some(StreamRequest { le: Some(le.clone()), ..request() });
+        s.inner.running.store(true, Ordering::Release);
+        s.inner.notify(StreamState::Streaming, Msg::new("status.connected"));
+        s.inner.set_le_stream(Some(details("game_48_tws")));
+        let with = |ms: u8, debug_mode: bool| {
+            let mut n = s.settings();
+            n.debug_mode = debug_mode;
+            n.dev_debug.le_game_presentation_ms = ms;
+            n
+        };
+        // Only in developer mode do they count
+        s.set_settings(with(40, false));
+        assert_eq!(s.inner.take_le_codec_change(), None);
+        s.set_settings(with(40, true));
+        assert_eq!(s.inner.take_le_codec_change(), Some(le));
+        // Saved again as they are
+        s.set_settings(with(40, true));
+        assert_eq!(s.inner.take_le_codec_change(), None);
+        // LC3 plays: from the next Game Mode stream
+        s.inner.set_le_stream(Some(details("48_6_2")));
+        s.set_settings(with(20, true));
+        assert_eq!(s.inner.take_le_codec_change(), None);
+    }
+
+    #[test]
+    fn an_le_stream_takes_another_lc3_choice_on_its_links_only_while_it_streams() {
+        let s = service();
+        let mic = bt_host::LeRequest {
+            headset_mic: HeadsetMic::Auto,
+            mic_output: Some("{cable}".into()),
+            ..Default::default()
+        };
+        let ll =
+            bt_host::LeRequest { low_latency: true, preferred_preset: Some("48_2_gr".into()), ..Default::default() };
+        let details = || crate::le_stream::LeStreamDetails {
+            preset: "48_4_2".into(),
+            frame_us: 10_000,
+            octets: 100,
+            cis: 2,
+            devices: 1,
+            low_latency: false,
+            summary: String::new(),
+            presentation_delay_us: 40_000,
+            codec_delay_us: 12_500,
+        };
+        // No session
+        *s.last_request.lock().unwrap() = Some(StreamRequest { le: Some(mic.clone()), ..request() });
+        assert!(!s.change_le_codec(&ll));
+        // Connecting
+        s.inner.running.store(true, Ordering::Release);
+        s.inner.notify(StreamState::Connecting, Msg::new("status.initializing"));
+        s.inner.set_le_stream(Some(details()));
+        assert!(!s.change_le_codec(&ll));
+        // Streaming, but over classic (LE Audio turned off): no LE session
+        s.inner.notify(StreamState::Streaming, Msg::new("status.connected"));
+        s.inner.set_le_stream(None);
+        assert!(!s.change_le_codec(&ll));
+        // A classic request and a broadcast: neither
+        s.inner.set_le_stream(Some(details()));
+        *s.last_request.lock().unwrap() = Some(request());
+        assert!(!s.change_le_codec(&ll));
+        let b = bt_host::LeRequest { broadcast: Some(bt_host::LeBroadcast::default()), ..Default::default() };
+        *s.last_request.lock().unwrap() = Some(StreamRequest { le: Some(b), ..request() });
+        assert!(!s.change_le_codec(&ll));
+        assert_eq!(s.inner.take_le_codec_change(), None);
+        // A start or stop under way
+        *s.last_request.lock().unwrap() = Some(StreamRequest { le: Some(mic.clone()), ..request() });
+        let control = s.control.lock().unwrap();
+        assert!(!s.change_le_codec(&ll));
+        drop(control);
+        // Streaming: the session takes the choice, the microphone stays,
+        // and a Bluetooth restart connects with the new choice
+        assert!(s.change_le_codec(&ll));
+        let want = bt_host::LeRequest { low_latency: true, preferred_preset: Some("48_2_gr".into()), ..mic };
+        assert_eq!(s.inner.take_le_codec_change(), Some(want.clone()));
+        assert_eq!(s.last_request.lock().unwrap().as_ref().and_then(|r| r.le.clone()), Some(want));
     }
 
     #[test]
@@ -4040,6 +5192,20 @@ mod tests {
     }
 
     #[test]
+    fn only_a_private_address_moves_to_an_identity() {
+        let rpa = [0x4A, 0, 0, 0, 0, 1];
+        let public = bt_host::LeAddr { addr: [0x00, 0xA2, 0xD0, 0, 0, 0x80], addr_type: bt_host::LeAddr::PUBLIC };
+        let static_random = bt_host::LeAddr { addr: [0xC1, 0, 0, 0, 0, 2], addr_type: bt_host::LeAddr::RANDOM };
+        let other_rpa = bt_host::LeAddr { addr: [0x5B, 0, 0, 0, 0, 3], addr_type: bt_host::LeAddr::RANDOM };
+        assert!(moves_to_identity(&rpa, &public));
+        assert!(moves_to_identity(&rpa, &static_random));
+        // No identity told (the address it connected with), or saved by it already
+        assert!(!moves_to_identity(&rpa, &other_rpa));
+        assert!(!moves_to_identity(&public.addr, &public));
+        assert!(!moves_to_identity(&static_random.addr, &public));
+    }
+
+    #[test]
     fn a_bonded_device_under_random_addresses_is_listed_by_its_identity() {
         let identity = bt_host::LeAddr { addr: bt_host::parse_addr("00:A2:D0:00:00:12").unwrap(), addr_type: 0 };
         let rpa = |a| LeScanResult { identity: Some(identity), ..le(a, "", None) };
@@ -4093,5 +5259,47 @@ mod tests {
         assert!(p.suspending());
         p.end_suspend();
         assert!(!p.suspending() && !p.stale());
+    }
+
+    #[test]
+    fn device_connected_while_idle_only_notifies_when_idle_and_auto_reconnect() {
+        let dir = std::env::temp_dir().join(format!("bluecaster-device-back-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let opts = ServiceOptions {
+            config_dir: dir.clone(),
+            hci_tcp: None,
+            capture: bt_host::HciCapture::new(),
+            afh: None,
+            usb: Default::default(),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let s = Service::new(opts, tx);
+        let addr = [0xC8, 0x7B, 0x23, 0x4C, 0x3E, 0x82];
+
+        // Active stream or scan ignores incoming idle-connect notifications
+        s.inner.running.store(true, Ordering::Release);
+        s.inner.on_device_connected(addr);
+        assert!(rx.try_recv().is_err());
+
+        s.inner.running.store(false, Ordering::Release);
+        s.inner.scanning.store(true, Ordering::Release);
+        s.inner.on_device_connected(addr);
+        assert!(rx.try_recv().is_err());
+
+        // Auto-reconnect disabled suppresses idle notifications
+        s.inner.scanning.store(false, Ordering::Release);
+        let mut settings = s.settings();
+        settings.auto_reconnect = false;
+        s.set_settings(settings);
+        s.inner.on_device_connected(addr);
+        assert!(rx.try_recv().is_err());
+
+        // Idle + auto_reconnect emits DeviceBack
+        let mut settings = s.settings();
+        settings.auto_reconnect = true;
+        s.set_settings(settings);
+        s.inner.on_device_connected(addr);
+        assert_eq!(rx.try_recv().unwrap(), ServiceEvent::DeviceBack(addr));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

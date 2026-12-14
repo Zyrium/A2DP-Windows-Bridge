@@ -231,6 +231,7 @@ const SBC_ALLOC_LOUDNESS: u8 = 0x01;
 /// so a sink taking up to 39 (Moto buds+, issue #86) streams XQ at 39.
 pub const SBC_XQ_MIN_MAX_BITPOOL: u8 = 29;
 /// The local SBC SEP's largest bitpool
+#[cfg(test)]
 const SBC_MAX_BITPOOL: u8 = 53;
 
 /// A remote SEP's SBC capabilities (the bitmaps of BTstack's
@@ -559,6 +560,109 @@ pub fn local_endpoints() -> Vec<LocalEndpoint> {
     }
     if CodecKind::Ssc.available() {
         eps.push(vendor(CodecKind::Ssc, SSC_VENDOR_ID, SSC_CODEC_ID, SSC_INFO_LEN, &[SSC_CAPS], &[SSC_CONFIG_DEFAULT]));
+    }
+    eps
+}
+
+/// The codecs the A2DP sink tool decodes (developer mode): one sink
+/// endpoint each. SBC also takes SBC XQ. Not LDAC, LHDC V5 or aptX
+/// Adaptive: there is no decoder for them.
+pub const SINK_CODECS: [CodecKind; 9] = [
+    CodecKind::Sbc,
+    CodecKind::Aac,
+    CodecKind::Aptx,
+    CodecKind::AptxHd,
+    CodecKind::AptxLl,
+    CodecKind::FastStream,
+    CodecKind::Opus,
+    CodecKind::Opus05,
+    CodecKind::Ssc,
+];
+
+/// The codecs the A2DP sink tool offers unless chosen otherwise: all of
+/// [`SINK_CODECS`] but Google's Opus. A Pixel 6 switched between Opus and
+/// aptX HD at every start of playback for minutes, and nothing played.
+pub fn sink_default_codecs() -> Vec<CodecKind> {
+    SINK_CODECS.into_iter().filter(|&k| k != CodecKind::Opus).collect()
+}
+
+/// The sink tool's codecs from codec keys ([`CodecKind::key`]): those of
+/// [`SINK_CODECS`] named, in that list's order, and SBC always (A2DP's
+/// mandatory codec). Err: a key that is not one of [`SINK_CODECS`].
+pub fn sink_codecs_from_keys<S: AsRef<str>>(keys: &[S]) -> Result<Vec<CodecKind>, String> {
+    let mut named = Vec::new();
+    for key in keys {
+        let key = key.as_ref().trim();
+        if key.is_empty() {
+            continue;
+        }
+        match CodecKind::from_key(key).filter(|k| SINK_CODECS.contains(k)) {
+            Some(k) => named.push(k),
+            None => return Err(key.to_string()),
+        }
+    }
+    Ok(sink_codecs(&named))
+}
+
+/// `chosen` as the sink tool offers it: in [`SINK_CODECS`]'s order, without
+/// repeats or codecs it does not decode, SBC always
+pub fn sink_codecs(chosen: &[CodecKind]) -> Vec<CodecKind> {
+    SINK_CODECS.into_iter().filter(|k| *k == CodecKind::Sbc || chosen.contains(k)).collect()
+}
+
+/// The A2DP sink tool's endpoints: what a source may configure for each
+/// of [`SINK_CODECS`] built in. `config` is empty: a sink endpoint takes
+/// the source's configuration.
+pub fn sink_endpoints() -> Vec<LocalEndpoint> {
+    let vendor = |kind: CodecKind, vid: u32, cid: u16, len: usize, caps_tail: &[u8]| {
+        let mut caps = vendor_header(vid, cid);
+        caps.extend_from_slice(caps_tail);
+        caps.resize(len, 0);
+        LocalEndpoint { kind, codec_type: CODEC_TYPE_VENDOR, caps, config: Vec::new() }
+    };
+    // Every rate, channel mode, block length, subband count and allocation;
+    // bitpool 2..250 (SBC XQ sends dual channel at high bitpools)
+    let mut eps = vec![LocalEndpoint {
+        kind: CodecKind::Sbc,
+        codec_type: CODEC_TYPE_SBC,
+        caps: vec![0xFF, 0xFF, 2, 250],
+        config: Vec::new(),
+    }];
+    if CodecKind::Aac.available() {
+        // MPEG-2 and MPEG-4 AAC-LC; 8 to 48 kHz (byte 1 0xFF, byte 2 0x80),
+        // mono or stereo (0x0C), VBR, 320 kbps
+        eps.push(LocalEndpoint {
+            kind: CodecKind::Aac,
+            codec_type: CODEC_TYPE_AAC,
+            caps: vec![0xC0, 0xFF, 0x8C, 0x84, 0xE2, 0x00],
+            config: Vec::new(),
+        });
+    }
+    if CodecKind::Aptx.available() {
+        eps.push(vendor(CodecKind::Aptx, APTX_VENDOR_ID, APTX_CODEC_ID, 7, &[APTX_CAPS_ALL]));
+        eps.push(vendor(CodecKind::AptxHd, APTXHD_VENDOR_ID, APTXHD_CODEC_ID, APTXHD_INFO_LEN, &[APTX_CAPS_ALL]));
+        eps.push(vendor(CodecKind::AptxLl, APTXLL_VENDOR_ID, APTXLL_CODEC_ID, APTXLL_INFO_LEN, &[APTX_CAPS_ALL]));
+    }
+    eps.push(vendor(
+        CodecKind::FastStream,
+        FASTSTREAM_VENDOR_ID,
+        FASTSTREAM_CODEC_ID,
+        FASTSTREAM_INFO_LEN,
+        &[FASTSTREAM_DIRECTION_SINK, FASTSTREAM_SINK_44100 | FASTSTREAM_SINK_48000],
+    ));
+    if CodecKind::Opus.available() {
+        eps.push(vendor(CodecKind::Opus, OPUS_VENDOR_ID, OPUS_CODEC_ID, OPUS_INFO_LEN, &[OPUS_CAPS]));
+        let frames = OPUS05_FRAME_10MS | OPUS05_FRAME_20MS;
+        eps.push(vendor(
+            CodecKind::Opus05,
+            OPUS05_VENDOR_ID,
+            OPUS05_CODEC_ID,
+            OPUS05_INFO_LEN,
+            &opus05_direction(2, 0, OPUS05_LOCATION_STEREO, frames, 0),
+        ));
+    }
+    if CodecKind::Ssc.available() {
+        eps.push(vendor(CodecKind::Ssc, SSC_VENDOR_ID, SSC_CODEC_ID, SSC_INFO_LEN, &[SSC_CAPS]));
     }
     eps
 }
@@ -1477,12 +1581,9 @@ impl RemoteCaps {
                 // bitpool of the rate, within the sink's range; the encoder's
                 // bitpool (by quality) is never above it.
                 // Its settings not held to the sink's list: up to 53 as SBC
-                // (issue #86)
-                let cap = if kind == CodecKind::SbcXq && !self.sbc_unlisted {
-                    sbc::xq_max_bitpool(sample_rate)
-                } else {
-                    SBC_MAX_BITPOOL
-                };
+                // (issue #86), above 53 up to 250 when the profile asks for
+                // it (issue #839)
+                let cap = sbc::config_max_bitpool(kind, sample_rate, self.sbc_unlisted, sbc.max_bitpool);
                 // The profile's minimum bitpool, when set, raises the
                 // minimum within that range (the encoder never goes below it)
                 let (min_bitpool, max_bitpool) = self.sbc_bitpool_range(cap);
@@ -2450,6 +2551,7 @@ mod tests {
             allocation: Some(Allocation::Snr),
             channel_mode: Some(ChannelMode::Stereo),
             min_bitpool: 0,
+            max_bitpool: 0,
         };
         let c = caps.configuration_with(CodecKind::Sbc, 44100, 2, 16, Asks::default(), wanted).unwrap();
         assert_eq!(
@@ -2512,6 +2614,7 @@ mod tests {
             allocation: Some(Allocation::Snr),
             channel_mode: Some(ChannelMode::Stereo),
             min_bitpool: 0,
+            max_bitpool: 0,
         };
         let (p, notes) = caps.sbc_params(CodecKind::Sbc, wanted);
         assert!(p.is_default(), "{p:?}");
@@ -2780,6 +2883,41 @@ mod tests {
         assert_eq!(ep.config, vec![0xE0, 0, 0, 0, 0x01, 0x00, 0x92]);
         // BTstack's static endpoint pool (MAX_NR_AVDTP_STREAM_ENDPOINTS)
         assert!(eps.len() <= 12);
+    }
+
+    #[test]
+    fn sink_endpoints_fit_beside_the_source_and_have_decoders_only() {
+        let sinks = sink_endpoints();
+        // MAX_NR_AVDTP_STREAM_ENDPOINTS: 12 source slots, then the sink's
+        assert!(local_endpoints().len() <= 12 && sinks.len() <= 9);
+        for ep in &sinks {
+            assert!(SINK_CODECS.contains(&ep.kind), "{}", ep.kind);
+            assert!(ep.caps.len() <= 40 && ep.config.is_empty());
+        }
+        for kind in [CodecKind::Ldac, CodecKind::LhdcV5, CodecKind::AptxAdaptive, CodecKind::SbcXq] {
+            assert!(!sinks.iter().any(|e| e.kind == kind), "{kind}");
+        }
+        let sbc = &sinks[0];
+        assert_eq!((sbc.kind, sbc.caps.as_slice()), (CodecKind::Sbc, &[0xFF, 0xFF, 2, 250][..]));
+    }
+
+    #[test]
+    fn the_sink_tool_offers_all_but_googles_opus_by_default_and_sbc_always() {
+        let default = sink_default_codecs();
+        assert!(!default.contains(&CodecKind::Opus));
+        assert!(default.contains(&CodecKind::Opus05) && default.contains(&CodecKind::Sbc));
+        assert_eq!(default.len(), SINK_CODECS.len() - 1);
+        // Keys in any order and case, repeats: SINK_CODECS' order, SBC added
+        assert_eq!(
+            sink_codecs_from_keys(&["aptxhd", "OPUS", " aac ", "aptxhd", ""]).unwrap(),
+            vec![CodecKind::Sbc, CodecKind::Aac, CodecKind::AptxHd, CodecKind::Opus]
+        );
+        assert_eq!(sink_codecs_from_keys::<&str>(&[]).unwrap(), vec![CodecKind::Sbc]);
+        // Not a codec the tool decodes, or none at all
+        assert_eq!(sink_codecs_from_keys(&["sbc", "ldac"]), Err("ldac".to_string()));
+        assert_eq!(sink_codecs_from_keys(&["sbcxq"]), Err("sbcxq".to_string()));
+        assert_eq!(sink_codecs_from_keys(&["mp3"]), Err("mp3".to_string()));
+        assert_eq!(sink_codecs(&[CodecKind::Ldac, CodecKind::Ssc]), vec![CodecKind::Sbc, CodecKind::Ssc]);
     }
 
     /// PipeWire's opus_05 sink SEP (codec_fill_caps): stereo at front left +

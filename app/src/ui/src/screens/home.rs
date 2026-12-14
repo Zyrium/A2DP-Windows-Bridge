@@ -17,6 +17,7 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::Mutex;
 
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -39,8 +40,8 @@ use crate::screens::codecs::{choose_codec, choose_quality, settle, settling};
 use crate::theme::{self, ActivePalette as _};
 use crate::ui::stream::{
     CodecBadge, LinkSparkline, OnError, QualityIndicator, VolumeControl, adapter_hung, battery_level, bud_batteries,
-    codec_badge, connect_button, dot, error_panel, firmware_download, firmware_folder_button, mic_row, noise_row,
-    ring_sized, state_colors, tip, v1_running,
+    codec_badge, connect_button, dot, error_panel, firmware_download, firmware_folder_button, low_latency_row, mic_row,
+    quality_now, ring_sized, state_colors, tip, v1_running,
 };
 use crate::ui::{self, BannerKind, ButtonKind, IconName, icon};
 
@@ -150,6 +151,30 @@ fn other_radio(snap: &Snapshot, cx: &App) -> Option<AnyElement> {
     )
 }
 
+/// A 2.4 GHz receiver shares the adapter's USB hub and the link drops
+/// packets (issue #252): said once it happened, until dismissed, which
+/// holds for good (crate::ui_state), or the adapter moved
+fn receiver_near(cx: &App) -> Option<AnyElement> {
+    if crate::ui_state::receiver_hint_dismissed() {
+        return None;
+    }
+    let dismiss: OnDismiss = Box::new(|_, _, cx| {
+        crate::ui_state::set_receiver_hint_dismissed();
+        cx.refresh_windows();
+    });
+    Some(
+        ui::banner(
+            BannerKind::Warn,
+            None,
+            Some(div().child(t("ui.home.receiver_near")).into_any_element()),
+            None,
+            Some(("receiver-near-dismiss".into(), dismiss)),
+            cx,
+        )
+        .into_any_element(),
+    )
+}
+
 pub struct Home {
     core: Entity<Core>,
     /// A failed request (Connect) until the state moves on
@@ -157,6 +182,9 @@ pub struct Home {
     /// What clears it: the stream's state, the adapters' drivers
     req_error_key: (StreamState, String),
     hi_res: HiResBar,
+    /// The link dropped packets near a 2.4 GHz receiver in this session:
+    /// the hint stays while the receiver does ([`receiver_near`])
+    receiver_hint: bool,
     /// A card per device, by key: a device keeps its card (its volume, its
     /// link quality) across updates
     cards: Vec<Entity<DeviceCard>>,
@@ -179,8 +207,14 @@ impl Home {
             cx.notify();
         })
         .detach();
-        let mut this =
-            Home { core: core.clone(), req_error: None, req_error_key, hi_res: HiResBar::default(), cards: Vec::new() };
+        let mut this = Home {
+            core: core.clone(),
+            req_error: None,
+            req_error_key,
+            hi_res: HiResBar::default(),
+            receiver_hint: false,
+            cards: Vec::new(),
+        };
         if let Some(snap) = core.read(cx).snap().cloned() {
             this.sync_cards(&snap, window, cx);
         }
@@ -237,7 +271,20 @@ impl Render for Home {
                 cx,
             )
         });
+        // The maker's app may hide the codec chosen: where to turn it on,
+        // while that stream plays
+        let app_hint = model::app_hint_text(&snap).map(|text| {
+            let words = SharedString::from(text);
+            // Named by its words, as it has no title
+            ui::banner(BannerKind::Warn, None, Some(div().child(words.clone()).into_any_element()), None, None, cx)
+                .aria_label(words)
+                .test_support()
+        });
         let entries = audio_entries(&snap);
+        if !self.receiver_hint && model::receiver_hint(&snap, quality_now(cx).as_ref()) {
+            self.receiver_hint = true;
+        }
+        let receiver = (self.receiver_hint && model::receiver_near_adapter(&snap)).then(|| receiver_near(cx)).flatten();
 
         let devices = if entries.is_empty() {
             ui::card(cx)
@@ -308,7 +355,9 @@ impl Render for Home {
             )
             .children(firmware_missing(&snap, cx))
             .children(other_radio(&snap, cx))
+            .children(receiver)
             .children(hi_res)
+            .children(app_hint)
             .child(devices)
             .into_any_element()
     }
@@ -426,6 +475,10 @@ fn connect_entry(press: CardPress, entry: &AudioEntry, cx: &App) -> Task<Result<
             cx.spawn(async move |_: &mut AsyncApp| task.await.map(|_| ()))
         }
         CardPress::Start(profile) => start(profile, cx),
+        CardPress::Remove(address) => {
+            let task = app::request::<serde_json::Value>(Method::OutputsRemove { address }, cx);
+            cx.spawn(async move |_: &mut AsyncApp| task.await.map(|_| ()))
+        }
         CardPress::StartAuto => {
             let saved = choose_codec(entry, "auto", None, None, false, cx);
             cx.spawn(async move |cx: &mut AsyncApp| match saved.await {
@@ -472,10 +525,10 @@ impl Render for DeviceCard {
         // noise control: the card's whole width, which the column beside
         // the ring did not leave them (#595)
         let buds = card.battery.then(|| bud_batteries(&key, stream, cx)).flatten();
-        let noise = card.live.then(|| noise_row(&key, stream, cx)).flatten();
+        let low_latency = card.live.then(|| low_latency_row(&key, stream, cx)).flatten();
         let has_buds = buds.is_some();
-        let earbuds = (has_buds || noise.is_some())
-            .then(|| div().flex().flex_col().gap(theme::S3).min_w_0().children(buds).children(noise));
+        let earbuds = (has_buds || low_latency.is_some())
+            .then(|| div().flex().flex_col().gap(theme::S3).min_w_0().children(buds).children(low_latency));
         // The device, battery and state, the codec; the sidebar shows the same
         let name_size = px(22.);
         let name = div()
@@ -529,6 +582,8 @@ impl Render for DeviceCard {
                         aside: bitrate_picker(&entry, cx),
                         stretch: true,
                         lead: Some(crate::ui::media_eq::eq_chip(&entry, cx)),
+                        // Home says the maker's app hint over the cards
+                        hint_shown: model::app_hint_text(&snap).is_some(),
                         ..CodecBadge::default()
                     },
                     cx,
@@ -536,6 +591,7 @@ impl Render for DeviceCard {
             })
             .flatten();
         let mic = card.live.then(|| mic_row(&entry, cx)).flatten();
+        let chips = if card.live { crate::ui::quick_chips::quick_chips(&entry, cx) } else { Vec::new() };
         // The application it captures is not playing yet, or another app
         // holds the device exclusively (the source is chosen on Audio
         // Devices)
@@ -551,6 +607,10 @@ impl Render for DeviceCard {
                 .child(div().flex_none().child(icon(IconName::Warning).small()))
                 .child(div().min_w_0().truncate().child(w.clone()))
         });
+        // More headphones (developer mode): an added headphone's codec, and
+        // on the stream's card where the audio also goes
+        let added_codec = card.added_codec.clone().map(|c| div().min_w_0().text_color(p.text_2).child(c));
+        let also_on = card.also_on.clone().map(|a| div().min_w_0().text_color(p.text_2).child(a));
         let info = div()
             .flex()
             .flex_col()
@@ -559,7 +619,9 @@ impl Render for DeviceCard {
             .gap(theme::S2)
             .child(name)
             .child(state_line)
+            .children(added_codec)
             .children(codec)
+            .children(also_on)
             // Under the codec's details, the card's gap between the EQ and
             // microphone buttons
             .children(mic)
@@ -576,7 +638,14 @@ impl Render for DeviceCard {
                 .child(div().flex_1().min_w_0().child(spark.clone()))
         });
 
-        let button = connect_button(SharedString::from(format!("connect-{key}")), card.state, card.running, true)
+        let button = if card.added {
+            ui::button(SharedString::from(format!("connect-{key}")), card.label.clone(), ButtonKind::Default)
+                .icon(icon(IconName::PlugDisconnected))
+                .w_full()
+        } else {
+            connect_button(SharedString::from(format!("connect-{key}")), card.state, card.running, true)
+        };
+        let button = button
             .h(px(36.))
             .rounded(theme::RADIUS)
             .text_size(theme::FS_BODY)
@@ -592,7 +661,30 @@ impl Render for DeviceCard {
             .gap(theme::S2)
             .min_w_0()
             .child(measure)
-            .child(div().flex().items_center().gap(theme::S3).min_w_0().child(ring).child(info))
+            // The ring at the top, the headphones' quick buttons under it,
+            // beside the codec's line
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(theme::S3)
+                    .min_w_0()
+                    .child(div().flex_none().flex().flex_col().items_center().gap(theme::S3).child(ring).when(
+                        !chips.is_empty(),
+                        |d| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .justify_center()
+                                    .gap(theme::S2)
+                                    .w(px(if narrow { 64. } else { 88. }))
+                                    .children(chips),
+                            )
+                        },
+                    ))
+                    .child(info),
+            )
             .children(earbuds)
             .child(self.volume.clone())
             .children(link)
@@ -692,12 +784,16 @@ fn le_codec_picker(entry: &AudioEntry, cx: &App) -> AnyElement {
     let value = ui_model::le_presets::card_of(&shown);
     let label = |id: &str| match id {
         "lc3_ll" => t("codec.lc3_ll"),
+        "game" => t("codec.le_game"),
         _ => t("ui.codec.lc3"),
     };
     let off = ui_model::profile::device_modes(&snap.settings, &entry.address).codecs_off;
     let choices = model::LE_CHOICES
         .iter()
-        .filter(|id| *id == &value || !off.iter().any(|o| o == *id))
+        .filter(|id| {
+            *id == &value
+                || (!off.iter().any(|o| o == *id) && ui_model::le_presets::card_offered(&snap.settings, id, value))
+        })
         .map(|id| ui::Choice::new(*id, label(id)))
         .collect();
     let busy = codec_saving(&entry.key, None) || settling(cx);
@@ -757,7 +853,11 @@ fn dual_codec_picker(entry: &AudioEntry, dual: model::DualPicker, cx: &App) -> A
         .map(|id| ui::Choice::new(Some(id.clone()), t(codec_spec(id).label)).group(classic_group.clone()))
         .collect();
     choices.extend(dual.le_choices.iter().map(|id| {
-        let label = if id == "lc3_ll" { "codec.lc3_ll" } else { "ui.codec.lc3" };
+        let label = match id.as_str() {
+            "lc3_ll" => "codec.lc3_ll",
+            "game" => "codec.le_game",
+            _ => "ui.codec.lc3",
+        };
         ui::Choice::new(Some(id.clone()), t(label)).group(le_group.clone())
     }));
     if dual.value.is_none() {
@@ -877,8 +977,6 @@ fn choose(entry: &AudioEntry, id: &str, cx: &mut App) {
     .detach();
 }
 
-/// Bitrate / quality picker shown beside the codec details on Home when the
-/// active codec supports more than one quality level.
 pub fn bitrate_picker(entry: &AudioEntry, cx: &App) -> Option<AnyElement> {
     if entry.le_audio {
         return None;
@@ -946,3 +1044,6 @@ fn pick_quality(entry: &AudioEntry, codec: &str, quality: &str, cx: &mut App) {
     })
     .detach();
 }
+
+#[cfg(test)]
+mod interaction_tests;

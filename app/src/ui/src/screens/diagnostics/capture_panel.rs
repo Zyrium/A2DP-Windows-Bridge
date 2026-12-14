@@ -1,8 +1,9 @@
-//! Audio capture tab: what Windows hands over. The capture rate against the
-//! source's rate, audio lost at capture: dropped because the encoder fell
-//! behind (the PC busy, not the radio) and lost in gaps Windows reports in the
-//! captured audio (its own glitches); where the audio comes from. Per-app
-//! capture counts its gaps without the audio lost in them: the count alone.
+//! Audio capture tab: what Windows hands over. Audio dropped at capture
+//! because the encoder fell behind (the PC busy, not the radio); where the
+//! audio comes from. In developer mode the capture rate against the source's
+//! rate, and the audio lost in gaps Windows reports in the captured audio
+//! (its own glitches). Per-app capture counts its gaps without the audio
+//! lost in them: the count alone.
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{Context, Entity, IntoElement, ParentElement as _, Render, Styled as _, Window, div};
@@ -32,6 +33,7 @@ impl CapturePanel {
 impl Render for CapturePanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let link = Link::read(cx);
+        let developer = link.developer;
         let rate = link.rate;
         let capture_rate = rate_per_second(&link.samples, |t| t.capture_frames);
         let drops: Vec<Option<f64>> = capture_drops_per_sample(&link.samples, rate).into_iter().map(Some).collect();
@@ -39,30 +41,36 @@ impl Render for CapturePanel {
         // The rate the capture should run at (a scale of ±20 % around it)
         let nominal = if link.streaming() { rate as f64 } else { 0.0 };
 
-        let charts = vec![
-            TimeChart::new(
-                "capture-rate",
-                t("ui.diag.capture_rate"),
-                link.times.clone(),
-                vec![ChartSeries::new(capture_rate)],
-                khz_text,
-            )
-            .min(if nominal > 0.0 { nominal * 0.8 } else { 0.0 })
-            .max((nominal > 0.0).then_some(nominal * 1.2))
-            .refs(if nominal > 0.0 { vec![ChartRef { value: nominal, kind: RefKind::Target }] } else { Vec::new() })
-            .format_value(|v, _| format!("{} kHz", fixed(v / 1000.0, 2))),
+        let mut charts = Vec::new();
+        if developer {
+            charts.push(
+                TimeChart::new(
+                    "capture-rate",
+                    t("ui.diag.capture_rate"),
+                    link.times.clone(),
+                    vec![ChartSeries::new(capture_rate)],
+                    khz_text,
+                )
+                .min(if nominal > 0.0 { nominal * 0.8 } else { 0.0 })
+                .max((nominal > 0.0).then_some(nominal * 1.2))
+                .refs(if nominal > 0.0 { vec![ChartRef { value: nominal, kind: RefKind::Target }] } else { Vec::new() })
+                .format_value(|v, _| format!("{} kHz", fixed(v / 1000.0, 2))),
+            );
+        }
+        let mut dropped = vec![ChartSeries::labelled(t("ui.quality.pc_busy"), drops)];
+        if developer {
+            dropped.push(ChartSeries::labelled(t("ui.diag.capture_gaps"), lost));
+        }
+        charts.push(
             TimeChart::new(
                 "capture-dropped",
                 t("quality.capture_dropped"),
                 link.times.clone(),
-                vec![
-                    ChartSeries::labelled(t("ui.quality.pc_busy"), drops),
-                    ChartSeries::labelled(t("ui.diag.capture_gaps"), lost),
-                ],
+                dropped,
                 capture_ms_text,
             )
             .min(0.0),
-        ];
+        );
 
         let snap = app::core(cx).read(cx).snap().cloned();
         let info = link.stream.info.as_ref().filter(|_| link.streaming());
@@ -94,33 +102,37 @@ impl Render for CapturePanel {
                     None => l.capture_dropped.to_string(),
                     Some(ms) => format!("{} ms", fixed(ms, 0)),
                 };
-                vec![
-                    row(
-                        t("quality.capture_dropped"),
-                        format!("{dropped} ({}%)", fixed(l.capture_pct, 2)),
-                        (l.capture_dropped > 0).then_some(Status::Bad),
-                        None,
-                        cx,
-                    ),
-                    row(
+                let mut rows = vec![row(
+                    t("quality.capture_dropped"),
+                    format!("{dropped} ({}%)", fixed(l.capture_pct, 2)),
+                    (l.capture_dropped > 0).then_some(Status::Bad),
+                    None,
+                    cx,
+                )];
+                if developer {
+                    rows.push(row(
                         t("ui.diag.capture_gaps"),
                         gaps_text(l.capture_gaps, l.capture_lost_ms),
                         (l.capture_gaps > 0).then_some(Status::Warn),
                         None,
                         cx,
-                    ),
-                ]
+                    ));
+                }
+                rows
             },
-            vec![
-                row(
+            [
+                Some(row(
                     t("quality.capture_dropped"),
                     last.as_ref().map_or(DASH.to_owned(), |s| s.capture_dropped.to_string()),
                     None,
                     None,
                     cx,
-                ),
-                row(t("ui.diag.capture_gaps"), gaps_fallback, None, None, cx),
-            ],
+                )),
+                developer.then(|| row(t("ui.diag.capture_gaps"), gaps_fallback, None, None, cx)),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
             None,
             cx,
         );

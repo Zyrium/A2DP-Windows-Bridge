@@ -115,7 +115,11 @@ fn snapshot() -> Snapshot {
         hid_checks: Vec::new(),
         hid_rolled_back: None,
         hid_health: None,
+        sink: None,
+        outputs: Vec::new(),
+        pc_link: None,
         service_mode: false,
+        hotkeys_failed: Vec::new(),
     }
 }
 
@@ -607,16 +611,16 @@ fn aptx_adaptive_ll_is_a_card_of_its_own() {
     assert_eq!(ll.abr, None);
 }
 
-// The Bose QC Ultra drops a host-timed stream: in developer mode both aptX
-// Adaptive cards offer source timing (LL's is aptX Adaptive too), each its own
+// The Bose QC Ultra drops a host-timed stream: both aptX Adaptive cards offer
+// source timing (LL's is aptX Adaptive too), each its own
 #[test]
 fn both_aptx_adaptive_cards_offer_source_timing_each_its_own() {
     let mut snap = snapshot();
     let d = device(&snap, EARFUN);
-    // Not outside developer mode, where the core does not use it either
+    // Without developer mode too (issue #671)
     let p = props(&snap, d, None);
-    assert_eq!(settings_view(&open(&snap, EARFUN, "aptxad"), &p).source_timed, None);
-    assert_eq!(settings_view(&open(&snap, EARFUN, "aptxadll"), &p).source_timed, None);
+    assert_eq!(settings_view(&open(&snap, EARFUN, "aptxad"), &p).source_timed, Some(false));
+    assert_eq!(settings_view(&open(&snap, EARFUN, "aptxadll"), &p).source_timed, Some(false));
     snap.settings.developer_mode = true;
     let d = device(&snap, EARFUN);
     let p = props(&snap, d, None);
@@ -818,11 +822,13 @@ fn abr_does_not_carry_between_sbc_sbc_xq_and_ldac() {
 }
 
 #[test]
-fn the_bitpool_range_goes_up_to_sbcs_53_when_not_held_to_the_devices_list() {
+fn the_bitpool_range_goes_up_to_250_when_not_held_to_the_devices_list() {
     // The SBC XQ bitpool range
     assert_eq!(bitpool_range("sbcxq", None, 48000, false), BitpoolRange { min: 2, max: 43 });
-    assert_eq!(bitpool_range("sbcxq", None, 48000, true), BitpoolRange { min: 2, max: 53 });
-    assert_eq!(bitpool_range("sbc", None, 48000, true), BitpoolRange { min: 2, max: 53 });
+    // Not held to the device's list: A2DP's 250 for both (issue #839)
+    assert_eq!(bitpool_range("sbcxq", None, 48000, true), BitpoolRange { min: 2, max: 250 });
+    assert_eq!(bitpool_range("sbc", None, 48000, true), BitpoolRange { min: 2, max: 250 });
+    assert_eq!(bitpool_range("sbc", None, 48000, false), BitpoolRange { min: 2, max: 53 });
     let capped = ipc::SbcDeviceCaps { min_bitpool: 10, max_bitpool: 39, ..xm5_sbc() };
     assert_eq!(bitpool_range("sbc", Some(&capped), 48000, false), BitpoolRange { min: 10, max: 39 });
 }
@@ -869,7 +875,7 @@ fn the_call_link_shows_on_the_device_streaming_only() {
 
 #[test]
 fn le_audio_has_lc3_and_its_low_latency_card_their_rates_the_streams() {
-    assert_eq!(LE_CARDS.map(|c| c.id), ["lc3", "lc3_ll"]);
+    assert_eq!(LE_CARDS.map(|c| c.id), ["lc3", "lc3_ll", "game"]);
     assert_eq!(t(LE_CARDS[1].label), "LC3 LL");
     let info = info("LC3", 124);
     assert_eq!(fixed_values(&LE_CARDS[0], "lc3", Some(&info)), ("48000 Hz".into(), "124 kbps".into()));
@@ -896,8 +902,15 @@ fn codecs_the_user_hid_stay_on_codecs_tagged_with_only_supported_ones_shown() {
 #[test]
 fn le_audio_cards_the_user_hid_stay_tagged() {
     let off = vec!["lc3_ll".to_owned()];
-    let shown = le_cards(&off).iter().map(|(c, h)| (c.id, *h)).collect::<Vec<_>>();
-    assert_eq!(shown, [("lc3", false), ("lc3_ll", true)]);
+    let mut settings = snapshot().settings;
+    let shown =
+        |s: &ipc::Settings, chosen| le_cards(s, &off, chosen).iter().map(|(c, h)| (c.id, *h)).collect::<Vec<_>>();
+    assert_eq!(shown(&settings, "lc3"), [("lc3", false), ("lc3_ll", true)]);
+    // Game Mode's card: with its Developer switch on, or chosen
+    assert_eq!(shown(&settings, "game").len(), 3);
+    settings.developer_mode = true;
+    settings.dev_debug.le_game_mode = true;
+    assert_eq!(shown(&settings, "lc3"), [("lc3", false), ("lc3_ll", true), ("game", false)]);
 }
 
 #[test]
@@ -922,6 +935,17 @@ fn a_device_on_both_sides_shows_the_side_streaming_else_the_one_it_starts_in_cho
     let modes = ipc::DeviceModes { default: "classic".into(), ..Default::default() };
     snap.settings.device_modes.insert(XM5.into(), modes);
     assert!(!le_side_chosen(&snap, XM5));
+}
+
+#[test]
+fn an_adapter_without_le_audio_shows_the_classic_side_chosen() {
+    let mut snap = snapshot();
+    snap.settings.developer_mode = true;
+    snap.settings.le_mode = "both".into();
+    snap.adapter.le_audio = Some(false);
+    assert!(!le_side_chosen(&snap, XM5));
+    snap.adapter.le_audio = Some(true);
+    assert!(le_side_chosen(&snap, XM5));
 }
 
 #[test]

@@ -99,6 +99,14 @@ if(MSVC)
 endif()
 
 add_executable(bluecaster_decode a2dp_decode.cpp le_audio_decode.cpp)
+
+# Game Mode (vendor codec, experimental): its decoder (le_game_codec.h, a
+# port of app/src/crates/le-game-codec), on by default like the app's
+# le-game-codec feature
+option(BLUECASTER_LE_GAME_CODEC "Decode Game Mode (vendor codec, experimental) LE Audio streams" ON)
+if(BLUECASTER_LE_GAME_CODEC)
+    target_compile_definitions(bluecaster_decode PRIVATE BLUECASTER_LE_GAME_CODEC)
+endif()
 target_link_libraries(bluecaster_decode PRIVATE sbc_decoder fdk-aac openaptx lc3 opus ssc_decoder)
 target_include_directories(bluecaster_decode PRIVATE
     ${FDK_AAC_DIR}/cpp/libAACdec/include

@@ -1,0 +1,12 @@
+[package]
+name = "le-game-codec"
+description = "Game Mode (vendor codec, experimental): the joint-stereo game codec of LE Audio gaming dongles, an encoder and a decoder written from observed frames (BlueCaster's le-game-codec feature, on by default)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

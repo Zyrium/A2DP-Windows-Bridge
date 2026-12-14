@@ -49,7 +49,7 @@ Vous passez de la v1 ou de la 2.0.x (A2DP Windows Bridge) à BlueCaster ? Lancez
 Branchez l'adaptateur Bluetooth USB et lancez BlueCaster. L'**Assistant de configuration** vous mène à une première connexion en quatre étapes.
 
 - L'assistant s'ouvre quand il n'y a encore aucun appareil audio, ou aucun adaptateur avec WinUSB.
-- **Configurer plus tard** ignore la suite. **Paramètres > Lancer la configuration** rouvre l'assistant.
+- **Configurer plus tard** ignore la suite. **Paramètres > Avancé > Lancer la configuration** rouvre l'assistant.
 
 ### 1. Choisir l'adaptateur
 
@@ -100,7 +100,7 @@ BlueCaster pilote directement l'adaptateur via WinUSB, le pilote USB générique
 
 1. Ouvrez l'écran **Adaptateur**.
 2. Cliquez sur **Remplacer par le pilote WinUSB** et confirmez la demande d'autorisation administrateur.
-3. La ligne du pilote indique désormais **Pilote WinUSB**.
+3. La ligne du pilote indique désormais **WinUSB**.
 
 Si la ligne du pilote indique **Rebranchez ou redémarrez Windows**, débranchez l'adaptateur et rebranchez-le (pour un adaptateur intégré, redémarrez Windows). D'ici là, la connexion échoue avec `failed to initialize WinUSB (error 50)`.
 

@@ -49,7 +49,7 @@ La desinstalación elimina `%APPDATA%\BlueCaster`, salvo que desactive **Elimina
 Conecte el adaptador Bluetooth USB e inicie BlueCaster. El **Asistente de configuración** le lleva hasta la primera conexión en cuatro pasos.
 
 - El asistente se abre cuando aún no hay ningún dispositivo de audio o ningún adaptador con WinUSB.
-- **Configurar más tarde** omite el resto. **Configuración > Ejecutar la configuración inicial** vuelve a abrir el asistente.
+- **Configurar más tarde** omite el resto. **Configuración > Avanzado > Ejecutar la configuración inicial** vuelve a abrir el asistente.
 
 ### 1. Elegir el adaptador {#1-choose-the-adapter}
 
@@ -100,7 +100,7 @@ BlueCaster controla el adaptador directamente mediante WinUSB, el controlador US
 
 1. Abra la pantalla **Adaptador**.
 2. Haga clic en **Reemplazar por el controlador WinUSB** y confirme la solicitud de permisos de administrador.
-3. La línea del controlador indica ahora **Controlador WinUSB**.
+3. La línea del controlador indica ahora **WinUSB**.
 
 Si la línea del controlador muestra **Reconecte o reinicie Windows**, desconecte el adaptador y vuelva a conectarlo (si es un adaptador integrado, reinicie Windows). Hasta entonces, la conexión falla con `failed to initialize WinUSB (error 50)`.
 

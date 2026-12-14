@@ -26,7 +26,7 @@ La ventana muestra sus dispositivos y permite elegir sus códecs y ajustes. Inic
 {: .note }
 Cerrar la ventana no detiene la transmisión. La ventana es solo una vista de `bluecaster-core.exe`, que sigue ejecutándose en segundo plano (consulte [Bandeja y panel desplegable](#tray)).
 
-### Inicio
+### Inicio {#home}
 
 Inicio muestra una tarjeta por cada dispositivo de audio guardado, con su estado y su batería. La tarjeta del dispositivo conectado añade los controles que necesita mientras escucha.
 
@@ -37,7 +37,14 @@ Inicio muestra una tarjeta por cada dispositivo de audio guardado, con su estado
   - Al elegir un códec se desactiva la selección automática. Puede volver a activarla en Códecs.
   - Si se usa un códec distinto del que eligió, la línea del códec indica brevemente el motivo, p. ej. **aptX Adaptive (Opus no compatible)**. Después queda una marca de advertencia. Pase el puntero por encima de la marca para ver el motivo.
 - **Calidad del enlace**: un pequeño gráfico mientras el dispositivo transmite.
-- **AirPods** (experimental; solo en el modo de desarrollador hasta probarlo con AirPods reales): la batería de cada auricular y del estuche, y **Control de ruido** con los modos que tiene su modelo (**Desactivado**, **Cancelación de ruido**, **Modo Ambiente**, **Adaptativo**). Estos datos aparecen unos segundos después de que empiece la transmisión.
+- **Configuración de los auriculares** (experimental; solo en el modo de desarrollador hasta probarlo con auriculares reales): la configuración de su modelo aparece unos segundos después de que empiece la transmisión.
+  - La batería de cada auricular y del estuche.
+  - Botones bajo el icono de los auriculares (también en la barra lateral y en el panel desplegable de la bandeja):
+    - **Control de ruido**: cada clic pasa al siguiente modo que admite su modelo (**Desactivado**, **Cancelación de ruido**, **Modo Ambiente**, **Adaptativo**), igual que el botón de los auriculares.
+    - **Conexión multipunto** (conectar a dos dispositivos a la vez): activa o desactiva la opción. Algunos auriculares se reinician cuando cambia esta opción. Después, la transmisión se vuelve a conectar automáticamente. El mismo interruptor está en **Otros ajustes**, en Dispositivos de audio.
+  - El ecualizador propio de los auriculares está en el cuadro de diálogo [Ecualizador](#equalizer).
+  - Fabricantes compatibles: Apple (AirPods), Sony, Samsung, Google (Pixel Buds), Bose, Sennheiser, Nothing, Soundcore, Jabra, 1MORE, Edifier, UGREEN, EarFun, SoundPEATS, Moondrop, realme y TOZO. Los datos que se muestran dependen de lo que informe cada modelo.
+  - Cuando otra aplicación de este PC controla los auriculares a través de BlueCaster, esta configuración muestra los valores elegidos en esa aplicación. Para cambiarlos, use esa aplicación. BlueCaster vuelve a tomar el control cuando se cierra esa aplicación.
 - **Errores**: muestran su causa y, cuando existe, un botón que soluciona el problema (**Reemplazar por el controlador WinUSB**, **Reiniciar Bluetooth**, **Reintentar**, ...).
 - **Avisos** encima de las tarjetas, visibles hasta que los cierre: hay otro adaptador Bluetooth activo en Windows, o unos auriculares OPPO han activado Hi-Res (consulte [OPPO Hi-Res](#oppo-hi-res)).
 
@@ -90,6 +97,7 @@ Con la selección automática desactivada, haga clic en una tarjeta para elegir 
 - Los cambios se aplican al instante. Para el códec en uso, el dispositivo se reconecta, salvo con un cambio de **Bitpool**.
 - Cada códec conserva sus propios ajustes. aptX Adaptive y aptX Adaptive LL también los conservan por separado.
 - Solo se ofrece lo que admite el códec y lo que anunció el dispositivo. Desactive **Mostrar solo opciones que admite *dispositivo*** para verlo todo, marcado *(no compatible)*. El dispositivo puede rechazar esas opciones adicionales. Al volver a activar el interruptor, todo lo que el dispositivo no anunció vuelve a Automático.
+  - Con el interruptor desactivado, el bitpool de SBC y SBC XQ llega hasta 250 en lugar de 53. Así puede probar cómo responde el dispositivo a tasas de bits altas. Si una trama SBC no cabe en un paquete multimedia, BlueCaster reduce el bitpool hasta que quepa. Subir el bitpool por encima de 53 puede hacer que el dispositivo se reconecte.
 
 | Ajuste | Códecs | Opciones |
 |:-------|:-------|:---------|
@@ -204,6 +212,7 @@ El botón de micrófono junto a la línea:
 | **Ganancia** | De -12 a +24 dB. Un limitador evita que un micrófono amplificado sature |
 | **Supresión de ruido** | Elimina el ruido de fondo constante, como un ventilador o un zumbido. Añade unos 20 ms de retardo |
 | **Puerta de ruido** | Silencia el micrófono mientras se mantiene por debajo del nivel elegido |
+| **Compresor** | Iguala el volumen de su voz: sube lo que suena bajo y atenúa lo que suena fuerte. Cuanto más alto sea el valor, más fuerte es el efecto |
 
 La prueba de **Micrófono** en **Diagnóstico** graba el micrófono tal como lo oyen las aplicaciones.
 
@@ -243,6 +252,12 @@ Advertencias bajo **Origen de entrada**:
 - Los cambios se aplican mientras el dispositivo transmite, sin reconectar.
 - Para que los realces no saturen, BlueCaster baja el nivel según el realce más alto de la curva. Por eso, al subir una banda se oye más bajo el resto, en lugar de más alta esa banda.
 
+**Ecualizador de los auriculares**, en la parte inferior del cuadro de diálogo, controla el ecualizador propio de los auriculares, con los mismos ajustes preestablecidos y bandas que la aplicación del fabricante. Aparece mientras transmiten unos auriculares compatibles (los fabricantes figuran en [Inicio](#home)).
+
+- La configuración se guarda en los auriculares, así que también se aplica cuando escucha en el teléfono.
+- Elija **Personalizado** para mostrar un control deslizante para cada banda.
+- El ecualizador de BlueCaster y el de los auriculares se suman. Para hacer ajustes finos en el PC, ponga el ecualizador de los auriculares en un ajuste preestablecido plano.
+
 #### Todos los dispositivos de audio {#all-audio-devices}
 
 **Todos los dispositivos de audio**, encima de la lista, reúne los interruptores que se aplican a todos los dispositivos:
@@ -259,9 +274,9 @@ Diagnóstico muestra cómo funciona el enlace y reúne lo que necesita un inform
 
 | Pestaña o herramienta | Qué muestra |
 |:----------------------|:------------|
-| **Calidad del enlace** | Durante la transmisión: tasa de bits, paquetes, descartes, cola de envío, retardo informado, tiempo de radio, señal y canales AFH (consulte [Calidad del enlace y AFH](#link-quality)). Con el micrófono de los auriculares abierto, también el enlace de llamada y una tarjeta **Micrófono** |
+| **Calidad del enlace** | Durante la transmisión: tasa de bits, paquetes descartados, cola de envío, retardo informado, tiempo de radio, señal y canales AFH (consulte [Calidad del enlace y AFH](#link-quality)). Con el micrófono de los auriculares abierto, también el enlace de llamada y una tarjeta **Micrófono** |
 | **Radio** | Cuáles de los 79 canales Bluetooth usa el enlace, con los canales Wi-Fi y consejos para mejorar el enlace (consulte [La pestaña Radio](advanced#radio-tab)) |
-| **Detalles del códec** | Durante la transmisión: la carga útil multimedia y las tramas del códec, y lo que anuncia el dispositivo junto a lo que está en uso |
+| **Detalles del códec** | En el modo de desarrollador, durante la transmisión: la carga útil multimedia y las tramas del códec, y lo que anuncia el dispositivo junto a lo que está en uso |
 | **Micrófono** | Prueba el micrófono de los auriculares de un dispositivo clásico: **Grabar** graba hasta 10 segundos y **Reproducir** reproduce la grabación en los auriculares. Aún no es compatible con LE Audio |
 | **Flujo de conexión** | Las once etapas del último intento de conexión, cada una marcada como OK, Advertencia o Error. **Copiar flujo** copia el flujo |
 | **Registro** | El registro en directo, filtrado por nivel, por texto o por el intento actual. **Abrir la carpeta de registros** abre los archivos de registro, que no ocultan nada |
@@ -298,7 +313,7 @@ Adaptador muestra sus adaptadores Bluetooth USB y configura su controlador y su 
 #### Lista de adaptadores {#adapter-list}
 
 - Cada adaptador muestra su chip, dirección, ID USB, versión de Bluetooth, **Controlador** y **Firmware**. La lista se actualiza al conectar o desconectar un adaptador.
-- **Controlador** es **Controlador original** (el que instaló Windows o el fabricante) o **Controlador WinUSB** (el que usa BlueCaster).
+- **Controlador** es **Controlador original** (el que instaló Windows o el fabricante) o **WinUSB** (el que usa BlueCaster).
 - La mayoría de los adaptadores muestran su dirección y su versión de Bluetooth cuando el Bluetooth de Windows o BlueCaster ya los ha usado. Los adaptadores Realtek muestran su dirección desde el principio.
 
 #### Controlador y firmware {#adapter-driver-firmware}
@@ -314,7 +329,7 @@ Adaptador muestra sus adaptadores Bluetooth USB y configura su controlador y su 
 
 #### Adaptadores que BlueCaster no puede usar {#unsupported-adapters}
 
-Un adaptador que BlueCaster no puede usar (algunos modelos de MediaTek y Qualcomm) conserva su controlador. Sus botones de WinUSB y de firmware aparecen desactivados. El modo de desarrollador permite asignarle WinUSB de todos modos y leer los datos del chip para un informe (consulte [Chip](advanced#developer-chip)).
+Un adaptador que BlueCaster no puede usar (algunos modelos de MediaTek y Qualcomm) conserva su controlador. Sus botones de WinUSB y de firmware aparecen desactivados. Con **Herramientas del chip y adaptadores no compatibles** activado en **Herramientas > Elegir herramientas**, puede asignarle WinUSB de todos modos y leer los datos del chip para un informe (consulte [Chip](advanced#developer-chip)).
 
 #### Bluetooth y Wi-Fi {#adapter-bluetooth-wifi}
 
@@ -330,20 +345,18 @@ Un adaptador que BlueCaster no puede usar (algunos modelos de MediaTek y Qualcom
 
 ### Configuración
 
-| Sección | Ajustes |
+| Pestaña | Ajustes |
 |:--------|:--------|
-| Apariencia | Idioma, tema (Sistema / Claro / Oscuro) |
-| Inicio | **Iniciar con Windows** e **Iniciar en la bandeja** (consulte [Iniciar con Windows](#autostart)), **Minimizar en la bandeja del sistema** y **Abrir la ventana de la bandeja desde** (consulte [Bandeja y panel desplegable](#tray)) |
-| Métodos abreviados de teclado | **Restablecer el retraso del audio**: **Ninguno** (el valor predeterminado), **Ctrl+Alt+R**, **Ctrl+Alt+S**, **Ctrl+Shift+F9** o **Ctrl+Alt+F12**. El método abreviado funciona en todas las aplicaciones, también en los juegos (consulte [Retardo que aumenta](#growing-delay)) |
-| Notificaciones | **Notificar cuando se conecta un dispositivo** (activado de forma predeterminada); **Avisar cuando la batería esté baja**: **Por debajo del 20%** (el valor predeterminado), **Por debajo del 10%**, **Por debajo del 5%** o **Nunca**, una vez por conexión |
+| General | Apariencia: Idioma, tema (Sistema / Claro / Oscuro)<br>Inicio: **Iniciar con Windows** e **Iniciar en la bandeja** (consulte [Iniciar con Windows](#autostart)), **Minimizar en la bandeja del sistema** y **Abrir la ventana de la bandeja desde** (consulte [Bandeja y panel desplegable](#tray))<br>Notificaciones: **Notificar cuando se conecta un dispositivo** (activado de forma predeterminada); **Avisar cuando la batería esté baja**: **Por debajo del 20%** (el valor predeterminado), **Por debajo del 10%**, **Por debajo del 5%** o **Nunca**, una vez por conexión |
+| Atajos | Atajos para **Conectar o desconectar**, **Cambiar al siguiente dispositivo**, **Silenciar o activar el micrófono** y **Restablecer el retraso del audio** (consulte [Retardo que aumenta](#growing-delay)). En **Control de ruido** hay un atajo para cada modo de los auriculares con control de ruido. Púlselo una vez para activar ese modo y otra vez para desactivar el control de ruido. Para asignar un atajo, seleccione su botón y pulse las teclas: Ctrl, Alt, Mayús o Win junto con una letra, un número, F1 a F24, Espacio, una tecla de flecha, Insert, Supr, Inicio, Fin, Re Pág o Av Pág. Los atajos funcionan en todas las aplicaciones, también en los juegos. Si otra aplicación ya usa un atajo, la fila de ese atajo lo indica. |
 | Actualizaciones | **Buscar actualizaciones**, **Buscar actualizaciones al iniciar**, **Incluir versiones preliminares al buscar actualizaciones**, **Actualizar ahora** (consulte [Actualizaciones](#updates)) |
-| Avanzado | **Modo de desarrollador** (consulte [Opciones avanzadas y modo de desarrollador](advanced#developer-mode)), **Abrir la carpeta de configuración**, **Ejecutar la configuración inicial** |
+| Avanzado | **Modo de desarrollador** (consulte [Opciones avanzadas y modo de desarrollador](advanced#developer-mode)), **Abrir la carpeta de configuración**, **Ejecutar la configuración inicial**, **Crear copia**, **Restaurar**, **Restablecer todos los ajustes** |
 
-**Salir de BlueCaster** está al final de la página. **Acerca de** muestra la versión, las licencias y el diálogo de los cables de audio virtuales.
+**Salir de BlueCaster** está al final de cada pestaña. **Acerca de** muestra la versión, las licencias y el diálogo de los cables de audio virtuales.
 
 ### Configuración inicial
 
-El **Asistente de configuración** se abre en el primer inicio, hasta que lo termine u omita una vez. **Configuración > Ejecutar la configuración inicial** lo vuelve a abrir. Consulte [Instalación](setup#first-run).
+El **Asistente de configuración** se abre en el primer inicio, hasta que lo termine u omita una vez. **Configuración > Avanzado > Ejecutar la configuración inicial** lo vuelve a abrir. Consulte [Instalación](setup#first-run).
 
 1. Elija el adaptador, el controlador y el firmware. Los dispositivos que Windows emparejó a través del adaptador aparecen primero, porque dejarán de funcionar con Windows.
 2. Busque sus dispositivos de audio. **Conectar** guarda un dispositivo con los mejores ajustes para él y lo conecta. **Importar emparejamientos de Windows** toma los dispositivos que emparejó Windows (consulte [Importar emparejamientos de Windows](#import-pairings)). **Siguiente** funciona sin dispositivo.
@@ -354,11 +367,12 @@ El **Asistente de configuración** se abre en el primer inicio, hasta que lo ter
 BlueCaster sigue ejecutándose en la bandeja del sistema, con o sin la ventana.
 
 - **Haga clic con el botón izquierdo** en el icono de la bandeja para abrir el panel desplegable: el dispositivo y su estado, **Conectar** / **Desconectar**, el volumen, el selector de dispositivos, el códec, la calidad del enlace y **Abrir BlueCaster**. Pulse Esc o haga clic fuera para ocultar el panel.
-- **Haga clic con el botón derecho** para abrir el menú: **Abrir BlueCaster**, los 10 primeros dispositivos (haga clic en uno para conectarlo), los modos de **Control de ruido** mientras transmite a unos AirPods, **Desconectar** y **Salir**.
+- **Haga clic con el botón derecho** para abrir el menú: **Abrir BlueCaster**, los 10 primeros dispositivos (haga clic en uno para conectarlo), los modos de **Control de ruido** mientras transmite a unos auriculares con control de ruido, **Desconectar** y **Salir**.
+- En el modo de desarrollador, active **Desarrollador > Funciones > Mostrar el nivel de batería en el icono de la bandeja** para mostrar como número el nivel de batería del dispositivo al que se transmite. Si el dispositivo no informa del nivel de batería, se mantiene el icono de BlueCaster.
 
 ### Dónde se abre el panel desplegable {#flyout-position}
 
-**Configuración > Abrir la ventana de la bandeja desde**:
+**Configuración > General > Abrir la ventana de la bandeja desde**:
 
 | Opción | El icono de la bandeja abre | El panel desplegable |
 |:-------|:----------------------------|:---------------------|
@@ -368,20 +382,20 @@ BlueCaster sigue ejecutándose en la bandeja del sistema, con o sin la ventana.
 
 ### Minimizar y cerrar {#tray-minimize}
 
-- Con **Configuración > Minimizar en la bandeja del sistema** activado (el valor predeterminado), al minimizar o cerrar la ventana solo se oculta en la bandeja. La transmisión continúa.
+- Con **Configuración > General > Minimizar en la bandeja del sistema** activado (el valor predeterminado), al minimizar o cerrar la ventana solo se oculta en la bandeja. La transmisión continúa.
 - Con el ajuste desactivado, la ventana se minimiza en la barra de tareas, y al cerrarla se cierra BlueCaster.
 - **Salir** en el menú de la bandeja, o **Configuración > Salir de BlueCaster**, detiene la transmisión, libera el adaptador y cierra BlueCaster por completo.
 
 ## Iniciar con Windows {#autostart}
 
-**Configuración > Iniciar con Windows** inicia BlueCaster al iniciar sesión.
+**Configuración > General > Iniciar con Windows** inicia BlueCaster al iniciar sesión.
 
 - Con **Iniciar en la bandeja** activado, solo aparece el icono de la bandeja.
 - Con **Iniciar en la bandeja** desactivado (el valor predeterminado), se abre la ventana principal.
 
 ## Carpeta de configuración {#settings-folder}
 
-BlueCaster guarda su configuración, los dispositivos guardados, los emparejamientos y los registros en `%AppData%\BlueCaster` (**Configuración > Abrir la carpeta de configuración**). Para usar otra carpeta, por ejemplo una que comparten varias instalaciones de Windows en el mismo equipo:
+BlueCaster guarda su configuración, los dispositivos guardados, los emparejamientos y los registros en `%AppData%\BlueCaster` (**Configuración > Avanzado > Abrir la carpeta de configuración**). Para usar otra carpeta, por ejemplo una que comparten varias instalaciones de Windows en el mismo equipo:
 
 1. Salga de BlueCaster (**Configuración > Salir de BlueCaster**).
 2. Para conservar su configuración actual, copie todo el contenido de `%AppData%\BlueCaster` en la nueva carpeta.
@@ -393,6 +407,16 @@ BlueCaster guarda su configuración, los dispositivos guardados, los emparejamie
 
 {: .warning }
 No ejecute BlueCaster en dos instalaciones con la misma carpeta a la vez.
+
+## Copia de seguridad, restauración y restablecimiento {#backup}
+
+**Configuración > Avanzado > Copia de seguridad** guarda sus ajustes, perfiles, dispositivos guardados y archivos de firmware en un solo archivo .zip.
+
+- **Crear copia** pregunta dónde guardar el archivo. Active **Incluir emparejamientos** para conservar también los emparejamientos de sus auriculares. Las claves de emparejamiento siguen cifradas, así que solo la misma cuenta de Windows puede restaurarlas.
+- **Restaurar** abre una copia de seguridad y muestra cuándo se creó. La restauración reemplaza sus ajustes y dispositivos guardados actuales, y también los emparejamientos si la copia los incluye. Los emparejamientos que no están en la copia se conservan. No se puede restaurar una copia de una versión más reciente de BlueCaster.
+- **Restablecer todos los ajustes** elimina sus ajustes, perfiles, dispositivos guardados y emparejamientos. Tendrá que volver a emparejar sus auriculares. Los archivos de firmware, los registros y el controlador del adaptador se conservan. **Crear copia primero** guarda una copia de seguridad antes del restablecimiento.
+
+La transmisión se detiene durante una restauración o un restablecimiento, y BlueCaster se reinicia automáticamente. Los registros no forman parte de una copia de seguridad.
 
 ## Modo CLI {#cli-mode}
 
@@ -649,6 +673,7 @@ aptX Adaptive está confirmado con auriculares reales a 48 kHz y a 96 kHz ([#86]
 - **Formato**: 48 kHz estéreo, 24 bits. Automático transmite a 48 kHz.
 - **96 kHz**: solo en Alta, si lo elige en los ajustes del códec (CLI `--rate 96000`). Los ajustes solo ofrecen 96 kHz para auriculares que lo anuncian (aptX Adaptive R2).
 - **Auriculares**: receptores R1 (p. ej. B&W Px7 S2e) y receptores R2.
+- **Sin sonido**: si los auriculares se conectan pero no suenan, active **Temporizado por la fuente** en los ajustes del códec (consulte [Temporizado por la fuente](advanced#aptx-adaptive-source-timed)).
 
 | Calidad (**...** / `-q`) | Receptores R1 | Receptores R2 | Paquetes |
 |:-------------------------|:--------------|:--------------|:---------|
@@ -699,6 +724,7 @@ Puede faltar un códec porque los auriculares también están conectados a un te
 
 - Un PC cuyo Bluetooth integrado siga emparejado con los auriculares también cuenta como otro dispositivo.
 - Los auriculares Sony como los WH-1000XM4 no ofrecen LDAC mientras **Conectar a 2 dispositivos simultáneamente** está activado. Desactívelo en la aplicación Sony Sound Connect. Algunos modelos, como los WH-1000XM6, admiten LDAC junto con multipunto.
+- Los auriculares de algunos fabricantes solo ofrecen un códec después de activarlo en la aplicación del fabricante, o solo mientras están conectados a un único dispositivo. Con auriculares de Sony, Soundcore, Nothing, EarFun, Xiaomi, Technics, Audio-Technica, Edifier, Cambridge Audio, UGREEN, Baseus, realme y FiiO, **Inicio** muestra encima de las tarjetas de dispositivos qué aplicación conviene revisar.
 - La aplicación de los auriculares necesita su propio enlace, desde el teléfono o desde el Bluetooth integrado de este PC. Mientras ese enlace está activo, los cambios de códec pueden tardar más o fallar. [EncoDeck](works-with) usa en su lugar el propio enlace de BlueCaster.
 
 ### Frecuencia de muestreo
@@ -773,7 +799,7 @@ Algunos auriculares conservan un retardo adicional tras una conexión débil, ha
 
 - BlueCaster descarta el audio que no pudo llegar a los auriculares en 100 ms. Así, el audio que llega tarde provoca un corte breve en vez de un retardo duradero.
 - Si una conexión débil pierde gran parte del audio, BlueCaster reinicia el flujo automáticamente en cuanto la conexión se recupera. El sonido se detiene un momento y después los auriculares siguen con su retardo normal.
-- El retardo también puede aumentar con una buena conexión al PC, por ejemplo cuando un auricular está lejos del otro. Para eliminar ese retardo, pulse el método abreviado elegido en **Configuración > Métodos abreviados de teclado > Restablecer el retraso del audio**.
+- El retardo también puede aumentar con una buena conexión al PC, por ejemplo cuando un auricular está lejos del otro. Para eliminar ese retardo, pulse el método abreviado elegido en **Configuración > Atajos > Restablecer el retraso del audio**.
 
 ### Límite de la cola de envío {#send-queue-limit}
 
@@ -803,6 +829,7 @@ Qué se necesita:
 
 - Un adaptador Bluetooth USB con **Bluetooth 5.2 o posterior que admita canales isócronos (ISO)**, con WinUSB. Un adaptador sin ISO muestra «adapter does not support LE Audio (no ISO buffers)».
 - Auriculares compatibles con LE Audio. Algunos necesitan que se active antes LE Audio en su propia aplicación.
+- Auriculares vivo: BlueCaster activa una vez el modo de juego para buscar LE Audio. Si no aparece LE Audio, BlueCaster restablece el ajuste anterior del modo de juego.
 
 Cómo usarlo:
 
@@ -822,7 +849,7 @@ Para la línea de comandos, consulte [Opciones de LE Audio](advanced#le-audio-cl
 
 ## Actualizaciones {#updates}
 
-BlueCaster busca versiones nuevas en GitHub Releases, como máximo una vez al día (**Configuración > Buscar actualizaciones al iniciar**). **Incluir versiones preliminares al buscar actualizaciones** ofrece también versiones beta.
+BlueCaster busca versiones nuevas en GitHub Releases, como máximo una vez al día (**Configuración > Actualizaciones > Buscar actualizaciones al iniciar**). **Incluir versiones preliminares al buscar actualizaciones** ofrece también versiones beta.
 
 - Cuando hay una versión nueva, un cuadro de diálogo muestra las novedades, con **Actualizar ahora** y **Más tarde**. **Más tarde** deja la actualización en Configuración hasta que salga la siguiente versión.
 - **Actualizar ahora** descarga la actualización firmada. Si hay un dispositivo de audio conectado, BlueCaster espera a que el dispositivo se desconecte. Después, BlueCaster instala la nueva versión y se reinicia automáticamente.
@@ -901,4 +928,5 @@ En el registro, `signaling connection failed (0x66)` significa que los auricular
 #### Reconexión {#reconnecting}
 
 - BlueCaster restablece automáticamente una conexión perdida, hasta 10 intentos, y también al reanudarse el PC tras la suspensión.
+- BlueCaster vuelve a conectar los auriculares al iniciar sesión en Windows si seguían conectados al apagar o reiniciar el PC. Esto no ocurre después de **Desconectar** o **Salir**.
 - Desactive **Dispositivos de audio > Reconectar automáticamente** si cambia los auriculares entre el PC y un teléfono apagándolos y encendiéndolos. BlueCaster libera entonces el adaptador tras una conexión perdida. Vuelva a conectar los auriculares con **Conectar** en Inicio.

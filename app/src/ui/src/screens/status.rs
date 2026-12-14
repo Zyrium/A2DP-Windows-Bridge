@@ -19,6 +19,7 @@ use ui_model::i18n::t;
 use ui_model::profile::{AudioEntry, audio_entries};
 use ui_model::t;
 use ui_model::view::hid::hid_on;
+use ui_model::view::multi;
 use ui_model::view::stream::{self as model, capture_running_text, crash_head, note_lines};
 
 use crate::app::{self, RouteName};
@@ -81,9 +82,13 @@ fn device_pill(entry: Option<&AudioEntry>, index: usize, collapsed: bool, cx: &A
     let core = app::core(cx);
     let Some(snap) = core.read(cx).snap() else { return div().into_any_element() };
     let stream = &snap.stream;
-    let state = model::pill_state(snap, entry);
-    let live = state != StreamState::Idle;
+    // A headphone added in More headphones (developer mode) shows its own
+    // state and codec
+    let added = model::pill_added(snap, entry);
+    let state = added.map_or_else(|| model::pill_state(snap, entry), multi::output_state);
+    let live = state != StreamState::Idle && added.is_none();
     let label = model::pill_label(snap, entry);
+    let also_on = if live { multi::also_on(snap) } else { None };
     let (st, st_text) = state_colors(state, &p);
     // No red dot beside the device's name for an error: it read as recording
     // (issue #86); the red "Error" says it. Collapsed to the dot, it stays.
@@ -122,6 +127,64 @@ fn device_pill(entry: Option<&AudioEntry>, index: usize, collapsed: bool, cx: &A
             .child(div().text_color(p.text_2).child("|"))
     });
     let info = live && stream.info.is_some();
+    let state_line = div()
+        .flex()
+        // A long state goes under the battery, not out of the block
+        .flex_wrap()
+        .items_center()
+        .gap_x(theme::S1)
+        .min_w_0()
+        .children(battery)
+        .child(div().min_w_0().max_w_full().text_color(st_text).child(match added {
+            Some(o) => multi::output_status(o),
+            None => model::pill_state_text(snap, state),
+        }));
+    // While it streams: the headphones' quick buttons and the EQ's button
+    // in a column under the state's dot, from the state's line down beside
+    // the codec (the microphone's line below stays clear)
+    let under_dot = |el: AnyElement| div().ml(px(-26.)).min_w_0().child(el);
+    let chips = match entry {
+        Some(e) if info => crate::ui::quick_chips::quick_chips(e, cx),
+        _ => Vec::new(),
+    };
+    let badge = info.then(|| stream::codec_badge(CodecBadge { pill: true, ..CodecBadge::default() }, cx)).flatten();
+    let eq = entry.filter(|_| info).map(|e| crate::ui::media_eq::eq_chip(e, cx));
+    let (state_line, codec) = if chips.is_empty() {
+        let codec = badge.map(|badge| {
+            div()
+                .flex()
+                .items_center()
+                .gap(theme::S2)
+                .min_w_0()
+                .children(eq)
+                .child(div().flex_1().min_w_0().child(badge))
+                .into_any_element()
+        });
+        (Some(state_line), codec)
+    } else {
+        let row = div()
+            .flex()
+            .items_start()
+            .gap(theme::S2)
+            .min_w_0()
+            .child(div().flex_none().flex().flex_col().gap(theme::S1).children(chips).children(eq))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .gap(theme::S1)
+                    .min_w_0()
+                    .child(state_line)
+                    .children(
+                        added.and_then(multi::output_codec).map(|c| div().min_w_0().text_color(p.text_2).child(c)),
+                    )
+                    .children(badge),
+            )
+            .into_any_element();
+        (None, Some(row))
+    };
+    let stacked = state_line.is_none();
     let text = div()
         .flex()
         .flex_col()
@@ -143,34 +206,15 @@ fn device_pill(entry: Option<&AudioEntry>, index: usize, collapsed: bool, cx: &A
                     .child(name),
             )
         })
-        .child(
-            div()
-                .flex()
-                // A long state goes under the battery, not out of the block
-                .flex_wrap()
-                .items_center()
-                .gap_x(theme::S1)
-                .min_w_0()
-                .children(battery)
-                .child(div().min_w_0().max_w_full().text_color(st_text).child(model::pill_state_text(snap, state))),
-        )
-        // The codec, then its details below it, as on Home and in the tray (issue #86)
-        // As Home's card: the EQ's button leads the codec's line, the
-        // microphone's its own line; the buttons under the state's dot
-        .when(info, |d| {
-            let under_dot = |el: AnyElement| div().ml(px(-26.)).min_w_0().child(el);
-            let codec = stream::codec_badge(CodecBadge { pill: true, ..CodecBadge::default() }, cx).map(|badge| {
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(theme::S2)
-                    .min_w_0()
-                    .children(entry.map(|e| crate::ui::media_eq::eq_chip(e, cx)))
-                    .child(div().flex_1().min_w_0().child(badge))
-                    .into_any_element()
-            });
-            d.children(codec.map(under_dot)).children(entry.and_then(|e| stream::mic_row(e, cx)).map(under_dot))
-        });
+        .children(state_line)
+        .when(!stacked, |d| {
+            d.children(added.and_then(multi::output_codec).map(|c| div().min_w_0().text_color(p.text_2).child(c)))
+        })
+        // The codec, then its details below it, as on Home and in the tray (issue #86);
+        // the microphone's button and line below, the buttons under the state's dot
+        .children(codec.map(under_dot))
+        .when(info, |d| d.children(entry.and_then(|e| stream::mic_row(e, cx)).map(under_dot)))
+        .children(also_on.map(|a| div().min_w_0().text_color(p.text_2).child(a)));
     block.items_start().py(theme::S2).px(theme::S3).child(div().pt(px(1.)).child(open)).child(text).into_any_element()
 }
 
@@ -312,7 +356,7 @@ fn open_update_dialog(u: UpdateInfo, current: String, window: &mut Window, cx: &
                     window.close_dialog(cx);
                     if can_install {
                         // Settings shows the download and the install
-                        app::navigate(RouteName::Settings, cx);
+                        app::update_settings(cx);
                         host::update_install(&manifest, cx);
                     } else {
                         host::open_url(&url, cx);

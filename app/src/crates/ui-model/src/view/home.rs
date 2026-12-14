@@ -1,5 +1,5 @@
-//! Home's rules: the bars over the cards (firmware, another adapter, Hi-Res),
-//! the error shown, and what each device's card shows and does. The parts
+//! Home's rules: the bars over the cards (firmware, another adapter, Hi-Res,
+//! the maker's app hint), the error shown, and what each device's card shows and does. The parts
 //! other screens use are in `view::stream` (entry_state, hidden_by_hung,
 //! headset_chip).
 
@@ -9,8 +9,9 @@ use crate::codecs::{CARD_ORDER, card_of, card_order, offered_codecs};
 use crate::i18n::t;
 use crate::profile::{AudioEntry, codecs_on_request, known_codecs};
 use crate::view::codecs::{codec_shown, picked_codec, shown_profile, streaming_codec};
+use crate::view::multi;
 use crate::view::stream::{
-    adapter_drivers, entry_name, entry_state, hidden_by_hung, shows_battery, source_text, status_text,
+    FALLBACK_APP, adapter_drivers, entry_name, entry_state, hidden_by_hung, shows_battery, source_text, status_text,
 };
 
 /// Adapters whose firmware files are missing from the settings folder or
@@ -56,6 +57,38 @@ pub fn other_radio_text(snap: &Snapshot) -> Option<String> {
     let r = snap.adapter.other_radio.as_ref()?;
     let key = if r.paired { "ui.home.other_adapter_paired" } else { "ui.home.other_adapter_unpaired" };
     Some(crate::t!(key, &r.name))
+}
+
+/// The adapter in use shares a USB hub (not the PC's own ports) with a
+/// 2.4 GHz receiver of a wireless mouse or keyboard (issue #252)
+pub fn receiver_near_adapter(snap: &Snapshot) -> bool {
+    let Some(active) = snap.adapter.active_instance.as_deref() else { return false };
+    snap.adapter.near_receiver.iter().any(|id| id.eq_ignore_ascii_case(active))
+}
+
+/// Home's hint to move the adapter away from a 2.4 GHz receiver: only
+/// with the receiver on the adapter's hub and the link losing packets now
+/// (the quality's "poor": packets dropped on the way to the headphones, not
+/// audio the PC lost). The caller keeps it shown once it appeared, until
+/// dismissed or the adapter moved: a link that recovers for a moment must
+/// not make it come and go.
+pub fn receiver_hint(snap: &Snapshot, quality: Option<&crate::view::stream::LinkQuality>) -> bool {
+    use crate::view::stream::{QualityCause, QualityStatus};
+    let poor = quality
+        .is_some_and(|q| q.status == QualityStatus::Bad && !q.pc_busy && q.causes.contains(&QualityCause::Drops));
+    poor && snap.stream.state == StreamState::Streaming && receiver_near_adapter(snap)
+}
+
+/// The codec chosen fell back, and the headphones' maker's app may have it
+/// turned off (the core's [`FALLBACK_APP`] message): where to turn it on,
+/// over the cards while that stream plays, so nobody has to hover the
+/// codec's warning icon to read it
+pub fn app_hint_text(snap: &Snapshot) -> Option<String> {
+    let s = &snap.stream;
+    let fell_back = s.info.as_ref().is_some_and(|i| i.requested_codec.is_some());
+    (s.state == StreamState::Streaming && fell_back && s.message.key == FALLBACK_APP)
+        .then(|| crate::i18n::tm(Some(&s.message)))
+        .filter(|text| !text.is_empty())
 }
 
 /// OPPO earbuds turned Hi-Res on and reconnected once for it (issue #237):
@@ -141,6 +174,13 @@ pub struct DeviceCard {
     pub label: String,
     /// The application it captures is not playing yet, in words
     pub waiting: Option<String>,
+    /// Added in More headphones and taking part in the stream: its button
+    /// removes it, and `added_codec` replaces the codec list
+    pub added: bool,
+    /// The codec and bit rate of an added headphone while it plays
+    pub added_codec: Option<String>,
+    /// The stream's headphones: the added ones that play beside them
+    pub also_on: Option<String>,
 }
 
 /// One device: ring, name, battery and state, codec, volume, link quality
@@ -148,6 +188,27 @@ pub struct DeviceCard {
 pub fn device_card(snap: &Snapshot, entry: &AudioEntry) -> DeviceCard {
     let s = &snap.stream;
     let state = entry_state(snap, entry);
+    // Added in More headphones (developer mode): it plays the stream too,
+    // on a connection of its own
+    if state == StreamState::Idle
+        && let Some(o) = multi::active_output(snap, &entry.address)
+    {
+        let state = multi::output_state(o);
+        return DeviceCard {
+            state,
+            live: false,
+            running: false,
+            name: entry_name(entry).to_owned(),
+            battery: false,
+            dot: true,
+            status: multi::output_status(o),
+            label: t("ui.dev.multi_stop_here"),
+            waiting: None,
+            added: true,
+            added_codec: multi::output_codec(o),
+            also_on: None,
+        };
+    }
     let live = state != StreamState::Idle;
     let running = matches!(state, StreamState::Streaming | StreamState::Connecting | StreamState::Reconnecting);
     let label = t(match state {
@@ -173,6 +234,9 @@ pub fn device_card(snap: &Snapshot, entry: &AudioEntry) -> DeviceCard {
         status,
         label,
         waiting,
+        added: false,
+        added_codec: None,
+        also_on: if live { multi::also_on(snap) } else { None },
     }
 }
 
@@ -186,10 +250,15 @@ pub enum CardPress {
     Start(String),
     /// A device without a profile: Auto is made for it first, then started
     StartAuto,
+    /// Removes a headphone added in More headphones (outputs.remove)
+    Remove(String),
 }
 
 pub fn card_press(snap: &Snapshot, entry: &AudioEntry) -> CardPress {
-    if device_card(snap, entry).running {
+    let card = device_card(snap, entry);
+    if card.added {
+        CardPress::Remove(entry.address.clone())
+    } else if card.running {
         CardPress::Stop
     } else {
         entry.profile.as_ref().map_or(CardPress::StartAuto, |p| CardPress::Start(p.name.clone()))
@@ -218,7 +287,8 @@ pub struct DualPicker {
 }
 
 /// LE Audio's codec cards on a device's list (both modes)
-pub const LE_CHOICES: [&str; 2] = ["lc3", "lc3_ll"];
+/// (Game Mode's offered as le_presets::card_offered says)
+pub const LE_CHOICES: [&str; 3] = ["lc3", "lc3_ll", "game"];
 
 /// Both modes (Settings.le_mode "both"): the codecs of a device with both
 /// sides in one list, classic and LE Audio apart, a codec of the other side
@@ -235,12 +305,18 @@ pub fn dual_picker(snap: &Snapshot, entry: &AudioEntry) -> Option<DualPicker> {
     let picker = codec_picker(snap, &classic);
     let classic_choices: Vec<String> =
         if modes.classic_off { Vec::new() } else { picker.choices.into_iter().filter(|c| !off.contains(c)).collect() };
-    let le_choices: Vec<String> = if modes.le_off {
+    // An adapter known to have no LE Audio: the device connects over
+    // classic whatever is chosen, so LE Audio is no choice
+    let card = le.profile.as_ref().map_or("lc3", crate::le_presets::card_of);
+    let le_choices: Vec<String> = if modes.le_off || snap.adapter.le_audio == Some(false) {
         Vec::new()
     } else {
-        LE_CHOICES.iter().filter(|c| !off.iter().any(|o| o == *c)).map(|c| c.to_string()).collect()
+        LE_CHOICES
+            .iter()
+            .filter(|c| !off.iter().any(|o| o == *c) && crate::le_presets::card_offered(&snap.settings, c, card))
+            .map(|c| c.to_string())
+            .collect()
     };
-    let card = le.profile.as_ref().map_or("lc3", crate::le_presets::card_of);
     let value = if entry.le_audio { Some(card.to_owned()) } else { picker.value };
     Some(DualPicker { classic, le, value, classic_choices, le_choices })
 }

@@ -3,7 +3,7 @@
 /**
  * What is done to the headset microphone before apps get it
  * (Profile.mic_processing): gain, then noise suppression, then the noise
- * gate; a limiter holds the peaks while any of them is on. The default
+ * gate, then the compressor; a limiter holds the peaks while any of them is on. The default
  * does nothing.
  */
 export type MicProcessing = { 
@@ -24,4 +24,8 @@ suppression: number,
 /**
  * The gate's threshold in dBFS, up to -20; -80 or lower: off
  */
-gate_db: number, };
+gate_db: number, 
+/**
+ * How hard the compressor evens out the level: 0 (off) to 100
+ */
+compressor: number, };

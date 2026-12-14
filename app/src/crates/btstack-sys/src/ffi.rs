@@ -65,6 +65,19 @@ unsafe extern "C" {
     // ---- shim.c: GAP, SDP, endpoints, configuration ----
     pub fn bluecaster_gap_setup(class_of_device: u32, page_timeout: u16, name: *const c_char);
     pub fn bluecaster_sdp_register_records(controller_features: u16, target_features: u16);
+    pub fn bluecaster_sdp_avrcp_target_features(target_features: u16);
+    // ---- shim.c: A2DP sink tool ----
+    pub fn bluecaster_sink_init();
+    pub fn bluecaster_sink_set_on(on: c_int);
+    pub fn bluecaster_sink_endpoint(slot: c_int, media_codec_type: u8, caps: *const u8, caps_len: u16) -> u8;
+    pub fn bluecaster_sink_endpoint_listed(slot: c_int, listed: c_int);
+    pub fn bluecaster_sdp_a2dp_sink_record(on: c_int);
+    pub fn bluecaster_gap_discoverable(on: c_int);
+    pub fn bluecaster_gap_class_of_device(class_of_device: u32);
+    pub fn bluecaster_avdtp_disconnect(avdtp_cid: u16) -> u8;
+    pub fn bluecaster_avrcp_target_volume_changed(avrcp_cid: u16, volume: u8) -> u8;
+    // ---- shim.c: more headphones ----
+    pub fn bluecaster_source_endpoint_listed(slot: c_int, listed: c_int) -> c_int;
     pub fn bluecaster_create_stream_endpoint(
         slot: c_int,
         media_codec_type: u8,
@@ -109,12 +122,14 @@ unsafe extern "C" {
     pub fn bluecaster_secure_next_sdp(addr: *const u8);
     pub fn bluecaster_avdtp_state_for_addr(addr: *const u8, avdtp_cid: *mut u16) -> c_int;
     pub fn bluecaster_avdtp_state_for_cid(avdtp_cid: u16) -> c_int;
+    pub fn bluecaster_avdtp_query_pending(avdtp_cid: u16) -> c_int;
     pub fn bluecaster_cmd_set_afh_classification(map: *const u8) -> u8;
     pub fn bluecaster_cmd_read_afh_channel_map(con_handle: u16) -> u8;
     pub fn bluecaster_cmd_read_rssi(con_handle: u16) -> u8;
     pub fn bluecaster_cmd_read_failed_contact_counter(con_handle: u16) -> u8;
     pub fn bluecaster_cmd_read_clock(con_handle: u16) -> u8;
     pub fn bluecaster_cmd_read_link_quality(con_handle: u16) -> u8;
+    pub fn bluecaster_cmd_le_read_iso_link_quality(cis_handle: u16) -> u8;
     pub fn bluecaster_cmd_read_remote_version(con_handle: u16) -> u8;
     pub fn bluecaster_cmd_read_link_supervision_timeout(con_handle: u16) -> u8;
     pub fn bluecaster_usable_acl_packet_types() -> u16;
@@ -287,6 +302,7 @@ unsafe extern "C" {
     pub fn bluecaster_att_server_request_to_send(con: u16, indication: c_int) -> u8;
 
     // ---- shim.c: CIG / ISO ----
+    pub fn bluecaster_set_cig_test(nse: u8, ft: u8);
     #[allow(clippy::too_many_arguments)]
     pub fn bluecaster_cig_create(
         cig_id: u8,

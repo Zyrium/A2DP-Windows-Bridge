@@ -44,7 +44,24 @@ CASES = [
     # locking, the stream as usual
     Case('csip-no-lock', 'earbuds', TWO_CIS, sink_args=['--csip-set', 'plaintext', '--csip-no-lock'],
          tags=('csip',), first_address_only=True),
+    # Earbuds with private addresses and no RSI (WF-1000XM6, issue #811),
+    # bonded by a first run: after the restart only the first earbud is
+    # named, and CSIP must know the second by its resolved identity (the
+    # SIRKs kept were erased at every start, so it streamed to one earbud)
+    Case('csip-bonded-no-rsi', 'earbuds', TWO_CIS, sink_args=['--csip-set', 'plaintext', '--privacy', '--csip-no-rsi'],
+         tags=('csip-bonded',), first_address_only=True, bond_first=True),
 ]
+
+
+def _check_bonded(log):
+    failures = []
+    if 'CSIP: 1 known coordinated set(s) of 2 bonded device(s)' not in log:
+        failures.append('CSIP did not load the SIRKs kept for both bonded earbuds')
+    if not re.search(r'belongs to coordinated set 0 \(bonded member\): connecting it', log):
+        failures.append('CSIP did not find the second earbud as a bonded member')
+    if 'CSIP: streaming to coordinated set 0, 2 of 2 members' not in log:
+        failures.append('CSIP did not stream to both earbuds')
+    return failures
 
 LOCK = re.compile(r'(BlueCaster LE \w+): CSIS lock: (.*?)\s*$', re.M)
 
@@ -88,6 +105,8 @@ def _check_lock(case, log, sink_log):
 
 
 def check(case, ctx):
+    if 'csip-bonded' in case.tags:
+        return _check_bonded(ctx['bluecaster_log'])
     if 'csip' not in case.tags:
         return []
     log = ctx['bluecaster_log']

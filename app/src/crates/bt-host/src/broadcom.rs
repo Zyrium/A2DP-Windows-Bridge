@@ -974,6 +974,38 @@ impl ChipLoader for Loader {
 
 // ---- Broadcom's Windows driver ----
 
+/// A patch as this loader reads it: Intel HEX ([`parse_hex`]) with a build
+/// number in its name ([`build_number`])
+pub fn check_file(name: &str, data: &[u8]) -> Result<(), &'static str> {
+    parse_hex(data)?;
+    build_number(name).map(|_| ()).ok_or("no build number in its name")
+}
+
+/// Where the Broadcom loader finds its patches (crate::firmware_pick): the
+/// .hex files of any driver store package or System32\drivers
+pub const SOURCE: crate::firmware_pick::Source = crate::firmware_pick::Source {
+    vendor: "Broadcom",
+    sub: "brcm",
+    check: check_file,
+    holds: |f| f.starts_with("bcm") && f.ends_with(".hex"),
+    entries: crate::firmware_pick::plain_entries,
+    packages: driver_files::any_package,
+    extra: crate::firmware_pick::no_extra,
+};
+
+/// The patch of a Broadcom adapter before it starts: one of its patch
+/// files ([`patch_files`]) or a .hcd in the firmware folder; optional, the
+/// chip runs on its ROM without. None for an adapter Broadcom's driver
+/// loads no patch into.
+pub fn family(vid: u16, pid: u16) -> Option<crate::firmware_pick::Family> {
+    let files: Vec<String> = patch_files(vid, pid)?.iter().map(|f| f.to_ascii_lowercase()).collect();
+    Some(crate::firmware_pick::Family {
+        src: SOURCE,
+        wants: Box::new(move |f| files.iter().any(|n| n == f)),
+        optional: true,
+    })
+}
+
 /// Where Broadcom's Windows driver keeps a patch on this PC, newest first
 /// (crate::driver_files): any package of the driver store (OEM packages
 /// name their INF differently) and System32\drivers, where its install

@@ -17,7 +17,7 @@ nav_order: 4
 
 ## Requirements
 
-- **Rust** (stable, 1.90 or later) via [rustup](https://rustup.rs/)
+- **Rust** via [rustup](https://rustup.rs/). The first build installs the version this project uses (set in `rust-toolchain.toml`).
 - **Visual Studio 2022 or later** (or its Build Tools) with the "Desktop development with C++" workload, because MSVC compiles the C libraries (BTstack, the codecs)
 - **Git** (for the submodules)
 - **PowerShell 7** (`pwsh`) for `build.ps1` / `build.bat` (`winget install Microsoft.PowerShell`)
@@ -25,7 +25,6 @@ nav_order: 4
 - **For ARM64 builds**:
   - The Visual Studio component "MSVC v143 - VS 2022 C++ ARM64 build tools"
   - On an x64 PC, also "C++ Clang Compiler for Windows". rustls' `ring` assembles its ARM64 code with clang; `installer/build-release.ps1` finds Visual Studio's clang automatically.
-  - `rustup target add aarch64-pc-windows-msvc`
 
 ## Quick Build
 
@@ -191,6 +190,7 @@ A codec passes when all of these hold:
 | `--le-audio [case ...]` | Run the LE Audio cases instead (default: all of them) |
 | `--auracast [case ...]` | Run the Auracast cases instead (default: all of them) |
 | `--scan [case ...]` | Run the device scan cases instead (`eir`, `name-request`) |
+| `--sink [case ...]` | Run the A2DP sink tool cases instead: a simulated phone replays each codec's stream to BlueCaster, plus volume, a stream to headphones at the same time, and BlueCaster to BlueCaster |
 | `--link [case ...]` | Run the link cases instead (`disconnect`, `device-link`, `device-a2dp`, `device-stream`, `restart-on-link`) |
 | `--duration <s>` | Seconds of streaming per codec (default 5) |
 | `--max-packet <bytes>` | Passed to BlueCaster (max media packet size, see [Usage](usage)) |

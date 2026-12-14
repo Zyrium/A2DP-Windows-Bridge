@@ -37,6 +37,8 @@ def add_arguments(parser):
                              'link (drop) or has no key (key-missing, 0x06)')
     parser.add_argument('--iso-buffers', type=int, metavar='N',
                         help="BlueCaster's controller reports N ISO buffers (LE Read Buffer Size v2)")
+    parser.add_argument('--iso-packet-length', type=int, metavar='BYTES',
+                        help="BlueCaster's controller reports ISO packets of this length (LE Read Buffer Size v2)")
     parser.add_argument('--completion-delay-ms', type=float, metavar='MS',
                         help="BlueCaster's controller sends Number Of Completed Packets MS after delivering "
                              'an SDU (and reports the matching flush timeout)')
@@ -56,6 +58,8 @@ def configure_sink(sink, args):
     controller.REENCRYPT_FAIL = args.reencrypt_fail
     if args.iso_buffers is not None:
         controller.ISO_BUFFERS = args.iso_buffers
+    if args.iso_packet_length is not None:
+        controller.ISO_PACKET_LENGTH = args.iso_packet_length
     if args.completion_delay_ms:
         controller.COMPLETION_DELAY_S = args.completion_delay_ms / 1000
     if args.withhold_completions is not None:

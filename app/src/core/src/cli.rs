@@ -68,23 +68,28 @@ Usage: bluecaster-core --cli [-d XX:XX:XX:XX:XX:XX] [options]
                         for aptX Adaptive (other codecs: hq, their highest bit rate)
   -a                    adaptive bit rate (LDAC, LHDC V5, aptX Adaptive; SBC / SBC XQ: bitpool)
   --lhdcv5-ll           LHDC V5 low latency, where the device lists it
+  --earbuds-ll          Huawei earbuds' low latency on (developer mode)
   --aptxad-source-timed aptX Adaptive source-timed (the Bose QC Ultra)
   --fallback            a codec -c the device does not offer falls back to the
                         best one it offers (as the app does), instead of an error
   --force-codec         a codec -c the device does not offer is asked for anyway
   --unlisted-options    the codec's settings beyond what the device lists
-  -m <mode>             capture: loopback (default), virtual, app
+  -m <mode>             capture: loopback (default), virtual, app, bluetooth (with
+                        --a2dp-sink: what the sink receives; in place of --test-tone),
+                        pc_link (what another PC sends over the PC audio link, on
+                        --pc-link-port; in place of --test-tone)
   --audio-device <id>   render device for -m virtual
   --app <exe>           executable for -m app
   --rate <hz>           capture sample rate (default: 48 kHz, or the best the device lists)
   --bits <16|24>        bit depth (default: 24 where the codec carries it)
-  --max-packet <bytes>  max media packet size (679-1679, default 1023)
+  --max-packet <bytes>  max media packet size (679-1679, default 1005)
   --sbc-blocks <n>      SBC / SBC XQ block length: 4, 8, 12, 16 (default)
   --sbc-subbands <n>    SBC / SBC XQ subbands: 4, 8 (default)
   --sbc-alloc <method>  SBC / SBC XQ allocation: loudness (default), snr
   --sbc-mode <mode>     SBC channel mode: joint_stereo (default), stereo,
                         mono (dual channel: -c sbcxq)
-  --sbc-bitpool <n>     SBC / SBC XQ bitpool (default: by quality)
+  --sbc-bitpool <n>     SBC / SBC XQ bitpool (default: by quality); above
+                        53 (up to 250) with --unlisted-options
   --afh <policy>        auto, off or Wi-Fi channels to avoid such as 6,11;
                         blend-mild, blend-medium, blend-strong
   --remote-sink <host[:port]|auto>
@@ -104,10 +109,24 @@ LE Audio (experimental, LC3 over LE isochronous channels):
   --le-audio            stream to the LE Audio device -d (BAP unicast, LC3)
   --le-device <address> another device of the group (e.g. the second earbud)
   --le-preset <name>    use only this BAP configuration (e.g. 48_2_2, 16_2_1)
+  --le-replay <file>    developer: Game Mode without an encoder: send
+                        the frames of a lea_probe capture (sdus-*-rx.bin:
+                        one file of joint-stereo frames, or one per earbud,
+                        left first) with the reference dongle's
+                        configuration (preset game_48, Game context)
+  --le-game-mode        developer: Game Mode (vendor codec, experimental) with
+                        its encoder, as the reference dongle configures it (a build
+                        with the le-game-codec feature only)
+  --le-replay-lead <s>  with --le-replay: empty SDUs this long first, as the
+                        the reference dongle sends them until audio plays (a long one:
+                        empty SDUs only)
   --le-low-latency      GMAP low latency (7.5 / 10 ms frames) for a gaming headset
   --le-game-mic <name>  with --le-preset and the microphone: the Game context
                         for playback next to this microphone preset (e.g.
                         16_1_1); the usual configuration when that fails
+  --le-mic-game-any-chip  without low latency and with the microphone: the
+                        Game context for one stereo headset of any controller,
+                        not only Qualcomm's
   --le-scan [seconds]   list the LE Audio devices nearby and exit
   --qcy-probe [seconds] QCY earbuds (MeloBuds N70): scan, connect for GATT only (no
                         pairing) and read their state with read-only queries; -d <address>
@@ -187,6 +206,9 @@ Headset microphone:
   --mic-gain <db>       the microphone's gain (-12 to 24; default 0)
   --mic-noise-suppression
                         suppress noise on the microphone
+  --mic-compressor <percent>
+                        even out the microphone's level (0 to 100; default 0:
+                        off)
 
 Keyboards and mice (experimental):
   --asha <address>[,<address>]
@@ -229,6 +251,53 @@ Keyboards and mice (experimental):
                         (as the app's 30 s check); otherwise it is removed.
                         Prints 'hid check waiting', then 'hid check
                         confirmed' or 'hid check removed <reason>'
+
+A2DP sink (developer tool):
+  --a2dp-sink           the PC as a Bluetooth speaker: discoverable for a few
+                        minutes, a phone or another PC connects and plays to
+                        the default output (or --audio-device's), until
+                        --duration or Ctrl+C. Prints 'sink: <state>' lines
+  --sink-output <path>  with --a2dp-sink: write what is played to this stereo
+                        WAV file instead
+                        With -d or --auracast and -m bluetooth, the stream sends
+                        what the sink receives (not played on the PC meanwhile)
+  --sink-adapter <id>   with --a2dp-sink: receive on this second adapter (its
+                        instance ID, as -u takes it) in a process of its own
+  --sink-hci-tcp <host:port>
+                        with --a2dp-sink: receive on a second virtual
+                        controller (tools/emu) in a process of its own
+  --sink-codecs <codec>[,<codec>]
+                        with --a2dp-sink: offer only these codecs (sbc, aac,
+                        aptx, aptxhd, aptxll, faststream, opus, opus05, ssc;
+                        SBC always). Default: all but opus
+
+PC audio link (developer tool):
+  --pc-link-send <host> send this PC's audio (the test tone with --test-tone) to
+                        the PC at <host> (an address or a name, optionally with
+                        :<port>) and nothing else: no Bluetooth. Prints
+                        'pc link: <state>' lines until --duration or Ctrl+C
+  --pc-link-port <port> the UDP port: with --pc-link-send the receiving PC's,
+                        with -m pc_link the one listened on (default 51210)
+  --pc-link-key <hex>   with --pc-link-send and -m pc_link: a test pairing, the
+                        same 64 hex digits on both PCs, in place of pairing
+                        them. Without it: the PCs paired in the settings folder
+  --pc-link-pairing     with -m pc_link: opens pairing and prints its code
+  --pc-link-pair <code> with --pc-link-send: pairs with the PC at <host> first,
+                        with the code it shows (kept in the settings folder)
+
+More headphones (developer tool):
+  --also <address>[,<address>]
+                        with -d: these headphones (up to 3) play the same
+                        audio beside it, each with its own codec, aligned by
+                        the delays they report
+  --also-at <s>         join them this many seconds into the stream (default 0)
+  --also-for <s>        remove them again after this many seconds of playing
+  --also-offset <ms>    play them this much later (-500 to 500)
+  --also-codec <codec>[,<codec>]
+                        their codec (default auto): one for all, or one per
+                        headphone in --also's order
+  --also-codec-at <s>   switch to --also-codec this many seconds after they
+                        join (Auto until then)
 
 Development / testing:
   --hci-tcp <host:port> H4 over TCP to a virtual controller (tools/emu)
@@ -273,6 +342,9 @@ Development / testing:
   --noise-control <off|anc|transparency|adaptive>
                         AirPods: ask for this listening mode once the earbuds
                         offer it
+  --listen-idle         before the first session, start Bluetooth and wait
+                        for the headphones to connect to the PC on their own,
+                        as the app does while nothing is streaming
   --restart-on-link     start the session again as soon as its link is up, as
                         a setting changed while connecting does
   --restart-streaming <s>
@@ -304,6 +376,8 @@ struct Args {
     abr: bool,
     /// --lhdcv5-ll: LHDC V5 low latency (issue #543)
     lhdcv5_low_latency: bool,
+    /// --earbuds-ll: Huawei earbuds' low latency on (issue #842)
+    earbuds_low_latency: bool,
     /// --aptxad-source-timed: aptX Adaptive source-timed (Bose QC Ultra)
     aptxad_source_timed: bool,
     /// --fallback: a codec the device does not offer falls back, as a profile's
@@ -338,7 +412,8 @@ struct Args {
     mic_rate: Option<u32>,
     /// --eq: the playback EQ's points (empty: off)
     eq: Vec<dsp::EqBand>,
-    /// --mic-gain, --mic-noise-suppression: the microphone's processing
+    /// --mic-gain, --mic-noise-suppression, --mic-compressor: the
+    /// microphone's processing
     mic_processing: ipc::MicProcessing,
     /// --headset-mic-toggle: headset mode on and off at these seconds
     headset_mic_toggle: Option<(u64, u64)>,
@@ -364,6 +439,9 @@ struct Args {
     /// --restart: between sessions Bluetooth is restarted instead, as on
     /// the Adapters page, and the session connects again (issue #86)
     restart: bool,
+    /// --listen-idle: the first session starts once the device connected to
+    /// the PC by itself ([`Service::listen_while_idle`])
+    listen_idle: bool,
     /// --restart-on-link: the first session starts again once its link is up
     restart_on_link: bool,
     /// --restart-streaming: the first session starts again this many
@@ -374,6 +452,45 @@ struct Args {
     le: LeArgs,
     hid: HidArgs,
     asha: AshaArgs,
+    /// --a2dp-sink: the A2DP sink tool, and --sink-output's WAV file
+    sink: bool,
+    sink_output: Option<String>,
+    /// --sink-adapter / --sink-hci-tcp: the tool on a second adapter
+    sink_adapter: Option<String>,
+    sink_hci_tcp: Option<String>,
+    /// --sink-codecs: the codecs the tool offers (None: the default ones)
+    sink_codecs: Option<Vec<CodecKind>>,
+    also: AlsoArgs,
+    /// --pc-link-send: only the PC audio link's send role, to this host
+    pc_link_send: Option<String>,
+    /// --pc-link-port (None: ipc::PC_LINK_PORT)
+    pc_link_port: Option<u16>,
+    /// --pc-link-key: the test pairing's key
+    pc_link_key: Option<[u8; 32]>,
+    /// --pc-link-pairing: -m pc_link opens pairing
+    pc_link_pairing: bool,
+    /// --pc-link-pair: --pc-link-send pairs first with this code
+    pc_link_pair: Option<String>,
+    /// --pc-link-mic (hidden, tests): --pc-link-send asks for the receiving
+    /// PC's headset microphone and plays it on this output (or WAV file)
+    pc_link_mic: Option<String>,
+}
+
+/// More headphones (developer tool) options
+#[derive(Debug, Default, PartialEq, Eq)]
+struct AlsoArgs {
+    /// --also: the further headphones
+    devices: Vec<[u8; 6]>,
+    /// --also-at: seconds into the stream they join
+    at: u64,
+    /// --also-for: seconds they play before they are removed
+    seconds: Option<u64>,
+    /// --also-offset (ms)
+    offset_ms: i32,
+    /// --also-codec: one for all, or one each (None: Auto)
+    codecs: Vec<Option<CodecKind>>,
+    /// --also-codec-at: seconds after they joined the codecs are set
+    codec_at: Option<u64>,
 }
 
 /// Hearing aids (ASHA, a proof of concept) options
@@ -419,8 +536,18 @@ struct LeArgs {
     /// --le-device: more devices of the group (after -d)
     devices: Vec<String>,
     preset: Option<String>,
+    /// --le-replay: captured vendor-codec SDU files (left first) sent in
+    /// place of an encoder (Game Mode)
+    replay: Vec<String>,
+    /// --le-replay-lead: milliseconds of empty SDUs before the replay
+    replay_lead_ms: u32,
+    /// --le-game-mode: Game Mode with its encoder (le-game-codec feature)
+    game_mode: bool,
     /// --le-game-mic: the microphone preset of LC3 manual's Game context
     game_mic: Option<String>,
+    /// --le-mic-game-any-chip: the Game context next to the microphone for
+    /// one stereo headset of any controller (issue #799)
+    mic_game_any_chip: bool,
     sim_volume: Option<String>,
     low_latency: bool,
     /// --le-scan [seconds]
@@ -468,6 +595,16 @@ impl LeArgs {
     /// preset wins: the message to print then.
     fn request(&self) -> (bt_host::LeStreamRequest, bool, Option<&'static str>) {
         let mut request = bt_host::LeStreamRequest::default();
+        if !self.replay.is_empty() || self.game_mode {
+            // Game Mode as the reference dongle asks for it: its preset, the Game
+            // context (--le-preset may still name another)
+            request.preset_order = vec![le_audio::presets::game_preset().name];
+            request.sinks_follow_microphone = false;
+            request.contexts = le_audio::defs::CONTEXT_GAME;
+            // Earbuds of one channel each: one ASE and CIS per channel (a
+            // stereo device takes the joint-stereo frame in one ASE)
+            request.prefer_two_channel_ase = false;
+        }
         if let Some(p) = &self.preset {
             request.preset_order = vec![p.clone()];
             // An explicit preset is the sinks' one, microphone or not
@@ -494,6 +631,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         quality: Quality::High,
         abr: false,
         lhdcv5_low_latency: false,
+        earbuds_low_latency: false,
         aptxad_source_timed: false,
         fallback: false,
         force_codec: false,
@@ -532,12 +670,25 @@ fn parse(args: &[String]) -> Result<Args, String> {
         duration: None,
         sessions: 1,
         restart: false,
+        listen_idle: false,
         restart_on_link: false,
         restart_streaming: None,
         wait_off: false,
         le: LeArgs::default(),
         hid: HidArgs::default(),
         asha: AshaArgs::default(),
+        sink: false,
+        sink_output: None,
+        sink_adapter: None,
+        sink_hci_tcp: None,
+        sink_codecs: None,
+        also: AlsoArgs::default(),
+        pc_link_send: None,
+        pc_link_port: None,
+        pc_link_key: None,
+        pc_link_pairing: false,
+        pc_link_pair: None,
+        pc_link_mic: None,
     };
     let mut it = args.iter().peekable();
     let value = |it: &mut std::iter::Peekable<std::slice::Iter<String>>, name: &str| {
@@ -567,6 +718,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "-q" => a.quality = Quality::from_key(&value(&mut it, "-q")?.to_lowercase()),
             "-a" => a.abr = true,
             "--lhdcv5-ll" => a.lhdcv5_low_latency = true,
+            "--earbuds-ll" => a.earbuds_low_latency = true,
             "--aptxad-source-timed" => a.aptxad_source_timed = true,
             "--fallback" => a.fallback = true,
             "--force-codec" => a.force_codec = true,
@@ -611,8 +763,8 @@ fn parse(args: &[String]) -> Result<Args, String> {
             }
             "--sbc-bitpool" => {
                 a.sbc_bitpool = value(&mut it, "--sbc-bitpool")?.parse().map_err(|_| "bad --sbc-bitpool")?;
-                if !(2..=53).contains(&a.sbc_bitpool) {
-                    return Err("--sbc-bitpool takes 2 to 53".into());
+                if !(2..=codec::sbc::SBC_UNLISTED_MAX_BITPOOL).contains(&a.sbc_bitpool) {
+                    return Err("--sbc-bitpool takes 2 to 250".into());
                 }
             }
             "--afh" => a.afh = Some(value(&mut it, "--afh")?),
@@ -659,6 +811,12 @@ fn parse(args: &[String]) -> Result<Args, String> {
                 a.mic_processing.suppression = 100;
                 a.mic_processing.enabled = true;
             }
+            "--mic-compressor" => {
+                let v = value(&mut it, "--mic-compressor")?;
+                a.mic_processing.compressor =
+                    v.parse::<u8>().ok().filter(|v| *v <= 100).ok_or("--mic-compressor takes 0 to 100 (percent)")?;
+                a.mic_processing.enabled = true;
+            }
             "--mic-rate" => {
                 let v = value(&mut it, "--mic-rate")?;
                 a.mic_rate = Some(v.parse::<u32>().ok().filter(|&hz| hz > 0).ok_or("--mic-rate takes a rate in Hz")?);
@@ -684,7 +842,60 @@ fn parse(args: &[String]) -> Result<Args, String> {
             }
             "--script" => a.script = Some(value(&mut it, "--script")?.into()),
             "--allow-writes" => a.allow_writes = true,
+            "--a2dp-sink" => a.sink = true,
+            "--sink-output" => a.sink_output = Some(value(&mut it, "--sink-output")?),
+            "--also" => {
+                for d in value(&mut it, "--also")?.split(',').map(str::trim).filter(|d| !d.is_empty()) {
+                    a.also.devices.push(parse_device_address(d).ok_or(format!("Invalid Bluetooth address: {d}"))?);
+                }
+            }
+            "--also-at" => a.also.at = value(&mut it, "--also-at")?.parse().map_err(|_| "--also-at takes seconds")?,
+            "--also-for" => {
+                a.also.seconds = Some(value(&mut it, "--also-for")?.parse().map_err(|_| "--also-for takes seconds")?)
+            }
+            "--also-offset" => {
+                a.also.offset_ms = value(&mut it, "--also-offset")?
+                    .parse()
+                    .ok()
+                    .filter(|ms: &i32| ms.abs() <= bluecaster_core::multi_out::MAX_OFFSET_MS)
+                    .ok_or("--also-offset takes -500 to 500 ms")?
+            }
+            "--also-codec" => {
+                for c in value(&mut it, "--also-codec")?.split(',').map(str::trim) {
+                    a.also.codecs.push(if c.eq_ignore_ascii_case("auto") {
+                        None
+                    } else {
+                        Some(CodecKind::from_key(c).ok_or(format!("Unknown codec for --also-codec: {c}"))?)
+                    });
+                }
+            }
+            "--also-codec-at" => {
+                a.also.codec_at =
+                    Some(value(&mut it, "--also-codec-at")?.parse().map_err(|_| "--also-codec-at takes seconds")?)
+            }
+            "--sink-adapter" => a.sink_adapter = Some(value(&mut it, "--sink-adapter")?),
+            "--sink-hci-tcp" => a.sink_hci_tcp = Some(value(&mut it, "--sink-hci-tcp")?),
+            "--sink-codecs" => {
+                let v = value(&mut it, "--sink-codecs")?;
+                let keys: Vec<&str> = v.split(',').collect();
+                a.sink_codecs = Some(
+                    codec::caps::sink_codecs_from_keys(&keys)
+                        .map_err(|c| format!("Unknown codec for --sink-codecs: {c}"))?,
+                );
+            }
             "--hci-tcp" => a.hci_tcp = Some(value(&mut it, "--hci-tcp")?),
+            "--pc-link-send" => a.pc_link_send = Some(value(&mut it, "--pc-link-send")?),
+            "--pc-link-key" => {
+                let v = value(&mut it, "--pc-link-key")?;
+                a.pc_link_key = Some(parse_key(&v).ok_or("--pc-link-key takes 64 hex digits")?);
+            }
+            "--pc-link-pairing" => a.pc_link_pairing = true,
+            "--pc-link-pair" => a.pc_link_pair = Some(value(&mut it, "--pc-link-pair")?),
+            "--pc-link-mic" => a.pc_link_mic = Some(value(&mut it, "--pc-link-mic")?),
+            "--pc-link-port" => {
+                let v = value(&mut it, "--pc-link-port")?;
+                a.pc_link_port = Some(v.parse().map_err(|_| "--pc-link-port takes a port (0 to 65535)")?);
+            }
             "--hci-capture" => a.hci_capture = Some(value(&mut it, "--hci-capture")?.into()),
             "--hci-capture-keep" => {
                 a.hci_capture_keep = match value(&mut it, "--hci-capture-keep")?.as_str() {
@@ -714,6 +925,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
                 }
             }
             "--restart" => a.restart = true,
+            "--listen-idle" => a.listen_idle = true,
             "--restart-on-link" => a.restart_on_link = true,
             "--restart-streaming" => {
                 a.restart_streaming =
@@ -742,7 +954,22 @@ fn parse(args: &[String]) -> Result<Args, String> {
                 a.le.devices.push(value(&mut it, "--le-device")?);
             }
             "--le-preset" => a.le.preset = Some(value(&mut it, "--le-preset")?),
+            "--le-replay-lead" => {
+                let v = value(&mut it, "--le-replay-lead")?;
+                let s: f64 =
+                    v.parse().ok().filter(|s: &f64| *s >= 0.0).ok_or("--le-replay-lead takes seconds (e.g. 1.5)")?;
+                a.le.replay_lead_ms = (s * 1000.0).min(f64::from(u32::MAX)) as u32;
+            }
+            "--le-replay" => {
+                a.le.on = true;
+                a.le.replay.push(value(&mut it, "--le-replay")?);
+            }
+            "--le-game-mode" => {
+                a.le.on = true;
+                a.le.game_mode = true;
+            }
             "--le-game-mic" => a.le.game_mic = Some(value(&mut it, "--le-game-mic")?),
+            "--le-mic-game-any-chip" => a.le.mic_game_any_chip = true,
             "--le-sim-volume" => a.le.sim_volume = Some(value(&mut it, "--le-sim-volume")?),
             "--le-low-latency" => a.le.low_latency = true,
             "--le-scan" => {
@@ -865,6 +1092,42 @@ fn parse(args: &[String]) -> Result<Args, String> {
     if a.hid.confirm.is_some() && a.hid.connect.is_none() {
         return Err("--hid-confirm needs --hid-connect".into());
     }
+    if a.also.devices.is_empty()
+        && (a.also.at != 0 || a.also.seconds.is_some() || a.also.offset_ms != 0 || !a.also.codecs.is_empty())
+    {
+        return Err("--also-at, --also-for, --also-offset and --also-codec need --also".into());
+    }
+    if a.also.codecs.len() > 1 && a.also.codecs.len() != a.also.devices.len() {
+        return Err("--also-codec takes one codec, or one for each headphone of --also".into());
+    }
+    if a.also.codec_at.is_some() && a.also.codecs.is_empty() {
+        return Err("--also-codec-at needs --also-codec".into());
+    }
+    if a.also.devices.len() > bluecaster_core::multi_out::MAX_OUTPUTS {
+        return Err(format!("--also takes up to {} headphones", bluecaster_core::multi_out::MAX_OUTPUTS));
+    }
+    if !a.also.devices.is_empty() && (a.device.is_none() || a.le.on) {
+        return Err("--also needs -d (an A2DP stream)".into());
+    }
+    if a.pc_link_port.is_some() && a.pc_link_send.is_none() && a.mode != "pc_link" {
+        return Err("--pc-link-port needs --pc-link-send or -m pc_link".into());
+    }
+    if a.pc_link_send.as_deref().is_some_and(|h| h.trim().is_empty()) {
+        return Err("--pc-link-send needs the receiving PC's address".into());
+    }
+    let pc_link = a.pc_link_send.is_some() || a.mode == "pc_link";
+    if !pc_link && a.pc_link_key.is_some() {
+        return Err("--pc-link-key needs --pc-link-send or -m pc_link".into());
+    }
+    if (a.pc_link_pair.is_some() || a.pc_link_mic.is_some()) && a.pc_link_send.is_none() {
+        return Err("--pc-link-pair and --pc-link-mic need --pc-link-send".into());
+    }
+    if a.pc_link_pairing && a.mode != "pc_link" {
+        return Err("--pc-link-pairing needs -m pc_link".into());
+    }
+    if a.pc_link_key.is_some() && (a.pc_link_pair.is_some() || a.pc_link_pairing) {
+        return Err("--pc-link-key is a test pairing: not with --pc-link-pair or --pc-link-pairing".into());
+    }
     if a.asha.aids.is_empty() && (a.asha.delay_ms != 0 || a.asha.volume.is_some()) {
         return Err("--asha-delay and --asha-volume need --asha".into());
     }
@@ -898,6 +1161,10 @@ fn parse(args: &[String]) -> Result<Args, String> {
         if !listed {
             return Err("--hid-connect needs the same address as a --hid-device or --hid-le-device".into());
         }
+    }
+    // Above 53 only with the settings not held to the device's list (issue #839)
+    if a.sbc_bitpool > 53 && !a.unlisted_options {
+        return Err("--sbc-bitpool above 53 needs --unlisted-options".into());
     }
     Ok(a)
 }
@@ -939,6 +1206,11 @@ pub fn run(args: &[String]) -> i32 {
         let _ = ctrlc::set_handler(move || running.store(false, Ordering::Release));
     }
 
+    // Only the PC audio link's sending side: no service, no Bluetooth
+    if let Some(host) = &a.pc_link_send {
+        return pc_link_send(&a, host, &running);
+    }
+
     match (&a.hci_tcp, &a.usb) {
         (Some(addr), usb) => {
             outln!("Transport: H4 over TCP to {addr} (development / testing)");
@@ -973,8 +1245,11 @@ pub fn run(args: &[String]) -> i32 {
         },
         tx,
     ));
+    // --sink-hci-tcp: the tool's own process on the emulator's second
+    // virtual controller (also for sink.start over --ipc)
+    service.set_sink_tcp(a.sink_hci_tcp.clone());
     if a.ipc {
-        serve_ipc(service.clone());
+        serve_ipc(service.clone(), a.sink);
     }
     if !a.eq.is_empty() {
         let eq = bluecaster_core::media_eq::MediaEq { enabled: true, bands: a.eq.clone() };
@@ -985,6 +1260,14 @@ pub fn run(args: &[String]) -> i32 {
     // a stream started in headset mode would
     if a.headset_mic_toggle.is_some() {
         service.set_voice_offered(true);
+    }
+
+    // With a broadcast, the tool runs beside it (le_broadcast)
+    if a.sink && a.device.is_none() && a.le.broadcast.is_none() {
+        let code = sink_run(&a, &service, &running);
+        service.shutdown();
+        capture.stop();
+        return code;
     }
 
     if let Some(secs) = a.hid.test {
@@ -1224,7 +1507,12 @@ pub fn run(args: &[String]) -> i32 {
         }
     };
     bluecaster_core::measure::set_signal(a.test_signal);
-    let source = if a.test_tone {
+    let source = if a.mode == "bluetooth" {
+        SourceRequest::Received
+    } else if a.mode == "pc_link" {
+        pc_link_receive(&a, &service);
+        SourceRequest::PcLink
+    } else if a.test_tone {
         SourceRequest::TestTone
     } else {
         match a.mode.as_str() {
@@ -1251,6 +1539,7 @@ pub fn run(args: &[String]) -> i32 {
         quality: a.quality,
         abr: a.abr,
         lhdcv5_low_latency: a.lhdcv5_low_latency,
+        earbuds_low_latency: a.earbuds_low_latency,
         aptxad_source_timed: a.aptxad_source_timed,
         sbc_bitpool: a.sbc_bitpool,
         sbcxq_bitpool: a.sbc_bitpool,
@@ -1282,6 +1571,18 @@ pub fn run(args: &[String]) -> i32 {
 
     let mut code = 0;
     let mut request = request;
+    let mut also_run = AlsoRun::default();
+    if !a.also.devices.is_empty() {
+        service.outputs_allow();
+    }
+    // --a2dp-sink with -d: the sink tool beside the stream
+    if a.sink {
+        if let Err(e) = service.sink_start(sink_output(&a), sink_place(&a), sink_codecs(&a)) {
+            eoutln!("The A2DP sink did not start: {e}");
+            return stop(1);
+        }
+        print_sink_on(&service);
+    }
     for session in 1..=a.sessions {
         if session > 1 && a.restart {
             // Restart Bluetooth, as the Adapters page does: the session
@@ -1318,6 +1619,15 @@ pub fn run(args: &[String]) -> i32 {
             // LE Audio
             service.set_hearing_aids_cli(true);
         }
+        if a.listen_idle && session == 1 {
+            outln!("Listening while idle: {:?}", service.listen_while_idle());
+            if !device_back(&rx, device, &running) {
+                outln!("The device did not connect by itself");
+                code = 1;
+                break;
+            }
+            outln!("The device connected by itself, connecting");
+        }
         service.start_streaming(request.clone());
         if a.restart_on_link && session == 1 {
             let until = Instant::now() + Duration::from_secs(10);
@@ -1328,10 +1638,15 @@ pub fn run(args: &[String]) -> i32 {
             service.start_streaming(request.clone());
         }
         let restart = (session == 1).then_some(&request);
-        let duration_reached = stream_session(&a, &service, &rx, &running, &receiver, restart, &mut code);
+        let duration_reached =
+            stream_session(&a, &service, &rx, &running, &receiver, restart, &mut also_run, &mut code);
         if !duration_reached || code != 0 {
             break;
         }
+    }
+    if a.sink {
+        print_sink_totals(service.sink_status().as_ref());
+        service.sink_stop();
     }
     service.shutdown();
     capture.stop();
@@ -1353,11 +1668,104 @@ pub fn run(args: &[String]) -> i32 {
     code
 }
 
+/// --listen-idle: how long the device has to connect by itself
+const LISTEN_IDLE_WAIT: Duration = Duration::from_secs(30);
+
+/// --listen-idle: `device` connected to the PC by itself
+/// ([`ServiceEvent::DeviceBack`]); false after [`LISTEN_IDLE_WAIT`] or Ctrl+C
+fn device_back(rx: &mpsc::Receiver<ServiceEvent>, device: [u8; 6], running: &AtomicBool) -> bool {
+    let until = Instant::now() + LISTEN_IDLE_WAIT;
+    while Instant::now() < until && running.load(Ordering::Acquire) {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(ServiceEvent::DeviceBack(a)) if a == device => return true,
+            Ok(ServiceEvent::State(state, msg)) => outln!("[{state:?}] {msg}"),
+            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+        }
+    }
+    false
+}
+
 /// --sessions: the pause between Disconnect and the next Connect
 const SESSION_PAUSE: Duration = Duration::from_secs(3);
 
+/// --also: when the further headphones were added, and what was printed of
+/// them last
+#[derive(Default)]
+struct AlsoRun {
+    added: Option<Instant>,
+    removed: bool,
+    /// --also-codec was set
+    coded: bool,
+    shown: Vec<String>,
+}
+
+impl AlsoRun {
+    /// Adds and removes the further headphones as --also-at / --also-for
+    /// say, `since` the stream started; prints their state when it changes
+    fn tick(&mut self, a: &Args, service: &Service, since: Instant) {
+        if a.also.devices.is_empty() {
+            return;
+        }
+        if self.added.is_none() && since.elapsed() >= Duration::from_secs(a.also.at) {
+            self.added = Some(Instant::now());
+            for &d in &a.also.devices {
+                match service.outputs_add(d, String::new()) {
+                    Ok(()) => {
+                        service.outputs_offset(d, a.also.offset_ms);
+                        outln!("More headphones: {} added", bt_host::addr_str(&d));
+                    }
+                    Err(e) => outln!("More headphones: {} not added ({e})", bt_host::addr_str(&d)),
+                }
+            }
+        }
+        if let Some(added) = self.added
+            && !self.coded
+            && !a.also.codecs.is_empty()
+            && added.elapsed() >= Duration::from_secs(a.also.codec_at.unwrap_or(0))
+        {
+            self.coded = true;
+            for (i, &d) in a.also.devices.iter().enumerate() {
+                let codec = a.also.codecs.get(i).or(a.also.codecs.first()).copied().flatten();
+                service.outputs_codec(d, codec);
+                outln!("More headphones: {} codec {}", bt_host::addr_str(&d), codec.map_or("Auto", |k| k.name()));
+            }
+        }
+        if let (Some(added), Some(secs), false) = (self.added, a.also.seconds, self.removed)
+            && added.elapsed() >= Duration::from_secs(secs)
+        {
+            self.removed = true;
+            for &d in &a.also.devices {
+                service.outputs_remove(d);
+                outln!("More headphones: {} removed", bt_host::addr_str(&d));
+            }
+        }
+        let lines: Vec<String> = service
+            .outputs_status()
+            .iter()
+            .map(|o| {
+                format!(
+                    "More headphones: {} {}{}, delay report {}, {} ms added",
+                    bt_host::addr_str(&o.addr),
+                    o.phase.key(),
+                    o.codec.as_ref().map_or(String::new(), |c| format!(" {c}")),
+                    o.reported_ms.map_or("none".into(), |r| format!("{r} ms")),
+                    o.added_ms
+                )
+            })
+            .collect();
+        for l in &lines {
+            if !self.shown.contains(l) {
+                outln!("{l}");
+            }
+        }
+        self.shown = lines;
+    }
+}
+
 /// One stream until --duration, Ctrl+C, an error or the end of the
 /// session; true when --duration ended it
+#[allow(clippy::too_many_arguments)]
 fn stream_session(
     a: &Args,
     service: &Service,
@@ -1365,6 +1773,7 @@ fn stream_session(
     running: &AtomicBool,
     receiver: &bluecaster_core::receiver::ReceiverClient,
     restart: Option<&StreamRequest>,
+    also: &mut AlsoRun,
     code: &mut i32,
 ) -> bool {
     let mut streaming_since: Option<Instant> = None;
@@ -1393,6 +1802,9 @@ fn stream_session(
             toggles.remove(0);
             let taken = service.set_headset_mic(mode, a.mic_output.clone(), a.voice_codec);
             outln!("Headset mode {} at {at} s{}", mode.as_str(), if taken { "" } else { " (not taken)" });
+        }
+        if let Some(since) = streaming_since {
+            also.tick(a, service, since);
         }
         if a.remote_sink.is_some() && streaming_since.is_some() && last_summary.elapsed() >= Duration::from_secs(5) {
             last_summary = Instant::now();
@@ -1461,17 +1873,26 @@ fn stream_session(
             // LE Audio runs in le_run, not here
             Ok(ServiceEvent::MicRates(_)) => {}
             Ok(ServiceEvent::OtherDeviceBack(a)) => outln!("Another device connected: {}", bt_host::addr_str(&a)),
+            Ok(ServiceEvent::DeviceBack(a)) => outln!("Saved device connected: {}", bt_host::addr_str(&a)),
             // The loader's own log lines say it
             Ok(ServiceEvent::Loader(_)) => {}
             // The shared radio: the Adapter screen's, not the CLI's
             Ok(ServiceEvent::SharedRadio(_)) => {}
             // The set is kept with the saved device; merging is the UI core's
             Ok(ServiceEvent::LeSetLearned) => {}
+            // The entry moved already; profiles are the UI core's
+            Ok(ServiceEvent::LeIdentityLearned(_)) => {}
             // Over TCP there is no USB adapter to tell
-            Ok(ServiceEvent::Adapter(_)) => {}
+            Ok(ServiceEvent::Adapter(..)) => {}
             // Keyboards and mice have their own mode (--hid-test)
             Ok(
-                ServiceEvent::HidDevices | ServiceEvent::HidPasskey | ServiceEvent::HidCheck | ServiceEvent::HidHealth,
+                ServiceEvent::HidDevices
+                | ServiceEvent::HidPasskey
+                | ServiceEvent::HidCheck
+                | ServiceEvent::HidHealth
+                | ServiceEvent::Sink
+                | ServiceEvent::Outputs
+                | ServiceEvent::PcLink,
             ) => {}
             // --ipc: the clients get the button
             Ok(ServiceEvent::Button(b)) => {
@@ -1499,8 +1920,9 @@ static IPC_STATE: std::sync::OnceLock<Arc<crate::state::CoreState>> = std::sync:
 /// --ipc: the IPC pipe of this test instance, for the run (the emulator's
 /// RFCOMM passthrough and button cases). The state the clients see is not
 /// kept up to date: the service's events stay with the command line, which
-/// passes on only the headphone buttons.
-fn serve_ipc(service: Arc<Service>) {
+/// passes on only the headphone buttons. With `sampler` (--a2dp-sink) the
+/// link samples run too (diag.subscribe link: the sink tool's reception).
+fn serve_ipc(service: Arc<Service>, sampler: bool) {
     let spawned = std::thread::Builder::new().name("ipc".into()).spawn(move || {
         let rt = match tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() {
             Ok(rt) => rt,
@@ -1514,6 +1936,9 @@ fn serve_ipc(service: Arc<Service>) {
         let _ = IPC_STATE.set(state.clone());
         let (name, old_name) = (ipc::pipe_name(&sid), ipc::old_pipe_name(&sid));
         outln!("IPC: serving the pipe of instance {}", ipc::instance_suffix().trim_start_matches('-'));
+        if sampler {
+            rt.spawn(crate::resident::sampler(state.clone()));
+        }
         if let Err(e) = rt.block_on(crate::server::serve(state, name, old_name)) {
             eoutln!("IPC server: {e}");
         }
@@ -1593,6 +2018,287 @@ fn parse_hid_le_address(s: &str) -> Option<bt_host::LeAddr> {
 /// --hid-test: Bluetooth with keyboards and mice forced on and nothing
 /// streamed; a count line a second, then a final one. Counts only: nothing
 /// of what was typed or moved, and no address.
+/// --a2dp-sink: the A2DP sink tool until --duration (counted from the
+/// first packet; without one until Ctrl+C), its state printed whenever it
+/// changes, the counts at the end
+fn sink_output(a: &Args) -> bluecaster_core::sink::SinkOutput {
+    match &a.sink_output {
+        Some(path) => bluecaster_core::sink::SinkOutput::Wav(path.into()),
+        None => bluecaster_core::sink::SinkOutput::Device(a.audio_device.clone()),
+    }
+}
+
+/// The sink's counts at the end of a run (run_test.py reads this line)
+fn print_sink_totals(s: Option<&ipc::SinkState>) {
+    match s {
+        Some(s) => outln!(
+            "sink: totals: codec {}, {} packets, {} lost, {} errors, {} late",
+            s.codec.as_deref().unwrap_or("-"),
+            s.packets,
+            s.lost,
+            s.errors,
+            s.late
+        ),
+        None => outln!("sink: totals: the tool was not on"),
+    }
+    if let Some(s) = s {
+        outln!("sink: {}", sink_drift_text(s));
+    }
+}
+
+/// The playback's figures beside the counts: the clock correction in
+/// effect, the buffer, and audio dropped or played as silence
+fn sink_drift_text(s: &ipc::SinkState) -> String {
+    format!(
+        "drift {}, buffer {}, {} dropped frames",
+        s.drift_ppm.map_or_else(|| "-".to_string(), |p| format!("{p:+} ppm")),
+        s.buffer_ms.map_or_else(|| "-".to_string(), |b| format!("{b} ms")),
+        s.dropped_frames
+    )
+}
+
+/// --sink-adapter / --sink-hci-tcp: on a second adapter, else on the stack
+/// of the stream
+fn sink_place(a: &Args) -> bluecaster_core::sink::SinkPlace {
+    match (&a.sink_adapter, &a.sink_hci_tcp) {
+        (Some(id), _) => bluecaster_core::sink::SinkPlace::from_id(id),
+        // Any adapter: Service::set_sink_tcp makes it the virtual one
+        (None, Some(addr)) => bluecaster_core::sink::SinkPlace::from_id(addr),
+        (None, None) => bluecaster_core::sink::SinkPlace::Shared,
+    }
+}
+
+/// --sink-codecs, else the tool's default codecs
+fn sink_codecs(a: &Args) -> Vec<CodecKind> {
+    a.sink_codecs.clone().unwrap_or_else(codec::caps::sink_default_codecs)
+}
+
+/// The tool is on (run_test.py waits for this line, and reads the process
+/// id of the second adapter's process)
+fn print_sink_on(service: &Service) {
+    match service.sink_child_pid() {
+        Some(pid) => outln!("sink: on, discoverable, second adapter process {pid}"),
+        None => outln!("sink: on, discoverable"),
+    }
+}
+
+fn sink_run(a: &Args, service: &Service, running: &AtomicBool) -> i32 {
+    if let Err(e) = service.sink_start(sink_output(a), sink_place(a), sink_codecs(a)) {
+        eoutln!("The A2DP sink did not start: {e}");
+        return 1;
+    }
+    print_sink_on(service);
+    let mut last = String::new();
+    let mut since: Option<Instant> = None;
+    let mut last_stats: Option<Instant> = None;
+    let mut status = None;
+    while running.load(Ordering::Acquire) {
+        std::thread::sleep(Duration::from_millis(100));
+        status = service.sink_status();
+        let Some(s) = status.as_ref() else {
+            eoutln!("sink: the tool ended");
+            return 1;
+        };
+        let line = format!(
+            "connected {}, codec {}, {}{}",
+            s.connected,
+            s.codec.as_deref().unwrap_or("-"),
+            if s.streaming { "streaming" } else { "not streaming" },
+            s.volume.map(|v| format!(", volume {v}%")).unwrap_or_default()
+        );
+        if line != last {
+            outln!("sink: {line}");
+            last = line;
+        }
+        if since.is_none() && s.packets > 0 {
+            since = Some(Instant::now());
+        }
+        // Once a second while a stream runs: the counts and the drift
+        if s.streaming && last_stats.is_none_or(|t: Instant| t.elapsed() >= Duration::from_secs(1)) {
+            last_stats = Some(Instant::now());
+            outln!(
+                "sink: stats: {} packets, {} lost, {} errors, {} late, {}",
+                s.packets,
+                s.lost,
+                s.errors,
+                s.late,
+                sink_drift_text(s)
+            );
+        }
+        if let (Some(t), Some(d)) = (since, a.duration)
+            && t.elapsed() >= Duration::from_secs(d)
+        {
+            outln!(
+                "
+--duration {d} s reached"
+            );
+            break;
+        }
+    }
+    print_sink_totals(status.as_ref());
+    service.sink_stop();
+    0
+}
+
+/// --pc-link-key: 64 hex digits (either case) as 32 bytes
+fn parse_key(text: &str) -> Option<[u8; 32]> {
+    let text = text.trim().as_bytes();
+    if text.len() != 64 {
+        return None;
+    }
+    let mut key = [0u8; 32];
+    for (out, pair) in key.iter_mut().zip(text.as_chunks::<2>().0) {
+        let digit = |c: u8| (c as char).to_digit(16);
+        *out = (digit(pair[0])? << 4 | digit(pair[1])?) as u8;
+    }
+    Some(key)
+}
+
+/// -m pc_link: the PC audio link receives on --pc-link-port for the
+/// stream's source, whatever the settings say: from the PCs paired in the
+/// settings folder, and the test pairing's PC with --pc-link-key
+fn pc_link_receive(a: &Args, service: &Service) {
+    let port = a.pc_link_port.unwrap_or(ipc::PC_LINK_PORT);
+    let link = service.pc_link();
+    let (me, pairings) = match (a.pc_link_key, link.identity()) {
+        (Some(key), _) => bluecaster_core::pc_link::test_receive(key),
+        (None, Some(me)) => (me, link.stored_pairings()),
+        (None, None) => {
+            eoutln!("pc link: error.pc_link_keys_unreadable");
+            return;
+        }
+    };
+    if a.pc_link_key.is_none() && pairings.is_empty() && !a.pc_link_pairing {
+        eoutln!("pc link: no PC paired in the settings folder (pair with --pc-link-pairing, or use --pc-link-key)");
+    }
+    service.pc_link_force(bluecaster_core::pc_link::Config::Receive { port, me, pairings });
+    // Bound within moments, or the error shows in the state
+    let until = Instant::now() + Duration::from_secs(2);
+    while service.pc_link_port().is_none() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    match (service.pc_link_port(), service.pc_link_status().and_then(|s| s.error)) {
+        (Some(p), _) if lan_audio::loopback_only() => outln!("pc link: listening on UDP port {p} (127.0.0.1 only)"),
+        (Some(p), _) => outln!("pc link: listening on UDP port {p}"),
+        (None, Some(e)) => eoutln!("pc link: {}", e.key),
+        (None, None) => eoutln!("pc link: not listening yet"),
+    }
+    if a.pc_link_pairing {
+        match link.pairing_open() {
+            Ok(c) => outln!("pc link: pairing code {} for {} s", c.code, c.seconds_left),
+            Err((_, key)) => eoutln!("pc link: pairing: {key}"),
+        }
+    }
+}
+
+/// --pc-link-send's pairing: the test pairing (--pc-link-key), or the one
+/// kept in the settings folder (made first with --pc-link-pair); None after
+/// printing why there is none
+fn pc_link_pairing(
+    a: &Args,
+    host: &str,
+    port: u16,
+    link: &bluecaster_core::pc_link::PcLink,
+) -> Option<(lan_audio::Identity, lan_audio::Pairing)> {
+    if let Some(key) = a.pc_link_key {
+        return Some(bluecaster_core::pc_link::test_send(key));
+    }
+    let dir = bluecaster_core::paths::config_dir();
+    if let Some(code) = &a.pc_link_pair {
+        // The PC at the address says who it is
+        let found = bluecaster_core::pc_link::resolve(host, port)
+            .and_then(|at| lan_audio::probe(&[at], Duration::from_secs(2)).into_iter().next());
+        let Some(found) = found else {
+            eoutln!("pc link: pairing: error.pc_link_not_found");
+            return None;
+        };
+        match link.pair(&lan_audio::id_to_hex(&found.id), code, Some(host), port) {
+            Ok(_) => outln!("pc link: paired"),
+            Err(f) => {
+                eoutln!("pc link: pairing: {}", f.codes().1);
+                return None;
+            }
+        }
+    }
+    let s = bluecaster_core::settings::Settings::load(&dir).pc_link;
+    let to =
+        if s.send_to.trim().is_empty() { s.paired.last().map(|p| p.id.clone()).unwrap_or_default() } else { s.send_to };
+    match (link.paired_with(&to), link.identity()) {
+        (Some(p), Some(me)) => Some((me, p)),
+        (Some(_), None) => {
+            eoutln!("pc link: error.pc_link_keys_unreadable");
+            None
+        }
+        (None, _) => {
+            eoutln!("pc link: no PC paired in the settings folder (pair with --pc-link-pair, or use --pc-link-key)");
+            None
+        }
+    }
+}
+
+/// --pc-link-send: this PC's audio (or the test tone) to another PC until
+/// --duration or Ctrl+C, without a service or Bluetooth; the exit code
+fn pc_link_send(a: &Args, host: &str, running: &AtomicBool) -> i32 {
+    use bluecaster_core::pc_link::{Config, FileOwner, MicConfig, PcLink, SendSource};
+    bluecaster_core::measure::set_signal(a.test_signal);
+    let source = if a.test_tone { SendSource::TestTone } else { SendSource::Loopback };
+    let port = a.pc_link_port.unwrap_or(ipc::PC_LINK_PORT);
+    let (tx, rx) = mpsc::channel();
+    let link = PcLink::default();
+    let dir = bluecaster_core::paths::config_dir();
+    link.set_store(&dir, std::sync::Arc::new(FileOwner::new(&dir, |_| {})));
+    let Some((me, pairing)) = pc_link_pairing(a, host, port, &link) else { return 2 };
+    // The test switch: a path ending in .wav is a file written here
+    let output = a.pc_link_mic.clone().unwrap_or_default();
+    let file = output.to_ascii_lowercase().ends_with(".wav");
+    let mic = MicConfig { on: a.pc_link_mic.is_some(), output, file };
+    let config = Config::Send { host: host.trim().to_string(), port, source, me, pairing: Some(pairing), mic };
+    link.force(config, &tx);
+    outln!("pc link: sending {} to port {port}", if a.test_tone { "the test tone" } else { "this PC's audio" });
+    let started = Instant::now();
+    let mut last = String::new();
+    let mut last_stats: Option<Instant> = None;
+    let mut status = None;
+    while running.load(Ordering::Acquire) {
+        let _ = rx.recv_timeout(Duration::from_millis(100));
+        status = link.status();
+        let Some(s) = status.as_ref() else { break };
+        let line = match (&s.error, &s.mic_error) {
+            (Some(e), _) => format!("error {}", e.key),
+            (None, Some(m)) => format!("sending, answered {}, microphone {}", s.answered, m.key),
+            (None, None) => format!("sending, answered {}", s.answered),
+        };
+        if line != last {
+            outln!("pc link: {line}");
+            last = line;
+        }
+        if s.error.is_none() && last_stats.is_none_or(|t: Instant| t.elapsed() >= Duration::from_secs(1)) {
+            last_stats = Some(Instant::now());
+            outln!("pc link: stats: {} packets, {} lost", s.packets, s.lost);
+            if a.pc_link_mic.is_some() {
+                outln!(
+                    "pc link: microphone: arriving {}, {} packets, {} lost",
+                    s.mic_arriving,
+                    s.mic_packets,
+                    s.mic_lost
+                );
+            }
+        }
+        if a.duration.is_some_and(|d| started.elapsed() >= Duration::from_secs(d)) {
+            outln!("\n--duration {} s reached", a.duration.unwrap_or_default());
+            break;
+        }
+    }
+    link.stop();
+    if let Some(s) = status {
+        outln!("pc link: totals: {} packets, {} lost, answered {}", s.packets, s.lost, s.answered);
+        if a.pc_link_mic.is_some() {
+            outln!("pc link: microphone totals: {} packets, {} lost", s.mic_packets, s.mic_lost);
+        }
+    }
+    0
+}
+
 fn hid_test(a: &Args, service: &Service, secs: u64, running: &AtomicBool) -> i32 {
     let devices: Vec<[u8; 6]> = a.hid.devices.iter().filter_map(|d| parse_device_address(d)).collect();
     let le_devices: Vec<bt_host::LeAddr> = a.hid.le_devices.iter().filter_map(|d| parse_hid_le_address(d)).collect();
@@ -2116,6 +2822,22 @@ fn le_setup(
     // The Game context next to the microphone failed: the usual
     // configuration on a new link, as the app does
     let Err(e) = &r else { return r };
+    // Two CIS to one device failed: a preset that fits one, on a new link
+    if host.le_split_failed() {
+        tracing::warn!("LE Audio: {}", bluecaster_core::split_failed_line(e));
+        host.le_stop_stream();
+        host.le_disconnect_all();
+        let ids = le_connect_group(host, devices, &mut std::io::stdout()).ok_or_else(String::new)?;
+        let one = bt_host::LeStreamRequest { one_cis_per_device: true, ..request.clone() };
+        let r = host.le_start_stream(ids, one.clone(), &bluecaster_core::le_silence_set);
+        return match &r {
+            Err(e) if host.le_short_frames_failed() => le_setup_ten_ms(host, devices, &one, e),
+            _ => r,
+        };
+    }
+    if host.le_short_frames_failed() {
+        return le_setup_ten_ms(host, devices, request, e);
+    }
     if !host.le_duplex_failed() {
         return r;
     }
@@ -2125,6 +2847,22 @@ fn le_setup(
     let ids = le_connect_group(host, devices, &mut std::io::stdout()).ok_or_else(String::new)?;
     let usual = bt_host::LeStreamRequest { duplex_refused: true, ..request.clone() };
     host.le_start_stream(ids, usual, &bluecaster_core::le_silence_set)
+}
+
+/// LC3 LL's 7.5 ms presets failed: `request` again with 10 ms frames
+/// first, on a new link, as the app does
+fn le_setup_ten_ms(
+    host: &bt_host::BtHost,
+    devices: &[String],
+    request: &bt_host::LeStreamRequest,
+    why: &str,
+) -> Result<bt_host::LeStreamStarted, String> {
+    tracing::warn!("LE Audio: {}", bluecaster_core::short_frames_failed_line(why));
+    host.le_stop_stream();
+    host.le_disconnect_all();
+    let ids = le_connect_group(host, devices, &mut std::io::stdout()).ok_or_else(String::new)?;
+    let ten = bt_host::LeStreamRequest { short_frames_refused: true, ..request.clone() };
+    host.le_start_stream(ids, ten, &bluecaster_core::le_silence_set)
 }
 
 /// The LE Audio source of the command line: the test tone, a virtual
@@ -2139,7 +2877,11 @@ fn le_source(a: &Args) -> SourceRequest {
         bluecaster_core::matrix_mix::handle(bluecaster_core::matrix_mix::Target::Auracast).set(Default::default());
         println!("Auracast mixer: auto (for --test-tone-quad; the saved one is left as it is)");
     }
-    if a.test_tone {
+    if a.mode == "bluetooth" {
+        SourceRequest::Received
+    } else if a.mode == "pc_link" {
+        SourceRequest::PcLink
+    } else if a.test_tone {
         SourceRequest::TestTone
     } else if a.mode == "virtual" && !a.audio_device.is_empty() {
         SourceRequest::VirtualDevice { id: a.audio_device.clone(), name: a.audio_device.clone(), auto_switch: false }
@@ -2215,10 +2957,27 @@ fn le_broadcast(a: &Args, service: &Service, rx: &mpsc::Receiver<ServiceEvent>, 
             }
         }
     }
+    // --a2dp-sink: the sink tool beside the broadcast, once its stack runs
+    if a.sink {
+        let until = Instant::now() + Duration::from_secs(15);
+        while service.host().is_none() && Instant::now() < until && running.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if let Err(e) = service.sink_start(sink_output(a), sink_place(a), sink_codecs(a)) {
+            eoutln!("The A2DP sink did not start: {e}");
+            code = 1;
+        } else {
+            print_sink_on(service);
+        }
+    }
     let receiver = bluecaster_core::receiver::ReceiverClient::new();
-    stream_session(a, service, rx, running, &receiver, None, &mut code);
+    stream_session(a, service, rx, running, &receiver, None, &mut AlsoRun::default(), &mut code);
     if let Some(a) = assistants {
         a.stop();
+    }
+    if a.sink {
+        print_sink_totals(service.sink_status().as_ref());
+        service.sink_stop();
     }
     if let Some(host) = service.host() {
         le_print_stats(&host);
@@ -2314,6 +3073,41 @@ fn le_run(a: &Args, service: &Service, running: &Arc<AtomicBool>) -> i32 {
             None
         }
     };
+    if le.game_mode && !cfg!(feature = "le-game-codec") {
+        eoutln!("--le-game-mode: this build has no Game Mode encoder (build with the le-game-codec feature)");
+        return 1;
+    }
+    // Game Mode may be planned for --le-game-mode and a replay only
+    bt_host::set_game_mode(le.game_mode || !le.replay.is_empty());
+    bt_host::set_mic_game_any_chip(le.mic_game_any_chip);
+    if !le.replay.is_empty() {
+        let paths: Vec<&std::path::Path> = le.replay.iter().map(std::path::Path::new).collect();
+        // Either form of Game Mode, as the capture's frames say: joint
+        // stereo (one file), or one channel per earbud (a file each)
+        match le_audio::replay::load_game(&paths) {
+            Ok((r, p)) => {
+                outln!(
+                    "Replay: {} ({} octets per {} ms), {} frames ({:.1} s) per channel, {} channel(s)",
+                    p.name,
+                    p.octets,
+                    p.frame_ms(),
+                    r.channels[0].len(),
+                    r.channels[0].len() as f64 * f64::from(p.sdu_interval_us()) / 1e6,
+                    r.channels.len()
+                );
+                le_audio::replay::set(Some(r));
+                let lead = (u64::from(le.replay_lead_ms) * 1000 / u64::from(p.sdu_interval_us())) as usize;
+                le_audio::replay::set_lead(lead);
+                if lead > 0 {
+                    outln!("Replay: {lead} empty SDU(s) ({} ms) first", le.replay_lead_ms);
+                }
+            }
+            Err(e) => {
+                eoutln!("--le-replay: {e}");
+                return 1;
+            }
+        }
+    }
     let (mut request, low_latency, note) = le.request();
     request.conversational = mic_target.is_some();
     request.source_rate = a.mic_rate;
@@ -2374,7 +3168,7 @@ fn le_run(a: &Args, service: &Service, running: &Arc<AtomicBool>) -> i32 {
         let target = mic_target.as_ref()?;
         let dsp = bluecaster_core::MicDsp::new();
         bluecaster_core::apply_mic_processing(&dsp, &a.mic_processing);
-        match bluecaster_core::start_mic(started, target, n, dsp) {
+        match bluecaster_core::start_mic(started, target, n, dsp, None) {
             Ok(Some(m)) => {
                 outln!("Microphone: LC3 at {} Hz -> {}", m.rate(), m.target());
                 Some(m)
@@ -2528,9 +3322,34 @@ fn buds_line(b: &ipc::BudsStatus) -> String {
         let now = b.noise.map_or("unknown".to_owned(), |m| format!("{m:?}"));
         line += &format!(", noise control {now} of {}", modes.join("/"));
     }
+    if b.read_only
+        && let Some(now) = b.noise
+    {
+        line += &format!(", noise control {now:?}");
+    }
+    if let Some(on) = b.multipoint {
+        line += if on { ", multipoint on" } else { ", multipoint off" };
+    }
+    if let Some(eq) = &b.eq {
+        let now = match eq.preset.and_then(|i| eq.presets.get(i as usize)) {
+            Some(name) => format!("preset {name}"),
+            None if !eq.gains.is_empty() => {
+                let gains: Vec<String> = eq.gains.iter().map(|&g| format!("{:+.1}", g as f32 / 10.0)).collect();
+                format!("custom {} dB", gains.join("/"))
+            }
+            None => "unknown".to_owned(),
+        };
+        line += &format!(", equalizer {now} ({} presets, {} bands)", eq.presets.len(), eq.bands.len());
+    }
+    if b.read_only {
+        line += " (set in another app)";
+    }
     if !b.ear.is_empty() {
         let ear: Vec<String> = b.ear.iter().map(|e| format!("{e:?}")).collect();
         line += &format!(", ear {}", ear.join("/"));
+    }
+    if let Some(on) = b.low_latency {
+        line += if on { ", low latency on" } else { ", low latency off" };
     }
     line
 }
@@ -2612,6 +3431,24 @@ mod tests {
     }
 
     #[test]
+    fn the_pc_link_takes_a_test_key_or_the_stored_pairings() {
+        let key = "00112233445566778899aabbccddeeff00112233445566778899AABBCCDDEEFF";
+        let a = parse(&args(&format!("--cli --pc-link-send 127.0.0.1 --pc-link-key {key} --test-tone"))).unwrap();
+        assert_eq!(a.pc_link_key.map(|k| (k[0], k[15], k[31])), Some((0x00, 0xff, 0xff)));
+        // Without a key: the stored pairings
+        assert!(parse(&args("--cli --pc-link-send 127.0.0.1 --test-tone")).is_ok());
+        let a = parse(&args("--cli --pc-link-send 127.0.0.1 --pc-link-pair 123456 --pc-link-mic m.wav")).unwrap();
+        assert_eq!((a.pc_link_pair.as_deref(), a.pc_link_mic.as_deref()), (Some("123456"), Some("m.wav")));
+        assert!(parse(&args("--cli -m pc_link --pc-link-pairing")).unwrap().pc_link_pairing);
+        assert!(parse(&args("--cli --pc-link-pairing --test-tone")).is_err(), "pairing without -m pc_link");
+        assert!(parse(&args("--cli -m pc_link --pc-link-pair 123456")).is_err(), "pair without a host");
+        assert!(parse(&args(&format!("--cli -m pc_link --pc-link-pairing --pc-link-key {key}"))).is_err());
+        assert!(parse(&args(&format!("--cli --pc-link-key {key} --test-tone"))).is_err(), "a key alone");
+        assert!(parse(&args("--cli --pc-link-send 127.0.0.1 --pc-link-key 0011")).is_err(), "too short");
+        assert_eq!(parse_key(&"g".repeat(64)), None);
+    }
+
+    #[test]
     fn hearing_aids_alone_or_beside_a_device() {
         let a = parse(&args("--cli --asha 00:A2:D0:00:00:22,00:A2:D0:00:00:23 --test-tone")).unwrap();
         assert_eq!(a.asha.aids, ["00:A2:D0:00:00:22", "00:A2:D0:00:00:23"]);
@@ -2635,6 +3472,16 @@ mod tests {
         ] {
             assert!(parse(&args(bad)).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn sink_codecs_option() {
+        let a = parse(&args("--cli --a2dp-sink")).unwrap();
+        assert_eq!(sink_codecs(&a), codec::caps::sink_default_codecs());
+        let a = parse(&args("--cli --a2dp-sink --sink-codecs aptxhd,opus")).unwrap();
+        assert_eq!(sink_codecs(&a), [CodecKind::Sbc, CodecKind::AptxHd, CodecKind::Opus]);
+        let err = parse(&args("--cli --a2dp-sink --sink-codecs aac,ldac")).err().unwrap_or_default();
+        assert!(err.contains("ldac"), "{err}");
     }
 
     #[test]
@@ -2683,6 +3530,7 @@ mod tests {
                 allocation: Some(Allocation::Snr),
                 channel_mode: Some(ChannelMode::Stereo),
                 min_bitpool: 0,
+                max_bitpool: 0,
             }
         );
         assert_eq!(a.sbc_bitpool, 40);
@@ -2692,10 +3540,14 @@ mod tests {
             "--sbc-alloc max",
             "--sbc-mode auto",
             "--sbc-mode dual_channel",
-            "--sbc-bitpool 60",
+            "--sbc-bitpool 1",
+            "--sbc-bitpool 251",
         ] {
             assert!(parse(&args(&format!("--cli {bad}"))).is_err(), "{bad}");
         }
+        // Above 53 with the settings not held to the device's list (issue #839)
+        assert!(parse(&args("--cli --sbc-bitpool 250")).is_err());
+        assert_eq!(parse(&args("--cli --unlisted-options --sbc-bitpool 250")).unwrap().sbc_bitpool, 250);
     }
 
     #[test]
@@ -2745,6 +3597,9 @@ mod tests {
         let a = parse(&args("--cli --headset-mic --mic-gain 6 --mic-noise-suppression")).unwrap();
         assert_eq!((a.mic_processing.enabled, a.mic_processing.gain_db, a.mic_processing.suppression), (true, 6, 100));
         assert_eq!(parse(&args("--cli --mic-gain 30")).err().as_deref(), Some("--mic-gain takes -12 to 24 (dB)"));
+        let a = parse(&args("--cli --headset-mic --mic-compressor 60")).unwrap();
+        assert_eq!((a.mic_processing.enabled, a.mic_processing.compressor), (true, 60));
+        assert!(parse(&args("--cli --mic-compressor 101")).is_err());
         // The microphone's codec (run_test.py's voice-limit cases)
         let a = parse(&args("--cli --headset-mic --voice-codec msbc --mic-rate 16000")).unwrap();
         assert_eq!((a.voice_codec, a.mic_rate), (Some(bluecaster_core::VoiceCodec::Msbc), Some(16000)));
@@ -2898,6 +3753,17 @@ mod tests {
                 Some("--auracast-mono and --auracast-split cannot be used together")
             );
         }
+    }
+
+    #[test]
+    fn le_replay_asks_for_game_mode_in_the_game_context() {
+        let a = parse(&args("--cli -d 00:11:22:33:44:55 --le-replay l.bin --le-replay r.bin")).unwrap();
+        assert!(a.le.on);
+        assert_eq!(a.le.replay, ["l.bin", "r.bin"]);
+        let (request, _, _) = a.le.request();
+        assert_eq!(request.preset_order, ["game_48"]);
+        assert_eq!(request.contexts, le_audio::defs::CONTEXT_GAME);
+        assert!(!request.sinks_follow_microphone && !request.prefer_two_channel_ase);
     }
 
     #[test]

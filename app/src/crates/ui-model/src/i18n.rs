@@ -187,9 +187,20 @@ pub fn english_text(msg: &Msg) -> String {
     if msg.args.is_empty() { template } else { printf(&template, &msg_args(msg)) }
 }
 
+/// The English text of `key`, whatever language is shown
+pub fn english(key: &str) -> String {
+    ENGLISH.get(key).cloned().unwrap_or_else(|| key.to_owned())
+}
+
 /// Whether a key exists in English
 pub fn has_key(key: &str) -> bool {
     ENGLISH.contains_key(key)
+}
+
+/// Whether a key exists in the language `code` itself (not by falling back
+/// to English)
+pub fn has_key_in(code: &str, key: &str) -> bool {
+    parse(code).is_some_and(|d| d.contains_key(key))
 }
 
 /// printf-style formatting of the translation strings (%s %d %u %zu %llu

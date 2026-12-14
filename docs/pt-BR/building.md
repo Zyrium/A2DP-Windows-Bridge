@@ -18,7 +18,7 @@ nav_order: 3
 
 ## Requisitos {#requirements}
 
-- **Rust** (stable, 1.90 ou posterior) via [rustup](https://rustup.rs/)
+- **Rust** via [rustup](https://rustup.rs/). A primeira compilação instala a versão usada pelo projeto (definida em `rust-toolchain.toml`).
 - **Visual Studio 2022 ou posterior** (ou as Build Tools) com a carga de trabalho "Desenvolvimento para desktop com C++", porque o MSVC compila as bibliotecas em C (BTstack, os codecs)
 - **Git** (para os submódulos)
 - **PowerShell 7** (`pwsh`) para `build.ps1` / `build.bat` (`winget install Microsoft.PowerShell`)
@@ -26,7 +26,6 @@ nav_order: 3
 - **Para compilações ARM64**:
   - O componente do Visual Studio "MSVC v143 - VS 2022 C++ ARM64 build tools"
   - Em um PC x64, também o "C++ Clang Compiler for Windows". O `ring` do rustls monta o código assembly ARM64 com o clang; o `installer/build-release.ps1` encontra o clang do Visual Studio automaticamente.
-  - `rustup target add aarch64-pc-windows-msvc`
 
 ## Compilação rápida {#quick-build}
 

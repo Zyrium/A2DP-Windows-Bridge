@@ -6,11 +6,19 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = ["le-game-codec"]
+# Game Mode (vendor codec, experimental): the le-game-codec crate's encoder
+# (on by default; offered only while its Developer setting is on)
+le-game-codec = ["dep:le-game-codec"]
+
 [dependencies]
 bt-host.workspace = true
 codec = { workspace = true, features = ["lc3"] }
 le-audio.workspace = true
+le-game-codec = { workspace = true, optional = true }
 dsp.workspace = true
+speaker-layout.workspace = true
 tracing.workspace = true
 rtrb.workspace = true
 

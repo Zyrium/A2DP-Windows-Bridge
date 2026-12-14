@@ -84,6 +84,7 @@ fn make(name: &str, hz: u32, octets: u16, latency_ms: u16) -> StreamPreset {
         rtn: 4,
         max_transport_latency_ms: latency_ms,
         presentation_delay_us: 40000,
+        vendor: None,
     }
 }
 
