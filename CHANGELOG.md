@@ -2,6 +2,13 @@
 
 All notable changes in this fork (**Zyrium/A2DP-Windows-Bridge**) are documented in this file.
 
+## [v3.1.8] - 2026-12-15
+
+### Upstream Sync
+- Merged upstream **BlueCaster v3.1.8** (`SeiyaFunaokaJP/BlueCaster`), including custom Realtek firmware loading fixes, GAIA EQ/ANC calibration, vendor GATT probing, LHDC V5 bitrate improvements, Shift+digit shortcut recording, HFP stray RFCOMM fixes, and wrapped-tab UI flicker fixes.
+- Resolved merge conflicts in `bt-host` (`le/core.rs`), `ipc` (`access.rs`, `bindings/Event.ts`), and `bluecaster-ui` (`screens/mod.rs`) preserving all `Qcy*` and `Fones` integrations.
+- Updated `app/lang/pt-BR.json` (`2186` keys, `0` missing keys vs `en.json`).
+
 ## [v3.1.6] - 2026-12-14
 
 ### Upstream Sync

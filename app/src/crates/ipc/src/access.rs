@@ -115,6 +115,8 @@ pub fn access(m: &Method) -> Access {
         | Method::MeasureSecondOutput { .. }
         | Method::MeasureMicMonitor { .. }
         | Method::MeasureMicRecord { .. }
+        | Method::MeasureMicOpen { .. }
+        | Method::MeasureMicPutBack
         | Method::AuracastReceivers => Open,
         // Developer mode and what it sets, the chip and firmware settings
         Method::SettingsSet { .. } => Depends,
@@ -187,6 +189,20 @@ pub fn access(m: &Method) -> Access {
         Method::RfcommOpen { .. } | Method::RfcommSend { .. } | Method::RfcommClose { .. } => Open,
         // QCY earbuds control (Fones screen)
         Method::QcyState | Method::QcyRefresh | Method::QcyReconnect | Method::QcySet { .. } => Open,
+        // Vendor services of the LE devices connected, never BlueCaster's own
+        Method::GattDevices
+        | Method::GattOpen { .. }
+        | Method::GattRead { .. }
+        | Method::GattWrite { .. }
+        | Method::GattSubscribe { .. }
+        | Method::GattClose { .. } => Open,
+        // The headphones' own equalizer and noise control (developer mode)
+        Method::GaiaWatch
+        | Method::GaiaSetPreset { .. }
+        | Method::GaiaSetGains { .. }
+        | Method::GaiaSetUserPreset { .. }
+        | Method::GaiaSetAncMode { .. }
+        | Method::GaiaSetAnc { .. } => Open,
         // The code only proves that someone read the dialog: it turns
         // nothing on. hid.enable checks it, and that request needs an
         // administrator, so the user is asked once, when the feature is

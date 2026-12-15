@@ -12,6 +12,7 @@ pub mod devices;
 pub mod diagnostics;
 pub mod flyout;
 pub mod fones;
+pub mod gaia;
 pub mod hid_enable_dialog;
 pub mod hid_host;
 pub mod home;

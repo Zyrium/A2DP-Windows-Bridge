@@ -187,6 +187,7 @@ fn main() {
         "avdtp_acceptor.c" => patched_avdtp_acceptor(&btstack),
         "avdtp_initiator.c" => patched_avdtp_initiator(&btstack),
         "avrcp_target.c" => patched_avrcp_target(&btstack),
+        "hfp.c" => patched_hfp(&btstack),
         "hfp_ag.c" => patched_hfp_ag(&btstack),
         f => btstack.join("src/classic").join(f),
     }));
@@ -936,6 +937,46 @@ fn patched_avrcp_target(btstack: &Path) -> PathBuf {
     path
 }
 
+/// src/classic/hfp.c knowing the RFCOMM channel of the service level
+/// connection it opens from the start, written to OUT_DIR (issue #899).
+///
+/// BTstack 1.8.3 opens that channel without asking for its ID and learns it
+/// only from RFCOMM_EVENT_CHANNEL_OPENED. RFCOMM hands a device's data to
+/// the channel as soon as the device sends it, though, and a device may
+/// send its first AT command (AT+BRSF) in the frame that grants its credits,
+/// before our own credits have gone out and so before the channel counts
+/// as open. hfp_ag.c then found no connection for the channel: a failed
+/// check up to 3.1.7-alpha.1, a closed channel since (patched_hfp_ag).
+///
+/// With the ID stored when the channel is created, as BTstack already does
+/// for a channel the device opens, such a command is parsed into its
+/// connection and kept there: in HFP_W4_RFCOMM_CONNECTED the AG's state
+/// machines send nothing, and once the channel is open the AG answers it
+/// (state HFP_EXCHANGE_SUPPORTED_FEATURES). The ID is cleared again if the
+/// channel could not be created, and the setup then fails with that status
+/// instead of waiting for an event that never comes.
+fn patched_hfp(btstack: &Path) -> PathBuf {
+    const FILE: &str = "hfp.c";
+    // LF patterns: a checkout with core.autocrlf (CI) has CRLF
+    let mut source = std::fs::read_to_string(btstack.join("src/classic").join(FILE)).unwrap().replace("\r\n", "\n");
+    replace_once(
+        &mut source,
+        FILE,
+        "                rfcomm_create_channel(packet_handler, hfp_connection->remote_addr, hfp_connection->rfcomm_channel_nr, NULL); \n",
+        r#"                /* BlueCaster: patched by btstack-sys build.rs (patched_hfp) */
+                uint8_t create_status = rfcomm_create_channel(packet_handler, hfp_connection->remote_addr, hfp_connection->rfcomm_channel_nr, &hfp_connection->rfcomm_cid);
+                if (create_status != ERROR_CODE_SUCCESS){
+                    log_error("HFP: creating the RFCOMM channel failed, status 0x%02x", create_status);
+                    hfp_connection->rfcomm_cid = 0;
+                    hfp_handle_slc_setup_error(hfp_connection, create_status);
+                }
+"#,
+    );
+    let path = PathBuf::from(env::var("OUT_DIR").unwrap()).join(FILE);
+    std::fs::write(&path, source).unwrap();
+    path
+}
+
 /// src/classic/hfp_ag.c holding a command that arrives before the answer to
 /// the previous one went out, written to OUT_DIR.
 ///
@@ -1017,6 +1058,27 @@ static void hfp_ag_run_for_context(hfp_connection_t *hfp_connection){
         }
         hfp_parse(hfp_connection, packet[pos], 0);
 "#,
+    );
+    // Data on an RFCOMM channel with no HFP connection (issue #899): BTstack
+    // stops on an assert. The channel is closed instead: nothing answers on
+    // it, and the device may open a new one.
+    replace_once(
+        &mut source,
+        FILE,
+        "hfp_connection = get_hfp_connection_context_for_rfcomm_cid(channel);\n            btstack_assert(hfp_connection != NULL);\n",
+        r#"hfp_connection = get_hfp_connection_context_for_rfcomm_cid(channel);
+            if (hfp_connection == NULL){
+                log_error("HFP AG: %u bytes on RFCOMM channel 0x%04x without an HFP connection, closing it", size, channel);
+                rfcomm_disconnect(channel);
+                return;
+            }
+"#,
+    );
+    replace_once(
+        &mut source,
+        FILE,
+        "hfp_connection = get_hfp_connection_context_for_rfcomm_cid(rfcomm_cid);\n                btstack_assert(hfp_connection != NULL);\n",
+        "hfp_connection = get_hfp_connection_context_for_rfcomm_cid(rfcomm_cid);\n                if (hfp_connection == NULL) return;\n",
     );
     let path = PathBuf::from(env::var("OUT_DIR").unwrap()).join(FILE);
     std::fs::write(&path, source).unwrap();
