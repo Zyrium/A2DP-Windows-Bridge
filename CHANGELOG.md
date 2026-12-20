@@ -2,6 +2,12 @@
 
 All notable changes in this fork (**Zyrium/A2DP-Windows-Bridge**) are documented in this file.
 
+## [v3.1.9] - 2026-12-20
+
+### Upstream Sync
+- Merged upstream **BlueCaster v3.1.9** (`SeiyaFunaokaJP/BlueCaster`) cleanly with zero merge conflicts, including Auracast receiver & stream improvements, media EQ updates, Windows speech support, and vendor/BLE refinements.
+- Updated `app/lang/pt-BR.json` (`2201` keys, `0` missing keys vs `en.json`).
+
 ## [v3.1.8] - 2026-12-15
 
 ### Upstream Sync
